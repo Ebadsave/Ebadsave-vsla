@@ -632,8 +632,7 @@ export default function HistoricalMigrationScreen({
   bookName: displayBookName,
   adminPin: String(adminPin), // REAL admin PIN, as string — keeps leading 0
 });
-            })
-          }
+
           style={[
             styles.primary,
             { backgroundColor: '#1d4ed8' },
