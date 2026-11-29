@@ -33,6 +33,7 @@ type Props = {
       executiveMemberId: number;
       bookName?: string;
       groupName?: string;
+      adminPin?: string;
     };
   };
   navigation: {
@@ -148,6 +149,7 @@ export default function HistoricalMigrationScreen({
     executiveMemberId,
     bookName,
     groupName,
+    adminPin,
   } = route.params;
 
   const [loading, setLoading] = useState(true);
@@ -364,7 +366,7 @@ export default function HistoricalMigrationScreen({
           'Enter a valid outstanding loan balance. Enter 0 if the loan is fully paid.'
         );
         return;
-  }
+      }
       
         // MIGRATION FIX: For historical records, Current Loan CAN be greater than Previous Loan
 // Because it includes accumulated default interest.
@@ -625,18 +627,18 @@ export default function HistoricalMigrationScreen({
         </TouchableOpacity>
 
         <TouchableOpacity
-  onPress={() =>
-    navigation.navigate('HistoricalMigrationReview', {
-      groupId,
-      executiveMemberId,
-      bookName: displayBookName,
-      adminPin: String(adminPin),
-    })
-  }
-  style={styles.primary}
->
-  <Text style={styles.primaryText}>CHECK ALL RECORDS</Text>
-</TouchableOpacity>
+          onPress={() =>
+            navigation.navigate('HistoricalMigrationReview', {
+              groupId,
+              executiveMemberId,
+              bookName: displayBookName,
+              adminPin: String(adminPin || ''),
+            })
+          }
+          style={styles.primary}
+        >
+          <Text style={styles.primaryText}>CHECK ALL RECORDS</Text>
+        </TouchableOpacity>
 
         <View style={styles.header}>
           <Text style={styles.kicker}>EBADSAVE VSLA</Text>
