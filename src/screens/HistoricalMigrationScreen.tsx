@@ -627,10 +627,11 @@ export default function HistoricalMigrationScreen({
         <TouchableOpacity
           onPress={() =>
             navigation.navigate('HistoricalMigrationReview', {
-              groupId,
-              executiveMemberId,
-              bookName: displayBookName,
-              adminPin: '1234',
+  groupId,
+  executiveMemberId,
+  bookName: displayBookName,
+  adminPin: String(adminPin), // REAL admin PIN, as string — keeps leading 0
+});
             })
           }
           style={[
