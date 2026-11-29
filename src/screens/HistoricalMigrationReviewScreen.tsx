@@ -2,6 +2,8 @@ import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -169,9 +171,22 @@ export default function HistoricalMigrationReviewScreen({ route, navigation }: P
       Alert.alert('PIN too long', 'Enter 6 to 12 characters.');
       return;
     }
-    const correctPin = adminPin || '123456';
+    // The PIN must come from the administrator-authenticated navigation flow.
+    // Never substitute a default PIN when the route parameter is missing.
+    const correctPin = String(adminPin || '').trim();
+    if (!correctPin) {
+      Alert.alert(
+        'Administrator PIN unavailable',
+        'The administrator PIN was not passed to this screen. Go back and reopen this page from the administrator account.'
+      );
+      return;
+    }
+    if (!/^\\d{6,12}$/.test(entered)) {
+      Alert.alert('Invalid PIN', 'Administrator PIN must contain 6 to 12 digits.');
+      return;
+    }
     if (entered !== correctPin) {
-      Alert.alert('Wrong PIN', 'Enter correct Administrator PIN.');
+      Alert.alert('Wrong PIN', 'The administrator PIN does not match. Check that you are using the current administrator PIN.');
       return;
     }
     const until = new Date();
@@ -194,7 +209,18 @@ export default function HistoricalMigrationReviewScreen({ route, navigation }: P
 
   return (
     <SafeAreaView style={styles.safe}>
-      <ScrollView contentContainerStyle={styles.content}>
+      <KeyboardAvoidingView
+        style={styles.keyboardArea}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}
+      >
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        showsVerticalScrollIndicator
+      >
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.back}>
           <Text style={styles.backText}>Back</Text>
         </TouchableOpacity>
@@ -272,14 +298,17 @@ export default function HistoricalMigrationReviewScreen({ route, navigation }: P
           </View>
         )}
       </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#f3f6f4' },
+  keyboardArea: { flex: 1 },
+  scroll: { flex: 1 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  content: { padding: 13, paddingBottom: 38 },
+  content: { flexGrow: 1, padding: 13, paddingBottom: 90 },
   back: { paddingVertical: 10 },
   backText: { color: '#166534', fontWeight: '500', fontSize: 12 },
   header: { backgroundColor: '#14532d', borderRadius: 16, padding: 17, marginBottom: 16 },
