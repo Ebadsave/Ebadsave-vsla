@@ -1,4 +1,3 @@
-
 import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
@@ -30,7 +29,6 @@ type Props = {
       groupId: number;
       executiveMemberId: number;
       bookName?: string;
-      adminPin?: string;
     };
   };
   navigation: {
@@ -100,6 +98,9 @@ export default function HistoricalMigrationReviewScreen({
 
   const CONFIRM_KEY = 'hm_confirm_' + groupId;
   const TRUST_DAYS = 20;
+
+  // Who are we actually verifying? Show it so Wrong Executive is visible.
+  const executive = members.find((m) => m.id === executiveMemberId);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -318,19 +319,27 @@ export default function HistoricalMigrationReviewScreen({
       if (result.success === false) {
         const reason = result.reason;
 
+        // THE REAL FIX: not_activated means THIS executive has no PIN in DB.
+        // It does NOT mean you typed wrong PIN. Show WHO is being checked.
+        if (reason === 'not_activated') {
+          Alert.alert(
+            'No PIN For This Executive',
+            `The executive being checked is:\n\n${executive ? executive.full_name : 'Unknown'} (ID ${executiveMemberId}, Group ${groupId})\n\nThis account has NO PIN created in the database.\n\nFix: Log out and log in as the executive who DID create a PIN, OR go to that executive's Profile > Create / Change PIN, then come back here.`
+          );
+          return;
+        }
+
         const messages: Record<string, string> = {
           invalid_passcode:
             'Enter a PIN containing 6 to 12 digits.',
           member_not_found:
-            'Administrator account was not found.',
+            `Administrator account was not found. (ID ${executiveMemberId}, Group ${groupId})`,
           member_inactive:
             'Administrator account is inactive.',
           wrong_group:
             'Administrator belongs to another group.',
           phone_required:
             'Administrator phone verification is required.',
-          not_activated:
-            'Administrator has not created a PIN yet.',
           locked:
             'Too many incorrect attempts. Try again after 15 minutes.',
           incorrect_passcode:
@@ -453,6 +462,30 @@ export default function HistoricalMigrationReviewScreen({
               </Text>
             </View>
           )}
+
+          {/* SHOW WHO WILL BE VERIFIED - prevents Wrong Executive bug */}
+          <View style={styles.summaryCard}>
+            <Text style={styles.summaryTitle}>
+              Verifying As Executive
+            </Text>
+            <View style={styles.detailRow}>
+              <Text style={styles.rowLabel}>Executive</Text>
+              <Text style={styles.rowValue}>
+                {executive ? executive.full_name : 'Unknown'}
+              </Text>
+            </View>
+            <View style={styles.detailRow}>
+              <Text style={styles.rowLabel}>Member ID</Text>
+              <Text style={styles.rowValue}>{executiveMemberId}</Text>
+            </View>
+            <View style={styles.detailRow}>
+              <Text style={styles.rowLabel}>Group ID</Text>
+              <Text style={styles.rowValue}>{groupId}</Text>
+            </View>
+            <Text style={styles.help}>
+              If this is NOT the executive who created the PIN, log out and log in as the correct executive.
+            </Text>
+          </View>
 
           <View style={styles.summaryCard}>
             <Text style={styles.summaryTitle}>
