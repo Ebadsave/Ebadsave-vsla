@@ -181,7 +181,7 @@ export default function HistoricalMigrationReviewScreen({ route, navigation }: P
       );
       return;
     }
-    if (!/^\\d{6,12}$/.test(entered)) {
+    if (!/^\d{6,12}$/.test(entered)) {
       Alert.alert('Invalid PIN', 'Administrator PIN must contain 6 to 12 digits.');
       return;
     }
