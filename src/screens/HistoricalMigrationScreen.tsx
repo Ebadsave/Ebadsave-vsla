@@ -625,23 +625,18 @@ export default function HistoricalMigrationScreen({
         </TouchableOpacity>
 
         <TouchableOpacity
-          onPress={() =>
-            navigation.navigate('HistoricalMigrationReview', {
-  groupId,
-  executiveMemberId,
-  bookName: displayBookName,
-  adminPin: String(adminPin), // REAL admin PIN, as string — keeps leading 0
-});
-          }
-          style={[
-            styles.primary,
-            { backgroundColor: '#1d4ed8' },
-          ]}
-        >
-          <Text style={styles.primaryText}>
-            CHECK ALL MEMBERS - REVIEW PAGE
-          </Text>
-        </TouchableOpacity>
+  onPress={() =>
+    navigation.navigate('HistoricalMigrationReview', {
+      groupId,
+      executiveMemberId,
+      bookName: displayBookName,
+      adminPin: String(adminPin),
+    })
+  }
+  style={styles.primary}
+>
+  <Text style={styles.primaryText}>CHECK ALL RECORDS</Text>
+</TouchableOpacity>
 
         <View style={styles.header}>
           <Text style={styles.kicker}>EBADSAVE VSLA</Text>
