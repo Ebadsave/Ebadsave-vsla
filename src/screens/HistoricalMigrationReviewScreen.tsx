@@ -106,6 +106,7 @@ export default function HistoricalMigrationReviewScreen({
 
     try {
       const loadedMembers: any = await getMembersByGroupId(groupId);
+
       const loadedImports: any =
         await getHistoricalMigrationImports(groupId);
 
@@ -242,15 +243,19 @@ export default function HistoricalMigrationReviewScreen({
 
   for (let i = 0; i < members.length; i++) {
     totalSavings += getLatestAmount(members[i].id, 'savings');
+
     totalPrev += getLatestAmount(
       members[i].id,
       'previous_loan_balance'
     );
+
     totalCurr += getLatestAmount(
       members[i].id,
       'loan_issued'
     );
+
     totalFines += getLatestAmount(members[i].id, 'fine');
+
     totalInsurance += getLatestAmount(
       members[i].id,
       'insurance'
@@ -277,9 +282,7 @@ export default function HistoricalMigrationReviewScreen({
     setShowPin(true);
   };
 
-  // IMPORTANT:
-  // Verify against the existing salted SHA-256 credential
-  // stored in member_credentials.
+  // Verify the PIN against the existing salted SHA-256 credential.
   const confirmWithPin = async () => {
     if (verifying) return;
 
@@ -311,21 +314,34 @@ export default function HistoricalMigrationReviewScreen({
         { requirePhone: false }
       );
 
-      if (!result.success) {
+      // Explicit false comparison fixes TypeScript narrowing.
+      if (result.success === false) {
+        const reason = result.reason;
+
         const messages: Record<string, string> = {
-          invalid_passcode: 'Enter a PIN containing 6 to 12 digits.',
-          member_not_found: 'Administrator account was not found.',
-          member_inactive: 'Administrator account is inactive.',
-          wrong_group: 'Administrator belongs to another group.',
-          phone_required: 'Administrator phone verification is required.',
-          not_activated: 'Administrator has not created a PIN yet.',
-          locked: 'Too many incorrect attempts. Try again after 15 minutes.',
-          incorrect_passcode: 'The PIN is incorrect. Enter the current administrator PIN.',
+          invalid_passcode:
+            'Enter a PIN containing 6 to 12 digits.',
+          member_not_found:
+            'Administrator account was not found.',
+          member_inactive:
+            'Administrator account is inactive.',
+          wrong_group:
+            'Administrator belongs to another group.',
+          phone_required:
+            'Administrator phone verification is required.',
+          not_activated:
+            'Administrator has not created a PIN yet.',
+          locked:
+            'Too many incorrect attempts. Try again after 15 minutes.',
+          incorrect_passcode:
+            'The PIN is incorrect. Enter the current administrator PIN.',
         };
 
         Alert.alert(
-          result.reason === 'locked' ? 'Account temporarily locked' : 'Wrong PIN',
-          messages[result.reason] || 'PIN verification failed.'
+          reason === 'locked'
+            ? 'Account temporarily locked'
+            : 'Wrong PIN',
+          messages[reason] || 'PIN verification failed.'
         );
 
         return;
@@ -339,7 +355,7 @@ export default function HistoricalMigrationReviewScreen({
         return;
       }
 
-      // PIN verified successfully.
+      // PIN successfully verified.
       const until = new Date();
 
       until.setDate(until.getDate() + TRUST_DAYS);
@@ -534,7 +550,13 @@ export default function HistoricalMigrationReviewScreen({
 
                 <View style={styles.detailRow}>
                   <Text style={styles.rowLabel}>Current Loan</Text>
-                  <Text style={s.overdue ? styles.overdueText : styles.rowValue}>
+                  <Text
+                    style={
+                      s.overdue
+                        ? styles.overdueText
+                        : styles.rowValue
+                    }
+                  >
                     UGX {s.curr.toLocaleString()}
                   </Text>
                 </View>
@@ -545,7 +567,13 @@ export default function HistoricalMigrationReviewScreen({
                       Loan Due Date
                     </Text>
 
-                    <Text style={s.overdue ? styles.overdueText : styles.rowValue}>
+                    <Text
+                      style={
+                        s.overdue
+                          ? styles.overdueText
+                          : styles.rowValue
+                      }
+                    >
                       {formatDDMMYYYY(s.loanDueDate)}
                     </Text>
                   </View>
@@ -622,7 +650,9 @@ export default function HistoricalMigrationReviewScreen({
                 <TextInput
                   value={pin}
                   onChangeText={(value) =>
-                    setPin(value.replace(/[^0-9]/g, '').slice(0, 12))
+                    setPin(
+                      value.replace(/[^0-9]/g, '').slice(0, 12)
+                    )
                   }
                   style={styles.pinInput}
                   placeholder="Enter administrator PIN"
@@ -760,17 +790,6 @@ const styles = StyleSheet.create({
     color: '#334155',
     marginTop: 12,
     marginBottom: 8,
-  },
-
-  input: {
-    minHeight: 44,
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    borderRadius: 10,
-    paddingHorizontal: 11,
-    color: '#111827',
-    fontSize: 14,
-    backgroundColor: '#fff',
   },
 
   groupTitle: {
