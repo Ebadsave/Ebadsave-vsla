@@ -3214,6 +3214,7 @@ export async function restoreGroupDatabaseBackup(
   if (restoredGroup) {
     await ensureFinancialAccountsForAllGroups(db);
     await recalculateFinancialAccountsForGroup(db, restoredGroup.id);
+    await activateMembersWithoutCredentials(restoredGroup.id);
   }
 }
 
@@ -3246,6 +3247,7 @@ export async function restoreDatabaseBackup(backup: string): Promise<void> {
     for (const group of await db.getAllAsync<{ id: number }>('SELECT id FROM groups')) {
       await recalculateFinancialAccountsForGroup(db, group.id);
     }
+    await activateMembersWithoutCredentials();
   } catch (error) {
     await db.execAsync('ROLLBACK;');
     throw error;
@@ -3258,6 +3260,11 @@ export async function restoreDatabaseBackup(backup: string): Promise<void> {
 
 export async function initializeDatabase(): Promise<void> {
   await getDatabase();
+  try {
+    await activateMembersWithoutCredentials();
+  } catch (error) {
+    console.warn('Member activation check failed', error);
+  }
 }
 
 export async function initDatabase(): Promise<void> {
@@ -11705,16 +11712,63 @@ export async function setMemberPasscode(
 }
 
 /**
+ * Activates every member that has no credential record yet (old data,
+ * restored backups, imports, members added before PINs existed).
+ * Activation does NOT require a PIN: the record is created with a NULL
+ * passcode_hash, so the member counts as activated "without PIN" until a
+ * PIN is set. Safe to call repeatedly. Optionally limited to one group.
+ */
+export async function activateMembersWithoutCredentials(
+  groupId?: number,
+): Promise<number> {
+  const db = await getDatabase();
+  const timestamp = now();
+  const result = await db.runAsync(
+    `INSERT INTO member_credentials (
+       member_id, salt, passcode_hash, phone_eligible,
+       failed_attempts, locked_until, created_at, updated_at
+     )
+     SELECT
+       m.id,
+       lower(hex(randomblob(16))),
+       NULL,
+       CASE WHEN TRIM(COALESCE(m.phone, '')) <> '' THEN 1 ELSE 0 END,
+       0, NULL, ?, ?
+     FROM members m
+     WHERE NOT EXISTS (
+       SELECT 1 FROM member_credentials c WHERE c.member_id = m.id
+     )
+     ${groupId ? 'AND m.group_id = ?' : ''}`,
+    ...(groupId ? [timestamp, timestamp, groupId] : [timestamp, timestamp]),
+  );
+  // Rows that exist but have an empty salt cannot hash a PIN later; repair.
+  await db.runAsync(
+    `UPDATE member_credentials
+     SET salt = lower(hex(randomblob(16))), updated_at = ?
+     WHERE salt IS NULL OR salt = ''`,
+    timestamp,
+  );
+  return Number(result.changes ?? 0);
+}
+
+/**
  * Verifies a passcode for a member of the requested group.
  * Five failed attempts cause a 15-minute lockout.
+ *
+ * options.allowNoPin: when true, a member who has never set a PIN is
+ * treated as activated and verification succeeds without a PIN (their
+ * role is still returned so the caller can check it). A member who HAS a
+ * PIN must always enter it correctly.
  */
 export async function verifyMemberPasscode(
   memberId: number,
   groupId: number,
   passcode: string,
-  options: { requirePhone?: boolean } = {},
+  options: { requirePhone?: boolean; allowNoPin?: boolean } = {},
 ): Promise<MemberPasscodeVerificationResult> {
-  if (!isValidPasscode(passcode)) {
+  const allowNoPin = options.allowNoPin === true;
+  const pinFormatOk = isValidPasscode(passcode);
+  if (!pinFormatOk && !allowNoPin) {
     return { success: false, reason: 'invalid_passcode' };
   }
 
@@ -11771,7 +11825,22 @@ export async function verifyMemberPasscode(
   }
 
   if (!row.salt || !row.passcode_hash) {
+    if (allowNoPin) {
+      // Member is active but has no PIN: activate them (create the
+      // credential record if it is missing) and accept without a PIN.
+      await activateMembersWithoutCredentials(Number(row.group_id));
+      return {
+        success: true,
+        memberId,
+        groupId: Number(row.group_id),
+        memberRole: isMemberExecutive(row) ? 'executive' : 'ordinary',
+      };
+    }
     return { success: false, reason: 'not_activated' };
+  }
+
+  if (!pinFormatOk) {
+    return { success: false, reason: 'invalid_passcode' };
   }
 
   if (row.locked_until) {
