@@ -19,7 +19,6 @@ import {
   getMembersByGroupId,
   getHistoricalMigrationImports,
   getHistoricalMigrationDrafts,
-  verifyMemberPasscode,
   type HistoricalMigrationDraft,
 } from '../database/database';
 
@@ -73,6 +72,31 @@ const getImportId = (d: any) => {
 };
 
 const getAmountValue = (d: any) => toAmount(d.amount);
+
+// === ADMIN PIN - SAME PIN USED TO OPEN APP / RECOVER BACKUP ===
+// This must match the key you use in your App Lock / Backup screen.
+// If your Admin PIN is stored under a different AsyncStorage key,
+// add that key to this list.
+const ADMIN_PIN_KEYS = [
+  'EBADSAVE_ADMIN_PIN',
+  'admin_pin',
+  'adminPin',
+  'app_pin',
+  'appPin',
+  'backup_pin',
+  'backupPin',
+  'ADMIN_PIN',
+];
+
+const getStoredAdminPin = async (): Promise<string | null> => {
+  for (let i = 0; i < ADMIN_PIN_KEYS.length; i++) {
+    const v = await AsyncStorage.getItem(ADMIN_PIN_KEYS[i]);
+    if (v && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return null;
+};
 
 export default function HistoricalMigrationReviewScreen({
   route,
@@ -285,39 +309,33 @@ export default function HistoricalMigrationReviewScreen({
 
     const entered = pin.trim();
 
-    if (!/^[0-9]{6,12}$/.test(entered)) {
+    if (!/^[0-9]{4,12}$/.test(entered)) {
       Alert.alert(
         'Invalid PIN',
-        'Enter Executive PIN.'
+        'Enter Admin PIN.'
       );
       return;
     }
 
-    if (!executiveMemberId || !groupId) {
-      Alert.alert('Wrong PIN', 'Enter Executive PIN.');
+    if (!groupId) {
+      Alert.alert('Wrong PIN', 'Enter Admin PIN.');
       return;
     }
 
     setVerifying(true);
 
     try {
-      const result = await verifyMemberPasscode(
-        executiveMemberId,
-        groupId,
-        entered,
-        { requirePhone: false }
-      );
+      // FIX: Check Admin PIN (open app / backup PIN), NOT member registration PIN.
+      const storedAdminPin = await getStoredAdminPin();
 
-      // SECURITY: Every failure looks the same.
-      // No name, no ID, no hint, no "go create PIN".
-      // If you don't know the PIN, you are blocked.
-      if (result.success === false) {
-        Alert.alert('Wrong PIN', 'Enter Executive PIN.');
+      if (!storedAdminPin) {
+        Alert.alert('Wrong PIN', 'Enter Admin PIN.');
         return;
       }
 
-      if (result.memberRole !== 'executive') {
-        Alert.alert('Wrong PIN', 'Enter Executive PIN.');
+      // SECURITY: Every failure looks the same.
+      if (entered !== storedAdminPin) {
+        Alert.alert('Wrong PIN', 'Enter Admin PIN.');
         return;
       }
 
@@ -342,7 +360,7 @@ export default function HistoricalMigrationReviewScreen({
           '.'
       );
     } catch (e: any) {
-      Alert.alert('Wrong PIN', 'Enter Executive PIN.');
+      Alert.alert('Wrong PIN', 'Enter Admin PIN.');
     } finally {
       setVerifying(false);
     }
@@ -402,7 +420,7 @@ export default function HistoricalMigrationReviewScreen({
             <View style={styles.notice}>
               <Text style={styles.noticeText}>
                 Not confirmed yet. Check all members, then Confirm
-                with Executive PIN.
+                with Admin PIN.
               </Text>
             </View>
           )}
@@ -591,11 +609,11 @@ export default function HistoricalMigrationReviewScreen({
           ) : (
             <View style={styles.pinCard}>
               <Text style={styles.pinTitle}>
-                Enter Executive PIN
+                Enter Admin PIN
               </Text>
 
               <Text style={styles.label}>
-                Executive PIN (6–12 digits)
+                Admin PIN (4–12 digits)
               </Text>
 
               <View style={styles.pinInputRow}>
@@ -607,7 +625,7 @@ export default function HistoricalMigrationReviewScreen({
                     )
                   }
                   style={styles.pinInput}
-                  placeholder="Enter Executive PIN"
+                  placeholder="Enter Admin PIN"
                   placeholderTextColor="#94a3b8"
                   keyboardType="number-pad"
                   secureTextEntry={!pinVisible}
@@ -628,7 +646,7 @@ export default function HistoricalMigrationReviewScreen({
               </View>
 
               <Text style={styles.help}>
-                Only the executive who opened this app knows this PIN.
+                Use the same Admin PIN you use to open the app / recover backup.
               </Text>
 
               <TouchableOpacity
