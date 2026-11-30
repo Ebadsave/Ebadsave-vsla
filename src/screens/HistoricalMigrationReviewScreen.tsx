@@ -99,9 +99,6 @@ export default function HistoricalMigrationReviewScreen({
   const CONFIRM_KEY = 'hm_confirm_' + groupId;
   const TRUST_DAYS = 20;
 
-  // Who are we actually verifying? Show it so Wrong Executive is visible.
-  const executive = members.find((m) => m.id === executiveMemberId);
-
   const load = useCallback(async () => {
     setLoading(true);
 
@@ -283,7 +280,6 @@ export default function HistoricalMigrationReviewScreen({
     setShowPin(true);
   };
 
-  // Verify the PIN against the existing salted SHA-256 credential.
   const confirmWithPin = async () => {
     if (verifying) return;
 
@@ -292,16 +288,13 @@ export default function HistoricalMigrationReviewScreen({
     if (!/^[0-9]{6,12}$/.test(entered)) {
       Alert.alert(
         'Invalid PIN',
-        'Administrator PIN must contain 6 to 12 digits.'
+        'Enter Executive PIN.'
       );
       return;
     }
 
     if (!executiveMemberId || !groupId) {
-      Alert.alert(
-        'Administrator unavailable',
-        'Administrator account information is missing. Go back and reopen this page.'
-      );
+      Alert.alert('Wrong PIN', 'Enter Executive PIN.');
       return;
     }
 
@@ -315,60 +308,21 @@ export default function HistoricalMigrationReviewScreen({
         { requirePhone: false }
       );
 
-      // Explicit false comparison fixes TypeScript narrowing.
+      // SECURITY: Every failure looks the same.
+      // No name, no ID, no hint, no "go create PIN".
+      // If you don't know the PIN, you are blocked.
       if (result.success === false) {
-        const reason = result.reason;
-
-        // THE REAL FIX: not_activated means THIS executive has no PIN in DB.
-        // It does NOT mean you typed wrong PIN. Show WHO is being checked.
-        if (reason === 'not_activated') {
-          Alert.alert(
-            'No PIN For This Executive',
-            `The executive being checked is:\n\n${executive ? executive.full_name : 'Unknown'} (ID ${executiveMemberId}, Group ${groupId})\n\nThis account has NO PIN created in the database.\n\nFix: Log out and log in as the executive who DID create a PIN, OR go to that executive's Profile > Create / Change PIN, then come back here.`
-          );
-          return;
-        }
-
-        const messages: Record<string, string> = {
-          invalid_passcode:
-            'Enter a PIN containing 6 to 12 digits.',
-          member_not_found:
-            `Administrator account was not found. (ID ${executiveMemberId}, Group ${groupId})`,
-          member_inactive:
-            'Administrator account is inactive.',
-          wrong_group:
-            'Administrator belongs to another group.',
-          phone_required:
-            'Administrator phone verification is required.',
-          locked:
-            'Too many incorrect attempts. Try again after 15 minutes.',
-          incorrect_passcode:
-            'The PIN is incorrect. Enter the current administrator PIN.',
-        };
-
-        Alert.alert(
-          reason === 'locked'
-            ? 'Account temporarily locked'
-            : 'Wrong PIN',
-          messages[reason] || 'PIN verification failed.'
-        );
-
+        Alert.alert('Wrong PIN', 'Enter Executive PIN.');
         return;
       }
 
       if (result.memberRole !== 'executive') {
-        Alert.alert(
-          'Not authorized',
-          'Only an authorized executive account can confirm these records.'
-        );
+        Alert.alert('Wrong PIN', 'Enter Executive PIN.');
         return;
       }
 
-      // PIN successfully verified.
       const until = new Date();
-
       until.setDate(until.getDate() + TRUST_DAYS);
-
       const confirmationDate = until.toISOString();
 
       await AsyncStorage.setItem(
@@ -388,12 +342,7 @@ export default function HistoricalMigrationReviewScreen({
           '.'
       );
     } catch (e: any) {
-      Alert.alert(
-        'Verification failed',
-        e && e.message
-          ? e.message
-          : 'Could not verify the administrator PIN. Try again.'
-      );
+      Alert.alert('Wrong PIN', 'Enter Executive PIN.');
     } finally {
       setVerifying(false);
     }
@@ -433,11 +382,7 @@ export default function HistoricalMigrationReviewScreen({
 
           <View style={styles.header}>
             <Text style={styles.kicker}>EBADSAVE VSLA</Text>
-
-            <Text style={styles.title}>
-              Check All Records
-            </Text>
-
+            <Text style={styles.title}>Check All Records</Text>
             <Text style={styles.sub}>
               {bookName || 'Old Book'} - Summary of all members
             </Text>
@@ -449,7 +394,6 @@ export default function HistoricalMigrationReviewScreen({
                 CONFIRMED - Trust rests until{' '}
                 {formatDDMMYYYY(confirmedUntil)}
               </Text>
-
               <Text style={styles.help}>
                 No PIN needed until that date.
               </Text>
@@ -458,34 +402,10 @@ export default function HistoricalMigrationReviewScreen({
             <View style={styles.notice}>
               <Text style={styles.noticeText}>
                 Not confirmed yet. Check all members, then Confirm
-                with Administrator PIN.
+                with Executive PIN.
               </Text>
             </View>
           )}
-
-          {/* SHOW WHO WILL BE VERIFIED - prevents Wrong Executive bug */}
-          <View style={styles.summaryCard}>
-            <Text style={styles.summaryTitle}>
-              Verifying As Executive
-            </Text>
-            <View style={styles.detailRow}>
-              <Text style={styles.rowLabel}>Executive</Text>
-              <Text style={styles.rowValue}>
-                {executive ? executive.full_name : 'Unknown'}
-              </Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.rowLabel}>Member ID</Text>
-              <Text style={styles.rowValue}>{executiveMemberId}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.rowLabel}>Group ID</Text>
-              <Text style={styles.rowValue}>{groupId}</Text>
-            </View>
-            <Text style={styles.help}>
-              If this is NOT the executive who created the PIN, log out and log in as the correct executive.
-            </Text>
-          </View>
 
           <View style={styles.summaryCard}>
             <Text style={styles.summaryTitle}>
@@ -599,7 +519,6 @@ export default function HistoricalMigrationReviewScreen({
                     <Text style={styles.rowLabel}>
                       Loan Due Date
                     </Text>
-
                     <Text
                       style={
                         s.overdue
@@ -672,11 +591,11 @@ export default function HistoricalMigrationReviewScreen({
           ) : (
             <View style={styles.pinCard}>
               <Text style={styles.pinTitle}>
-                Administrator Verification
+                Enter Executive PIN
               </Text>
 
               <Text style={styles.label}>
-                Administrator PIN (6–12 digits)
+                Executive PIN (6–12 digits)
               </Text>
 
               <View style={styles.pinInputRow}>
@@ -688,7 +607,7 @@ export default function HistoricalMigrationReviewScreen({
                     )
                   }
                   style={styles.pinInput}
-                  placeholder="Enter administrator PIN"
+                  placeholder="Enter Executive PIN"
                   placeholderTextColor="#94a3b8"
                   keyboardType="number-pad"
                   secureTextEntry={!pinVisible}
@@ -709,8 +628,7 @@ export default function HistoricalMigrationReviewScreen({
               </View>
 
               <Text style={styles.help}>
-                Enter the current PIN belonging to the executive
-                account that opened this migration.
+                Only the executive who opened this app knows this PIN.
               </Text>
 
               <TouchableOpacity
@@ -758,50 +676,41 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#f3f6f4',
   },
-
   keyboardArea: {
     flex: 1,
   },
-
   scroll: {
     flex: 1,
   },
-
   center: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-
   content: {
     flexGrow: 1,
     padding: 13,
     paddingBottom: 110,
   },
-
   back: {
     paddingVertical: 10,
   },
-
   backText: {
     color: '#166534',
     fontWeight: '500',
     fontSize: 13,
   },
-
   header: {
     backgroundColor: '#14532d',
     borderRadius: 16,
     padding: 17,
     marginBottom: 16,
   },
-
   kicker: {
     color: '#bbf7d0',
     fontSize: 10,
     fontWeight: '500',
   },
-
   title: {
     color: '#fff',
     fontSize: 19,
@@ -809,14 +718,12 @@ const styles = StyleSheet.create({
     lineHeight: 25,
     marginTop: 7,
   },
-
   sub: {
     color: '#f0fdf4',
     fontSize: 12,
     lineHeight: 18,
     marginTop: 7,
   },
-
   label: {
     fontSize: 13,
     fontWeight: '600',
@@ -824,7 +731,6 @@ const styles = StyleSheet.create({
     marginTop: 12,
     marginBottom: 8,
   },
-
   groupTitle: {
     flex: 1,
     fontSize: 17,
@@ -832,14 +738,12 @@ const styles = StyleSheet.create({
     lineHeight: 23,
     color: '#111827',
   },
-
   groupCode: {
     fontSize: 12,
     fontWeight: '400',
     color: '#64748b',
     marginTop: 5,
   },
-
   detailRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -849,14 +753,12 @@ const styles = StyleSheet.create({
     rowGap: 4,
     marginTop: 8,
   },
-
   rowLabel: {
     flex: 1,
     fontSize: 12,
     fontWeight: '500',
     color: '#334155',
   },
-
   rowValue: {
     fontSize: 12,
     fontWeight: '600',
@@ -864,7 +766,6 @@ const styles = StyleSheet.create({
     textAlign: 'right',
     flexShrink: 0,
   },
-
   summaryCard: {
     backgroundColor: '#eff6ff',
     borderWidth: 1,
@@ -873,14 +774,12 @@ const styles = StyleSheet.create({
     padding: 13,
     marginTop: 14,
   },
-
   summaryTitle: {
     fontSize: 13,
     fontWeight: '700',
     color: '#1e3a8a',
     marginBottom: 5,
   },
-
   draftCard: {
     backgroundColor: '#fff',
     borderWidth: 1,
@@ -889,25 +788,21 @@ const styles = StyleSheet.create({
     padding: 13,
     marginTop: 10,
   },
-
   overdueCard: {
     borderColor: '#dc2626',
     borderWidth: 1,
     backgroundColor: '#fef2f2',
   },
-
   overdueText: {
     fontSize: 12,
     fontWeight: '700',
     color: '#dc2626',
   },
-
   row: {
     flexDirection: 'row',
     gap: 8,
     marginTop: 12,
   },
-
   smallButton: {
     flex: 1,
     backgroundColor: '#dbeafe',
@@ -915,13 +810,11 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: 'center',
   },
-
   smallText: {
     color: '#1d4ed8',
     fontWeight: '600',
     fontSize: 12,
   },
-
   primary: {
     minHeight: 52,
     backgroundColor: '#16a34a',
@@ -932,14 +825,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 12,
   },
-
   primaryText: {
     color: '#fff',
     fontSize: 13,
     fontWeight: '700',
     textAlign: 'center',
   },
-
   secondary: {
     minHeight: 46,
     padding: 12,
@@ -947,13 +838,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginTop: 5,
   },
-
   secondaryText: {
     color: '#475569',
     fontWeight: '600',
     fontSize: 14,
   },
-
   notice: {
     backgroundColor: '#fef3c7',
     borderColor: '#f59e0b',
@@ -962,13 +851,11 @@ const styles = StyleSheet.create({
     padding: 12,
     marginBottom: 10,
   },
-
   noticeText: {
     color: '#92400e',
     fontSize: 12,
     lineHeight: 18,
   },
-
   confirmedBox: {
     backgroundColor: '#f0fdf4',
     borderColor: '#86efac',
@@ -977,21 +864,18 @@ const styles = StyleSheet.create({
     padding: 12,
     marginBottom: 10,
   },
-
   confirmedText: {
     fontSize: 12,
     fontWeight: '700',
     color: '#166534',
     lineHeight: 18,
   },
-
   help: {
     fontSize: 12,
     color: '#64748b',
     lineHeight: 18,
     marginTop: 8,
   },
-
   pinCard: {
     backgroundColor: '#fff',
     borderWidth: 1,
@@ -1001,13 +885,11 @@ const styles = StyleSheet.create({
     marginTop: 16,
     marginBottom: 20,
   },
-
   pinTitle: {
     fontSize: 16,
     fontWeight: '700',
     color: '#14532d',
   },
-
   pinInputRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1017,7 +899,6 @@ const styles = StyleSheet.create({
     backgroundColor: '#fff',
     minHeight: 52,
   },
-
   pinInput: {
     flex: 1,
     minWidth: 0,
@@ -1027,20 +908,17 @@ const styles = StyleSheet.create({
     color: '#111827',
     letterSpacing: 3,
   },
-
   eyeButton: {
     paddingHorizontal: 12,
     paddingVertical: 13,
     borderLeftWidth: 1,
     borderLeftColor: '#e2e8f0',
   },
-
   eyeText: {
     fontSize: 12,
     fontWeight: '700',
     color: '#166534',
   },
-
   disabled: {
     opacity: 0.55,
   },
