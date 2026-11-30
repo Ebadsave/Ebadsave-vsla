@@ -196,9 +196,6 @@ export default function HistoricalMigrationReviewScreen({
     }
     setVerifying(true);
     try {
-      // CORRECT: Check the passcode of the executive/admin member who opened the app.
-      // This is the same PIN used for member registration / opening app / backup.
-      // NOT a separate AsyncStorage PIN.
       const result = await verifyMemberPasscode(
         executiveMemberId,
         groupId,
@@ -211,9 +208,11 @@ export default function HistoricalMigrationReviewScreen({
         return;
       }
 
-      // FIX: Allow BOTH roles, like your other code does:
-      // if (role === 'executive' || role === 'admin') return true;
-      if (result.memberRole !== 'executive' && result.memberRole !== 'admin') {
+      // FIX TS2367: Cast to string BEFORE comparing.
+      // Do NOT do: result.memberRole !== 'executive' && result.memberRole !== 'admin'
+      // TypeScript narrows to 'ordinary' after first check and then errors on 'admin'.
+      const role = String(result.memberRole);
+      if (role !== 'executive' && role !== 'admin') {
         Alert.alert('Wrong PIN', 'Enter Admin / Executive PIN.');
         return;
       }
