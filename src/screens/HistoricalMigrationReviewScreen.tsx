@@ -288,13 +288,13 @@ export default function HistoricalMigrationReviewScreen({
     if (!/^[0-9]{6,12}$/.test(entered)) {
       Alert.alert(
         'Invalid PIN',
-        'Enter Executive PIN.'
+        'Enter Admin PIN.'
       );
       return;
     }
 
     if (!executiveMemberId || !groupId) {
-      Alert.alert('Wrong PIN', 'Enter Executive PIN.');
+      Alert.alert('Wrong PIN', 'Enter Admin PIN.');
       return;
     }
 
@@ -302,7 +302,7 @@ export default function HistoricalMigrationReviewScreen({
 
     try {
       const result = await verifyMemberPasscode(
-        executiveMemberId,
+    AdministratorId,
         groupId,
         entered,
         { requirePhone: false }
