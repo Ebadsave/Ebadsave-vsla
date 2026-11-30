@@ -186,12 +186,12 @@ export default function HistoricalMigrationReviewScreen({
   const confirmWithPin = async () => {
     if (verifying) return;
     const entered = pin.trim();
-    if (!/^[0-9]{6,12}$/.test(entered)) {
-      Alert.alert('Invalid PIN', 'Enter 6–12 digit PIN.');
+    if (entered && !/^[0-9]{6,12}$/.test(entered)) {
+      Alert.alert('Invalid PIN', 'Enter a 6–12 digit PIN.');
       return;
     }
     if (!executiveMemberId || !groupId) {
-      Alert.alert('DEBUG', 'Missing IDs. executiveMemberId=' + executiveMemberId + ' groupId=' + groupId);
+      Alert.alert('Cannot confirm', 'Executive or group was not selected. Go back and open this screen again.');
       return;
     }
     setVerifying(true);
@@ -200,22 +200,28 @@ export default function HistoricalMigrationReviewScreen({
         executiveMemberId,
         groupId,
         entered,
-        { requirePhone: false }
+        { requirePhone: false, allowNoPin: true }
       );
 
-      // DEBUG ONLY - Remove after one test. Shows the real reason.
-      Alert.alert(
-        'DEBUG RESULT',
-        'memberId=' + executiveMemberId +
-        ' groupId=' + groupId +
-        ' success=' + String(result?.success) +
-        ' role=' + String(result?.memberRole) +
-        ' full=' + JSON.stringify(result)
-      );
-
-      if (result.success === false) return;
+      if (result.success === false) {
+        const messages: Record<string, string> = {
+          invalid_passcode: 'Enter your 6–12 digit PIN.',
+          incorrect_passcode: 'Wrong PIN. Please try again.',
+          locked: 'Too many wrong attempts. Try again in 15 minutes.',
+          member_not_found: 'This executive was not found on this phone.',
+          member_inactive: 'This member is not active.',
+          wrong_group: 'This member belongs to a different group.',
+          phone_required: 'A registered phone number is required.',
+          not_activated: 'This member is not activated yet. Please try again.',
+        };
+        Alert.alert('Cannot confirm', messages[String(result.reason)] || 'Confirmation failed.');
+        return;
+      }
       const role = String(result.memberRole);
-      if (role !== 'executive' && role !== 'admin') return;
+      if (role !== 'executive' && role !== 'admin') {
+        Alert.alert('Not allowed', 'Only an executive or admin can confirm all records.');
+        return;
+      }
 
       const until = new Date();
       until.setDate(until.getDate() + TRUST_DAYS);
@@ -227,7 +233,7 @@ export default function HistoricalMigrationReviewScreen({
       setPinVisible(false);
       Alert.alert('Confirmed', 'All records confirmed successfully. Trust rests for 20 days until ' + formatDDMMYYYY(confirmationDate) + '.');
     } catch (e: any) {
-      Alert.alert('DEBUG ERROR', 'memberId=' + executiveMemberId + ' groupId=' + groupId + ' error=' + (e?.message || String(e)));
+      Alert.alert('Confirmation failed', e?.message || String(e));
     } finally {
       setVerifying(false);
     }
@@ -304,14 +310,13 @@ export default function HistoricalMigrationReviewScreen({
           ) : (
             <View style={styles.pinCard}>
               <Text style={styles.pinTitle}>Enter Admin / Executive PIN</Text>
-              <Text style={styles.label}>Admin / Executive PIN (6–12 digits)</Text>
+              <Text style={styles.label}>Admin / Executive PIN (6–12 digits). Leave blank if no PIN has been set.</Text>
               <View style={styles.pinInputRow}>
                 <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Admin / Executive PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
                 <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
                   <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
                 </TouchableOpacity>
               </View>
-              <Text style={styles.help}>DEBUG BUILD - Will show memberId / role / success.</Text>
               <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
                 {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>CONFIRM WITH PIN</Text>}
               </TouchableOpacity>
