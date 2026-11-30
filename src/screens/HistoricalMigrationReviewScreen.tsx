@@ -191,31 +191,31 @@ export default function HistoricalMigrationReviewScreen({
       return;
     }
     if (!executiveMemberId || !groupId) {
-      Alert.alert('Wrong PIN', 'Enter Admin / Executive PIN.');
+      Alert.alert('DEBUG', 'Missing IDs. executiveMemberId=' + executiveMemberId + ' groupId=' + groupId);
       return;
     }
     setVerifying(true);
     try {
-      const result = await verifyMemberPasscode(
+      const result: any = await verifyMemberPasscode(
         executiveMemberId,
         groupId,
         entered,
         { requirePhone: false }
       );
 
-      if (result.success === false) {
-        Alert.alert('Wrong PIN', 'Enter Admin / Executive PIN.');
-        return;
-      }
+      // DEBUG ONLY - Remove after one test. Shows the real reason.
+      Alert.alert(
+        'DEBUG RESULT',
+        'memberId=' + executiveMemberId +
+        ' groupId=' + groupId +
+        ' success=' + String(result?.success) +
+        ' role=' + String(result?.memberRole) +
+        ' full=' + JSON.stringify(result)
+      );
 
-      // FIX TS2367: Cast to string BEFORE comparing.
-      // Do NOT do: result.memberRole !== 'executive' && result.memberRole !== 'admin'
-      // TypeScript narrows to 'ordinary' after first check and then errors on 'admin'.
+      if (result.success === false) return;
       const role = String(result.memberRole);
-      if (role !== 'executive' && role !== 'admin') {
-        Alert.alert('Wrong PIN', 'Enter Admin / Executive PIN.');
-        return;
-      }
+      if (role !== 'executive' && role !== 'admin') return;
 
       const until = new Date();
       until.setDate(until.getDate() + TRUST_DAYS);
@@ -227,7 +227,7 @@ export default function HistoricalMigrationReviewScreen({
       setPinVisible(false);
       Alert.alert('Confirmed', 'All records confirmed successfully. Trust rests for 20 days until ' + formatDDMMYYYY(confirmationDate) + '.');
     } catch (e: any) {
-      Alert.alert('Wrong PIN', 'Enter Admin / Executive PIN.');
+      Alert.alert('DEBUG ERROR', 'memberId=' + executiveMemberId + ' groupId=' + groupId + ' error=' + (e?.message || String(e)));
     } finally {
       setVerifying(false);
     }
@@ -311,7 +311,7 @@ export default function HistoricalMigrationReviewScreen({
                   <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
                 </TouchableOpacity>
               </View>
-              <Text style={styles.help}>Use the PIN of the executive / admin who opened this app. Same PIN as member registration.</Text>
+              <Text style={styles.help}>DEBUG BUILD - Will show memberId / role / success.</Text>
               <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
                 {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>CONFIRM WITH PIN</Text>}
               </TouchableOpacity>
