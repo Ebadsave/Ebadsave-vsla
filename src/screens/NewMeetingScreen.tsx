@@ -12,7 +12,7 @@ import {
   View,
 } from 'react-native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import * * as FileSystem from 'expo-file-system/legacy';
+import *  as FileSystem from 'expo-file-system/legacy';
 import { RootStackParamList } from '../../App'; 
 import { autoOpenMeeting, autoCloseMeeting } from '../services/BluetoothNearby';
 import {
