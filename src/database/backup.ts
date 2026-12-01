@@ -267,8 +267,9 @@ export async function exportDatabaseBackup(): Promise<{
       throw new Error('The backup file could not be verified after saving.');
     }
 
+    // FIXED: this block previously contained a stray "const".
     const savedContents = await FileSystem.readAsStringAsync(filePath, {
-      const
+      encoding: FileSystem.EncodingType.UTF8,
     });
     parseAndValidateBackup(savedContents);
     await pruneLocalBackupFiles(MAX_LOCAL_BACKUP_FILES);
@@ -410,4 +411,4 @@ export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+  }
