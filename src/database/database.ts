@@ -1,3 +1,5 @@
+import { normalizePhone, phoneExample, phoneLocalExample } from '../utils/phone';
+import { cur, setActiveCurrency, normalizeCurrency, currencyForCountry, DEFAULT_CURRENCY } from '../utils/currency';
 import { cloudflareRequest } from '../services/cloudflareApi';
 import { CLOUDFLARE_ENDPOINTS } from '../config/cloudflare';
 import * as SQLite from 'expo-sqlite';
@@ -3380,6 +3382,7 @@ export async function createGroup(
   isTestGroup: boolean = false,
   reservedGroupNumber?: number,
   cloudflareGroupId?: string,
+  currency?: string,
 ): Promise<number> {
   if (!isTestGroup && (!Number.isInteger(reservedGroupNumber) || reservedGroupNumber! < GROUP_START || reservedGroupNumber! > GROUP_END)) {
     throw new Error('A Cloudflare-reserved production group number is required.');
@@ -3422,6 +3425,12 @@ export async function createGroup(
 
   const timestamp = now();
 
+  // The group's currency is chosen at registration (default: the country's
+  // usual currency, otherwise UGX). It is locked after the first record.
+  const groupCurrency = normalizeCurrency(
+    currency || currencyForCountry(cleanCountry) || DEFAULT_CURRENCY,
+  );
+
   const result =
     await db.runAsync(
       `INSERT INTO groups (
@@ -3429,16 +3438,18 @@ export async function createGroup(
         group_name,
         district,
         country,
+        currency,
         status,
         created_at,
         last_activity_at,
         cloudflare_group_id
       )
-      VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
       groupNumber,
       cleanName,
       cleanDistrict,
       cleanCountry,
+      groupCurrency,
       timestamp,
       timestamp,
       cloudflareGroupId ?? null,
@@ -3469,6 +3480,7 @@ export async function registerGroup(input: {
   groupName: string;
   district: string;
   country: string;
+  currency?: string;
   isTestGroup?: boolean;
 }): Promise<GroupRecord> {
   if (input.isTestGroup === true) {
@@ -3477,6 +3489,9 @@ export async function registerGroup(input: {
       input.district,
       input.country,
       true,
+      undefined,
+      undefined,
+      input.currency,
     );
     const testGroup = await getGroupById(groupId);
     if (!testGroup) throw new Error('Test group was created but could not be loaded.');
@@ -3490,6 +3505,7 @@ export async function registerGroupWithCloudflare(input: {
   groupName: string;
   district: string;
   country: string;
+  currency?: string;
 }): Promise<GroupRecord> {
   const groupName = normalizeText(input.groupName);
   const district = normalizeText(input.district);
@@ -3505,7 +3521,7 @@ export async function registerGroupWithCloudflare(input: {
     throw new Error('Cloudflare did not return a valid production group reservation.');
   }
 
-  const groupId = await createGroup(groupName, district, country, false, reservation.groupNumber, reservation.groupId);
+  const groupId = await createGroup(groupName, district, country, false, reservation.groupNumber, reservation.groupId, input.currency);
   const group = await getGroupById(groupId);
   if (!group) throw new Error('Cloudflare reserved the group number, but the local group could not be loaded. Contact support; do not register again.');
   return group;
@@ -3768,12 +3784,39 @@ export async function getGroupById(
 ): Promise<GroupRecord | null> {
   const db = await getDatabase();
 
-  return db.getFirstAsync<GroupRecord>(
+  const group = await db.getFirstAsync<GroupRecord>(
     `${GROUP_SELECT}
      WHERE id = ?
      LIMIT 1`,
     groupId,
   );
+  // Every screen shows amounts in the group's own currency.
+  if (group) setActiveCurrency(group.currency);
+  return group;
+}
+
+/**
+ * Changes a group's currency ONLY while the group has no money records at
+ * all (no meetings, transactions, loans or historical entries). After the
+ * first record the currency is locked so old amounts never change meaning.
+ */
+export async function setGroupCurrency(groupId: number, currency: string): Promise<void> {
+  const code = String(currency ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code)) throw new Error('Choose a valid 3-letter currency code, for example UGX or KES.');
+  const db = await getDatabase();
+  const used = async (sql: string) =>
+    Number((await db.getFirstAsync<{ c: number }>(sql, groupId))?.c ?? 0) > 0;
+  const locked =
+    (await used('SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM financial_transactions WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM historical_migration_imports WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM member_opening_balances WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM loan_records WHERE group_id = ?'));
+  if (locked) {
+    throw new Error('The currency is locked because this group already has records. It cannot be changed.');
+  }
+  await db.runAsync('UPDATE groups SET currency = ? WHERE id = ?', code, groupId);
+  setActiveCurrency(code);
 }
 
 export async function updateGroup(
@@ -6818,7 +6861,7 @@ export async function recordSavings(
   const proposedTotal = alreadySaved + amount;
 
   if (proposedTotal > maximumAmount + 0.000001) {
-    const money = (value: number) => `UGX ${Math.round(value).toLocaleString()}`;
+    const money = (value: number) => `${cur()} ${Math.round(value).toLocaleString()}`;
     throw new Error(
       `Maximum savings reached for this meeting. The group allows ${maximumShares} shares (${money(maximumAmount)}) per meeting. ` +
       `This member has already saved ${money(alreadySaved)} and can save only ${money(remainingAllowance)} more in this meeting.`,
@@ -11126,7 +11169,7 @@ export async function closeMeeting(
 
   if (!reconciliation.balanced) {
     throw new Error(
-      `Cash does not balance. Expected UGX ${reconciliation.expectedCash.toLocaleString()}, but cash in box is UGX ${reconciliation.cashAtHand.toLocaleString()}. Difference: UGX ${Math.abs(reconciliation.difference).toLocaleString()}.`,
+      `Cash does not balance. Expected ${cur()} ${reconciliation.expectedCash.toLocaleString()}, but cash in box is ${cur()} ${reconciliation.cashAtHand.toLocaleString()}. Difference: ${cur()} ${Math.abs(reconciliation.difference).toLocaleString()}.`,
     );
   }
 
@@ -11574,30 +11617,28 @@ export type AppAccessProgress = {
 const APP_AUTH_MAX_FAILED_ATTEMPTS = 5;
 const APP_AUTH_LOCK_MINUTES = 15;
 
-function normalizeUgandanPhoneNumber(
+/**
+ * Returns the number in international form (+2547...), or null if it is
+ * not a valid East African / neighbouring-country number. `country` is the
+ * group's country, used to read local numbers such as 0712345678.
+ */
+function normalizeGroupPhoneNumber(
   phone: string | null | undefined,
+  country?: string | null,
 ): string | null {
-  const raw = normalizeText(phone);
-  if (!raw) return null;
+  const result = normalizePhone(normalizeText(phone), country);
+  return result ? result : null;
+}
 
-  const compact = raw.replace(/[\s()-]/g, '');
-
-  // Accept local Ugandan mobile format, e.g. 0772123456.
-  if (/^0[0-9]{9}$/.test(compact)) {
-    return `+256${compact.slice(1)}`;
-  }
-
-  // Accept international format, e.g. +256772123456.
-  if (/^\+256[0-9]{9}$/.test(compact)) {
-    return compact;
-  }
-
-  // Also accept the country code without a leading plus.
-  if (/^256[0-9]{9}$/.test(compact)) {
-    return `+${compact}`;
-  }
-
-  return null;
+async function getGroupCountryById(
+  db: SQLite.SQLiteDatabase,
+  groupId: number,
+): Promise<string> {
+  const row = await db.getFirstAsync<{ country: string | null }>(
+    'SELECT country FROM groups WHERE id = ? LIMIT 1',
+    groupId,
+  );
+  return normalizeText(row?.country ?? '');
 }
 
 function isMemberExecutive(member: {
@@ -11660,11 +11701,16 @@ export async function setMemberPasscode(
   }
 
   const rawPhone = normalizeText(member.phone);
-  const normalizedPhone = normalizeUgandanPhoneNumber(rawPhone);
+  const memberGroupRow = await db.getFirstAsync<{ group_id: number }>(
+    'SELECT group_id FROM members WHERE id = ? LIMIT 1',
+    memberId,
+  );
+  const groupCountry = await getGroupCountryById(db, Number(memberGroupRow?.group_id ?? 0));
+  const normalizedPhone = normalizeGroupPhoneNumber(rawPhone, groupCountry);
 
   if (rawPhone && !normalizedPhone) {
     throw new Error(
-      'Enter a valid Ugandan phone number, such as 0772123456 or +256772123456.',
+      `Enter a valid phone number, such as ${phoneLocalExample(groupCountry)} or ${phoneExample(groupCountry)}.`,
     );
   }
 
@@ -11808,10 +11854,12 @@ export async function verifyHistoricalAdminPin(
   if (!m.passcode_hash) return { success: false, reason: 'no_pin' };
 
   const v = await verifyMemberPasscode(memberId, groupId, pin, { requirePhone: false });
-  if (v.success) return { success: true };
-  if (v.reason === 'not_activated') return { success: false, reason: 'no_pin' };
-  if (v.reason === 'phone_required') return { success: false, reason: 'incorrect_passcode' };
-  return { success: false, reason: v.reason };
+  if (v.success === false) {
+    if (v.reason === 'not_activated') return { success: false, reason: 'no_pin' };
+    if (v.reason === 'phone_required') return { success: false, reason: 'incorrect_passcode' };
+    return { success: false, reason: v.reason };
+  }
+  return { success: true };
 }
 
 /**
@@ -11874,7 +11922,10 @@ export async function verifyMemberPasscode(
   }
 
   if (options.requirePhone !== false) {
-    const normalizedPhone = normalizeUgandanPhoneNumber(row.phone);
+    const normalizedPhone = normalizeGroupPhoneNumber(
+      row.phone,
+      await getGroupCountryById(db, Number(row.group_id)),
+    );
     if (!normalizedPhone || Number(row.phone_eligible ?? 0) !== 1) {
       return { success: false, reason: 'phone_required' };
     }
@@ -13070,7 +13121,7 @@ export async function closeHistoricalMigration(input: {
     input.verified_outstanding_loans,
   ].map(Number);
   if (values.some((value) => !Number.isFinite(value) || value < 0)) {
-    throw new Error('Enter valid non-negative UGX figures for cash, insurance, fines and outstanding loans.');
+    throw new Error(`Enter valid non-negative ${cur()} figures for cash, insurance, fines and outstanding loans.`);
   }
   const notes = normalizeText(input.closure_notes || '');
   if (notes.length < 12) throw new Error('Enter a sign-off note of at least 12 characters describing the final ledger comparison.');
