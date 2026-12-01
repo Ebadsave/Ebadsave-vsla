@@ -1,6 +1,6 @@
 // src/services/BluetoothService.ts
 import BluetoothClassic, { BluetoothDevice } from 'react-native-bluetooth-classic';
-import * as FileSystem from 'expo-file-system/bluetooth';
+import * as FileSystem from 'expo-file-system/legacy';
 
 export type NearbyPhone = {
   name: string;
