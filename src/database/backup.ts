@@ -268,7 +268,7 @@ export async function exportDatabaseBackup(): Promise<{
     }
 
     const savedContents = await FileSystem.readAsStringAsync(filePath, {
-      encoding: FileSystem.EncodingType.UTF8,
+      const
     });
     parseAndValidateBackup(savedContents);
     await pruneLocalBackupFiles(MAX_LOCAL_BACKUP_FILES);
