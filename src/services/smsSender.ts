@@ -1,3 +1,4 @@
+import { normalizePhone } from '../utils/phone';
 // Sends SMS through the phone's own SIM (Android SmsManager). No internet, no gateway.
 // Every result is recorded in the local SQLite table `sms_history`.
 // Sending is NEVER blocked by SMS credit, and the app never touches airtime or Mobile Money.
@@ -75,15 +76,19 @@ async function db() {
   return database;
 }
 
-/** +2567XXXXXXXX for a valid Ugandan mobile number, otherwise null. */
-export function toUgandaSimNumber(value: string | null | undefined): string | null {
-  const n = (value || '').replace(/[\s()-]/g, '');
-  if (/^07\d{8}$/.test(n)) return `+256${n.slice(1)}`;
-  if (/^\+?2567\d{8}$/.test(n)) return `+${n.replace('+', '')}`;
-  return null;
+/**
+ * International number (+2547...) for any supported East African /
+ * neighbouring-country phone, otherwise null. Numbers are saved in
+ * international form; an old local number (07...) is read as Ugandan.
+ */
+export function toSimNumber(value: string | null | undefined): string | null {
+  const n = normalizePhone(value, 'Uganda');
+  return n ? n : null;
 }
-
-export const isValidUgandaPhone = (v: string | null | undefined) => toUgandaSimNumber(v) !== null;
+export const isValidPhoneNumber = (v: string | null | undefined) => toSimNumber(v) !== null;
+// Old names kept so existing imports keep working.
+export const toUgandaSimNumber = toSimNumber;
+export const isValidUgandaPhone = isValidPhoneNumber;
 
 async function ensureSendPermission(): Promise<boolean> {
   if (Platform.OS !== 'android') return false;

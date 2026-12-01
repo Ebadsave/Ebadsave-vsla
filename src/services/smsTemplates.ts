@@ -1,6 +1,7 @@
+import { cur } from '../utils/currency';
 // All SMS wording lives here so it is easy to change.
 
-const money = (value: number) => `UGX ${Math.round(Number(value) || 0).toLocaleString('en-US')}`;
+const money = (value: number) => `${cur()} ${Math.round(Number(value) || 0).toLocaleString('en-US')}`;
 
 const shortDate = (iso: string | null | undefined) => {
   if (!iso) return '';
