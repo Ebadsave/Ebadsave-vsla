@@ -23,6 +23,7 @@ import LoanRepaymentScreen from './src/screens/LoanRepaymentScreen';
 import LoansScreen from './src/screens/LoansScreen';
 import MiscellaneousExpenseScreen from './src/screens/MiscellaneousExpenseScreen';
 import ExpenditureScreen from './src/screens/ExpenditureScreen';
+import MiscellaneousTransactionsScreen from './src/screens/MiscellaneousTransactionsScreen';
 import BackupRestoreScreen from './src/screens/BackupRestoreScreen';
 import CloudflareAdminSetupScreen from './src/screens/CloudflareAdminSetupScreen';
 import CloudflarePassbookSyncScreen from './src/screens/CloudflarePassbookSyncScreen';
@@ -128,6 +129,11 @@ export type RootStackParamList = {
   Expenditure: {
     groupId: number;
     meetingId: number;
+  };
+  MiscellaneousTransactions: {
+    groupId: number;
+    executiveMemberId: number;
+    currency?: string;
   };
 };
 
@@ -364,6 +370,7 @@ export default function App() {
         <Stack.Screen name="Loans" component={LoansScreen} />
         <Stack.Screen name="MiscellaneousExpense" component={MiscellaneousExpenseScreen} />
         <Stack.Screen name="Expenditure" component={ExpenditureScreen} />
+        <Stack.Screen name="MiscellaneousTransactions" component={MiscellaneousTransactionsScreen} options={{ title: 'Miscellaneous Transactions' }} />
       </Stack.Navigator>
     </NavigationContainer>
   );
