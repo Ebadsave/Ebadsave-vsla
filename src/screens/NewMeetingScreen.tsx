@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -386,7 +387,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
       const result = await getMeetingCashReconciliation(openMeeting!.id, amount);
       setCashCheck({ expectedCash: result.expectedCash, difference: result.difference, balanced: result.balanced });
       if (!result.balanced) {
-        Alert.alert('Cash Does Not Balance', `Expected UGX ${result.expectedCash.toLocaleString()} but counted UGX ${amount.toLocaleString()}.`);
+        Alert.alert('Cash Does Not Balance', `Expected ${cur()} ${result.expectedCash.toLocaleString()} but counted ${cur()} ${amount.toLocaleString()}.`);
       }
     } catch (error) {
       setCashCheck(null);
@@ -438,7 +439,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
   };
 
   const formatAmount = (value: number | undefined) => {
-    return `UGX ${(value ?? 0).toLocaleString()}`;
+    return `${cur()} ${(value ?? 0).toLocaleString()}`;
   };
 
   const previousApproved =

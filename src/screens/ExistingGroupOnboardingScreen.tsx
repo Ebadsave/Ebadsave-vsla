@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -173,8 +174,8 @@ export default function ExistingGroupOnboardingScreen({ route, navigation }: Pro
           )}
 
           <View style={styles.summaryRow}>
-            <View style={styles.summaryCard}><Text style={styles.summaryLabel}>Opening savings</Text><Text style={styles.summaryValue}>UGX {totalSavings.toLocaleString()}</Text></View>
-            <View style={styles.summaryCard}><Text style={styles.summaryLabel}>Outstanding loans</Text><Text style={styles.summaryValue}>UGX {totalLoans.toLocaleString()}</Text></View>
+            <View style={styles.summaryCard}><Text style={styles.summaryLabel}>Opening savings</Text><Text style={styles.summaryValue}>{cur()} {totalSavings.toLocaleString()}</Text></View>
+            <View style={styles.summaryCard}><Text style={styles.summaryLabel}>Outstanding loans</Text><Text style={styles.summaryValue}>{cur()} {totalLoans.toLocaleString()}</Text></View>
           </View>
 
           {entries.length === 0 ? (
@@ -185,11 +186,11 @@ export default function ExistingGroupOnboardingScreen({ route, navigation }: Pro
               <Text style={styles.memberNumber}>{entry.memberNumber}</Text>
               <View style={styles.fieldRow}>
                 <View style={styles.fieldHalf}><Text style={styles.label}>Existing shares</Text><TextInput editable={!locked} keyboardType="number-pad" value={entry.shares} onChangeText={(v) => updateEntry(entry.memberId, 'shares', v)} placeholder="e.g. 40" style={styles.input} /></View>
-                <View style={styles.fieldHalf}><Text style={styles.label}>Share value (UGX)</Text><TextInput editable={!locked} keyboardType="numeric" value={entry.shareValue} onChangeText={(v) => updateEntry(entry.memberId, 'shareValue', v)} placeholder="e.g. 2000" style={styles.input} /></View>
+                <View style={styles.fieldHalf}><Text style={styles.label}>Share value ({cur()})</Text><TextInput editable={!locked} keyboardType="numeric" value={entry.shareValue} onChangeText={(v) => updateEntry(entry.memberId, 'shareValue', v)} placeholder="e.g. 2000" style={styles.input} /></View>
               </View>
-              <Text style={styles.label}>Verified total savings (UGX, optional)</Text>
+              <Text style={styles.label}>Verified total savings ({cur()}, optional)</Text>
               <TextInput editable={!locked} keyboardType="numeric" value={entry.savingsAmount} onChangeText={(v) => updateEntry(entry.memberId, 'savingsAmount', v)} placeholder="Leave blank to calculate shares × value" style={styles.input} />
-              <Text style={styles.label}>Outstanding loan balance (UGX)</Text>
+              <Text style={styles.label}>Outstanding loan balance ({cur()})</Text>
               <TextInput editable={!locked} keyboardType="numeric" value={entry.loanBalance} onChangeText={(v) => updateEntry(entry.memberId, 'loanBalance', v)} placeholder="0" style={styles.input} />
               <Text style={styles.label}>Next loan due date (YYYY-MM-DD, optional)</Text>
               <TextInput editable={!locked} value={entry.loanDueDate} onChangeText={(v) => updateEntry(entry.memberId, 'loanDueDate', v)} placeholder="2026-11-01" autoCapitalize="none" style={styles.input} />

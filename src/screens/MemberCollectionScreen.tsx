@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, {
   useCallback,
   useEffect,
@@ -60,10 +61,10 @@ type FinancialTransaction = {
    CURRENCY
 ------------------------------------------------------- */
 
-const formatUGX = (amount: number): string => {
+const formatMoney = (amount: number): string => {
   const safeAmount = Number.isFinite(amount) ? amount : 0;
 
-  return `UGX ${safeAmount.toLocaleString('en-UG')}`;
+  return `${cur()} ${safeAmount.toLocaleString('en-US')}`;
 };
 
 /* -------------------------------------------------------
@@ -541,7 +542,7 @@ export default function MemberCollectionScreen({
   ) {
     Alert.alert(
       'Loan Payment Too High',
-      `The member's current loan balance is ${formatUGX(
+      `The member's current loan balance is ${formatMoney(
         loanBalance,
       )}.`,
     );
@@ -552,23 +553,23 @@ export default function MemberCollectionScreen({
     `Member: ${selectedMember.full_name}`,
     `Member No: ${selectedMember.member_number}`,
     '',
-    `Savings: ${formatUGX(savingsToday)}`,
-    `Loan repayment: ${formatUGX(loanPaymentToday)}`,
-    `Social fund: ${formatUGX(socialFundToday)}`,
-    `Insurance: ${formatUGX(insuranceToday)}`,
-    `Late fine: ${formatUGX(lateFineToday)}`,
-    `Absence fine: ${formatUGX(absenceFineToday)}`,
-    `Non-loan repayment fine: ${formatUGX(
+    `Savings: ${formatMoney(savingsToday)}`,
+    `Loan repayment: ${formatMoney(loanPaymentToday)}`,
+    `Social fund: ${formatMoney(socialFundToday)}`,
+    `Insurance: ${formatMoney(insuranceToday)}`,
+    `Late fine: ${formatMoney(lateFineToday)}`,
+    `Absence fine: ${formatMoney(absenceFineToday)}`,
+    `Non-loan repayment fine: ${formatMoney(
       nonLoanRepaymentFineToday,
     )}`,
-    `Non-insurance payment: ${formatUGX(
+    `Non-insurance payment: ${formatMoney(
       nonInsurancePaymentToday,
     )}`,
     '',
-    `TOTAL: ${formatUGX(totalPaymentToday)}`,
+    `TOTAL: ${formatMoney(totalPaymentToday)}`,
     '',
-    `Loan due before payment: ${formatUGX(loanDue)}`,
-    `Loan balance after payment: ${formatUGX(
+    `Loan due before payment: ${formatMoney(loanDue)}`,
+    `Loan balance after payment: ${formatMoney(
       loanBalanceAfterPayment,
     )}`,
   ].join('\n');
@@ -689,10 +690,10 @@ export default function MemberCollectionScreen({
                 totalPaymentToday,
                 [
                   'Member collection',
-                  `Loan due before payment: ${formatUGX(
+                  `Loan due before payment: ${formatMoney(
                     loanDue,
                   )}`,
-                  `Loan balance after payment: ${formatUGX(
+                  `Loan balance after payment: ${formatMoney(
                     loanBalanceAfterPayment,
                   )}`,
                   `Confirmation: ${collection.confirmation_code}`,
@@ -708,13 +709,13 @@ export default function MemberCollectionScreen({
               [
                 `Payment saved for ${selectedMember.full_name}.`,
                 '',
-                `Total: ${formatUGX(
+                `Total: ${formatMoney(
                   totalPaymentToday,
                 )}`,
                 `Receipt: ${receipt.receipt_number}`,
                 `Confirmation: ${collection.confirmation_code}`,
                 '',
-                `Loan balance after payment: ${formatUGX(
+                `Loan balance after payment: ${formatMoney(
                   loanBalanceAfterPayment,
                 )}`,
               ].join('\n'),
@@ -764,7 +765,7 @@ export default function MemberCollectionScreen({
       'Receipt',
       `Receipt for ${
         selectedMember.full_name
-      }\n\nTotal: ${formatUGX(
+      }\n\nTotal: ${formatMoney(
         totalPaymentToday,
       )}`,
     );
@@ -971,7 +972,7 @@ export default function MemberCollectionScreen({
                 <Text
                   style={styles.summaryValue}
                 >
-                  {formatUGX(
+                  {formatMoney(
                     totalSavings,
                   )}
                 </Text>
@@ -989,7 +990,7 @@ export default function MemberCollectionScreen({
                 <Text
                   style={styles.summaryValue}
                 >
-                  {formatUGX(
+                  {formatMoney(
                     loanIssued,
                   )}
                 </Text>
@@ -1007,7 +1008,7 @@ export default function MemberCollectionScreen({
                 <Text
                   style={styles.summaryValue}
                 >
-                  {formatUGX(
+                  {formatMoney(
                     loanRepaid,
                   )}
                 </Text>
@@ -1028,7 +1029,7 @@ export default function MemberCollectionScreen({
                 <Text
                   style={styles.loanDueValue}
                 >
-                  {formatUGX(loanDue)}
+                  {formatMoney(loanDue)}
                 </Text>
               </View>
 
@@ -1046,7 +1047,7 @@ export default function MemberCollectionScreen({
                     styles.loanBalanceValue
                   }
                 >
-                  {formatUGX(
+                  {formatMoney(
                     loanBalance,
                   )}
                 </Text>
@@ -1096,7 +1097,7 @@ export default function MemberCollectionScreen({
                     styles.calculatedValue
                   }
                 >
-                  {formatUGX(
+                  {formatMoney(
                     savingsToday,
                   )}
                 </Text>
@@ -1106,7 +1107,7 @@ export default function MemberCollectionScreen({
                 style={styles.smallText}
               >
                 Share value:{' '}
-                {formatUGX(
+                {formatMoney(
                   shareValue,
                 )}
               </Text>
@@ -1130,7 +1131,7 @@ export default function MemberCollectionScreen({
                   style={styles.loanInfoText}
                 >
                   Loan due:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     loanDue,
                   )}
                 </Text>
@@ -1139,7 +1140,7 @@ export default function MemberCollectionScreen({
                   style={styles.loanInfoText}
                 >
                   Current balance:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     loanBalance,
                   )}
                 </Text>
@@ -1148,7 +1149,7 @@ export default function MemberCollectionScreen({
                   style={styles.loanInfoText}
                 >
                   After payment:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     loanBalanceAfterPayment,
                   )}
                 </Text>
@@ -1297,7 +1298,7 @@ export default function MemberCollectionScreen({
               <Text
                 style={styles.totalAmount}
               >
-                {formatUGX(
+                {formatMoney(
                   totalPaymentToday,
                 )}
               </Text>
@@ -1309,7 +1310,7 @@ export default function MemberCollectionScreen({
                   style={styles.breakdownText}
                 >
                   Savings:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     savingsToday,
                   )}
                 </Text>
@@ -1318,7 +1319,7 @@ export default function MemberCollectionScreen({
                   style={styles.breakdownText}
                 >
                   Loan:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     loanPaymentToday,
                   )}
                 </Text>
@@ -1327,7 +1328,7 @@ export default function MemberCollectionScreen({
                   style={styles.breakdownText}
                 >
                   Social:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     socialFundToday,
                   )}
                 </Text>
@@ -1336,7 +1337,7 @@ export default function MemberCollectionScreen({
                   style={styles.breakdownText}
                 >
                   Insurance:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     insuranceToday,
                   )}
                 </Text>
@@ -1345,7 +1346,7 @@ export default function MemberCollectionScreen({
                   style={styles.breakdownText}
                 >
                   Fines/Other:{' '}
-                  {formatUGX(
+                  {formatMoney(
                     lateFineToday +
                       absenceFineToday +
                       nonLoanRepaymentFineToday +

@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -49,7 +50,7 @@ export default function InsuranceScreen() {
   const route = useRoute();
   const params = (route.params || {}) as RouteParams;
   const groupId = Number(params.groupId || 0);
-  const currency = params.currency || 'UGX';
+  const currency = params.currency || getActiveCurrency();
 
   const [members, setMembers] = useState<InsuranceMember[]>([]);
   const [selectedMemberId, setSelectedMemberId] = useState<number | null>(null);

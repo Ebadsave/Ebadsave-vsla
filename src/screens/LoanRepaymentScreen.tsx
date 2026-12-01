@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
@@ -37,7 +38,7 @@ type Member = {
 
 const formatCurrency = (
   amount: number,
-  currency = 'UGX',
+  currency = getActiveCurrency(),
 ) => `${currency} ${Math.round(amount).toLocaleString()}`;
 
 const localDateString = (date = new Date()): string => {
@@ -66,7 +67,7 @@ export default function LoanRepaymentScreen({
    * Another country/group currency can be passed
    * through route.params.currency.
    */
-  const currency = route?.params?.currency || 'UGX';
+  const currency = route?.params?.currency || getActiveCurrency();
 
   const [members, setMembers] = useState<Member[]>([]);
   const [selectedMemberId, setSelectedMemberId] =

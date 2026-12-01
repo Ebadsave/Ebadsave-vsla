@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useMemo, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
@@ -30,7 +31,7 @@ type Entry = {
 type Summary = { records: number; savings: number; fines: number; insurance: number; externalLoans: number; loanDisbursements: number; loanBalances: number; loanRepayments: number; };
 const initialSummary: Summary = { records: 0, savings: 0, fines: 0, insurance: 0, externalLoans: 0, loanDisbursements: 0, loanBalances: 0, loanRepayments: 0 };
 const amountValue = (v: string) => { const n = Number(v.replace(/,/g, '').trim()); return Number.isFinite(n) ? n : 0; };
-const money = (v: number) => `UGX ${Math.round(Number(v) || 0).toLocaleString()}`;
+const money = (v: number) => `${cur()} ${Math.round(Number(v) || 0).toLocaleString()}`;
 const displayDate = (iso: string) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ''); return m ? `${m[3]}-${m[2]}-${m[1]}` : (iso || ''); };
 const toIsoDate = (display: string) => {
   const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(display.trim());
@@ -394,24 +395,24 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         </View>}
         {type === 'savings' && <>
           <Text style={styles.label}>🪙 Number of shares</Text><TextInput value={shareCount} onChangeText={setShareCount} keyboardType="numeric" style={styles.input} placeholder="Number of shares"/>
-          <Text style={styles.label}>Value of one share (UGX)</Text><TextInput value={shareValue} onChangeText={setShareValue} keyboardType="numeric" style={styles.input} placeholder="Share value"/>
+          <Text style={styles.label}>Value of one share ({cur()})</Text><TextInput value={shareValue} onChangeText={setShareValue} keyboardType="numeric" style={styles.input} placeholder="Share value"/>
           <View style={styles.calculated}><Text style={styles.calculatedLabel}>TOTAL SAVINGS</Text><Text style={styles.calculatedValue}>{money(savingsAmount)}</Text></View>
         </>}
         {type === 'loan_balance' && <>
           {!editing && <View style={styles.balanceBox}><Text style={styles.balanceLabel}>🤲 PREVIOUS LOAN BALANCE</Text><Text style={styles.balanceValue}>{money(previousBalance)}</Text><Text style={styles.help}>This shows the latest imported snapshot for the selected member. Enter the balance from the historical loan book below.</Text></View>}
-          <Text style={styles.label}>{editing ? 'Previous loan amount (UGX)' : 'Previous loan balance (UGX)'}</Text>
+          <Text style={styles.label}>{editing ? 'Previous loan amount (' + cur() + ')' : 'Previous loan balance (' + cur() + ')'}</Text>
           <TextInput value={amount} onChangeText={setAmount} keyboardType="numeric" style={styles.input} placeholder="Previous loan balance"/>
           <Text style={styles.label}>Reference (optional)</Text><TextInput value={reference} onChangeText={setReference} style={styles.input} placeholder="Ledger page / book reference"/>
         </>}
         {(type === 'loan_disbursement' || type === 'external_loan') && <>
-          <Text style={styles.label}>💰 Amount (UGX)</Text><TextInput value={amount} onChangeText={setAmount} keyboardType="numeric" style={styles.input} placeholder="Enter amount"/>
-          <Text style={styles.label}>Interest (UGX)</Text><TextInput value={interest} onChangeText={setInterest} keyboardType="numeric" style={styles.input} placeholder="Interest amount"/>
+          <Text style={styles.label}>💰 Amount ({cur()})</Text><TextInput value={amount} onChangeText={setAmount} keyboardType="numeric" style={styles.input} placeholder="Enter amount"/>
+          <Text style={styles.label}>Interest ({cur()})</Text><TextInput value={interest} onChangeText={setInterest} keyboardType="numeric" style={styles.input} placeholder="Interest amount"/>
           <Text style={styles.label}>{type === 'external_loan' ? '🏦 Lender name' : 'Due date (DD-MM-YYYY)'}</Text>
           {type === 'external_loan' ? <TextInput value={lenderName} onChangeText={setLenderName} style={styles.input} placeholder="Bank / lender / person"/> : null}
           {type === 'loan_disbursement' ? <TextInput value={dueDate} onChangeText={setDueDate} style={styles.input} placeholder="DD-MM-YYYY" keyboardType="numbers-and-punctuation"/> : null}
           {type === 'external_loan' && <><Text style={styles.label}>Due date (DD-MM-YYYY)</Text><TextInput value={dueDate} onChangeText={setDueDate} style={styles.input} placeholder="DD-MM-YYYY" keyboardType="numbers-and-punctuation"/></>}
         </>}
-        {(type === 'fine' || type === 'insurance') && <><Text style={styles.label}>💰 Amount (UGX)</Text><TextInput value={amount} onChangeText={setAmount} keyboardType="numeric" style={styles.input} placeholder="Enter amount"/></>}
+        {(type === 'fine' || type === 'insurance') && <><Text style={styles.label}>💰 Amount ({cur()})</Text><TextInput value={amount} onChangeText={setAmount} keyboardType="numeric" style={styles.input} placeholder="Enter amount"/></>}
         {type === 'fine' && <>
           <Text style={styles.label}>⚠️ Reason — tap icon</Text>
           <View style={styles.reasonRow}>{([['late','⏰','Late'],['absent','🚫','Absent'],['other','❗','Other']] as const).map(([value,icon,label]) =>

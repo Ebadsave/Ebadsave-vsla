@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
@@ -292,12 +293,12 @@ export default function HistoricalMigrationReviewScreen({
           <View style={styles.summaryCard}>
             <Text style={styles.summaryTitle}>Group Totals - Latest Intake Only</Text>
             <View style={styles.detailRow}><Text style={styles.rowLabel}>Members</Text><Text style={styles.rowValue}>{members.length}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Savings</Text><Text style={styles.rowValue}>UGX {totalSavings.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Previous Loan</Text><Text style={styles.rowValue}>UGX {totalPrev.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Current Loan</Text><Text style={styles.rowValue}>UGX {totalCurr.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Paid</Text><Text style={styles.rowValue}>UGX {totalPaid.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Fines</Text><Text style={styles.rowValue}>UGX {totalFines.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Insurance</Text><Text style={styles.rowValue}>UGX {totalInsurance.toLocaleString()}</Text></View>
+            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Savings</Text><Text style={styles.rowValue}>{cur()} {totalSavings.toLocaleString()}</Text></View>
+            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Previous Loan</Text><Text style={styles.rowValue}>{cur()} {totalPrev.toLocaleString()}</Text></View>
+            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Current Loan</Text><Text style={styles.rowValue}>{cur()} {totalCurr.toLocaleString()}</Text></View>
+            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Paid</Text><Text style={styles.rowValue}>{cur()} {totalPaid.toLocaleString()}</Text></View>
+            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Fines</Text><Text style={styles.rowValue}>{cur()} {totalFines.toLocaleString()}</Text></View>
+            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Insurance</Text><Text style={styles.rowValue}>{cur()} {totalInsurance.toLocaleString()}</Text></View>
           </View>
           {members.map((m) => {
             const s = getMemberSummary(m.id);
@@ -305,15 +306,15 @@ export default function HistoricalMigrationReviewScreen({
               <View key={m.id} style={[styles.draftCard, s.overdue && styles.overdueCard]}>
                 <View style={styles.detailRow}><Text style={styles.groupTitle}>{m.full_name}</Text>{s.overdue && <Text style={styles.overdueText}>OVERDUE</Text>}</View>
                 <Text style={styles.groupCode}>{m.member_number} - {s.count} records</Text>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>UGX {s.savings.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>UGX {s.prev.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>UGX {s.curr.toLocaleString()}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>{cur()} {s.savings.toLocaleString()}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>{cur()} {s.prev.toLocaleString()}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{cur()} {s.curr.toLocaleString()}</Text></View>
                 {s.loanDueDate !== '' && (
                   <View style={styles.detailRow}><Text style={styles.rowLabel}>Loan Due Date</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{formatDDMMYYYY(s.loanDueDate)}</Text></View>
                 )}
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Amount Paid</Text><Text style={styles.rowValue}>UGX {s.paid.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>UGX {s.fines.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>UGX {s.insurance.toLocaleString()}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.rowLabel}>Amount Paid</Text><Text style={styles.rowValue}>{cur()} {s.paid.toLocaleString()}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>{cur()} {s.fines.toLocaleString()}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>{cur()} {s.insurance.toLocaleString()}</Text></View>
                 <View style={styles.row}>
                   <TouchableOpacity onPress={onEditPress} style={styles.smallButton}>
                     <Text style={styles.smallText}>Edit</Text>

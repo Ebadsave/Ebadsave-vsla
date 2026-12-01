@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -49,7 +50,7 @@ const numberFrom = (value: string): number => {
 };
 
 const money = (currency: string, value: number): string =>
-  `${currency || 'UGX'} ${Math.round(Number(value) || 0).toLocaleString()}`;
+  `${currency || getActiveCurrency()} ${Math.round(Number(value) || 0).toLocaleString()}`;
 
 export default function ShareOutCalculationScreen({ route, navigation }: Props) {
   const { groupId } = route.params;
@@ -107,7 +108,7 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
     () => rows.reduce((sum, row) => sum + (methodology === 'share_based' ? row.shares : row.savings), 0),
     [rows, methodology],
   );
-  const currency = group?.currency || 'UGX';
+  const currency = group?.currency || getActiveCurrency();
   const totalLoansOutstanding = useMemo(() => rows.reduce((sum, row) => sum + row.loanBalance, 0), [rows]);
   const canCalculate = Number(rules?.share_out_enabled ?? 0) === 1;
 

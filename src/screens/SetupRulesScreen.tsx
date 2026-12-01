@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -570,9 +571,9 @@ Setup Rules
             </TouchableOpacity>
             {expandedInterestExample === 'declining' && (
               <Text style={styles.interestMethodExample}>
-                Day 1: UGX 10,000 + 3% = UGX 10,300.{'\n'}
-                Day 6: Flexible repayment of UGX 1,000 → balance UGX 9,300.{'\n'}
-                Day 30: Repay UGX 2,000 → balance UGX 7,300; add 3% interest (UGX 219) = UGX 7,519.
+                Day 1: {cur()} 10,000 + 3% = {cur()} 10,300.{'\n'}
+                Day 6: Flexible repayment of {cur()} 1,000 → balance {cur()} 9,300.{'\n'}
+                Day 30: Repay {cur()} 2,000 → balance {cur()} 7,300; add 3% interest ({cur()} 219) = {cur()} 7,519.
               </Text>
             )}
           </View>
@@ -608,9 +609,9 @@ Setup Rules
             </TouchableOpacity>
             {expandedInterestExample === 'fixed' && (
               <Text style={styles.interestMethodExample}>
-                Day 1: UGX 10,000 + 3% = UGX 10,300.{'\n'}
-                Day 6: Repayment of UGX 1,000 → balance UGX 9,300.{'\n'}
-                Day 30: Repayment of UGX 2,000 → balance UGX 7,300; add the same fixed monthly interest of UGX 300 = UGX 7,600.
+                Day 1: {cur()} 10,000 + 3% = {cur()} 10,300.{'\n'}
+                Day 6: Repayment of {cur()} 1,000 → balance {cur()} 9,300.{'\n'}
+                Day 30: Repayment of {cur()} 2,000 → balance {cur()} 7,300; add the same fixed monthly interest of {cur()} 300 = {cur()} 7,600.
               </Text>
             )}
           </View>

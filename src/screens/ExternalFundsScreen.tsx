@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -47,7 +48,7 @@ export default function ExternalFundsScreen() {
       : Number(params.meetingId);
 
   // UGX is only the default. The app can use another country's currency.
-  const currency = params.currency?.trim() || 'UGX';
+  const currency = params.currency?.trim() || getActiveCurrency();
 
   const [meetingId, setMeetingId] =
     useState<number | null>(suppliedMeetingId);

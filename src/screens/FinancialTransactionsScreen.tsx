@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -90,7 +91,7 @@ export default function FinancialTransactionsScreen() {
       ? null
       : Number(params.meetingId);
 
-  const currency = params.currency?.trim() || 'UGX';
+  const currency = params.currency?.trim() || getActiveCurrency();
   const executiveMemberId = params.executiveMemberId == null ? undefined : Number(params.executiveMemberId);
 
   const [meetingId, setMeetingId] = useState<number | null>(

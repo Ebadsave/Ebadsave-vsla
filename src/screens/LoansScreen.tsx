@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
@@ -221,7 +222,7 @@ export default function LoanRepaymentActionScreen() {
 
       Alert.alert(
         'Repayment Recorded',
-        `UGX ${numericAmount.toLocaleString()} loan repayment has been recorded for ${selectedMember.full_name}.`,
+        `${cur()} ${numericAmount.toLocaleString()} loan repayment has been recorded for ${selectedMember.full_name}.`,
       );
 
       setAmount('');
@@ -401,7 +402,7 @@ export default function LoanRepaymentActionScreen() {
             <Text style={styles.statusCardText}>Loading loan details…</Text>
           ) : (
             <>
-              <Text style={styles.statusCardText}>Outstanding balance: UGX {loanBalance.toLocaleString()}</Text>
+              <Text style={styles.statusCardText}>Outstanding balance: {cur()} {loanBalance.toLocaleString()}</Text>
               {loanIssueDate && <Text style={styles.statusCardText}>Loan issued: {displayDate(loanIssueDate)}</Text>}
               {loanDueDate && (
                 <Text style={[styles.statusCardText, isLoanOverdue && styles.overdueText]}>
@@ -430,7 +431,7 @@ export default function LoanRepaymentActionScreen() {
           </Text>
 
           <Text style={styles.label}>
-            Repayment Amount (UGX)
+            Repayment Amount ({cur()})
           </Text>
 
           <TextInput
@@ -472,7 +473,7 @@ export default function LoanRepaymentActionScreen() {
             </Text>
 
             <Text style={styles.summaryText}>
-              Amount: UGX{' '}
+              Amount: {cur()}{' '}
               {Number(amount || 0).toLocaleString()}
             </Text>
           </View>

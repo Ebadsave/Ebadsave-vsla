@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator, Alert, RefreshControl, SafeAreaView, ScrollView,
@@ -12,7 +13,7 @@ type Props = { navigation: any };
 
 function money(amount: number) {
   const value = Number.isFinite(amount) ? amount : 0;
-  return `UGX ${value.toLocaleString('en-UG', { maximumFractionDigits: 2 })}`;
+  return `${cur()} ${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }
 function dateLabel(value: string | null | undefined) {
   if (!value) return 'Not recorded';

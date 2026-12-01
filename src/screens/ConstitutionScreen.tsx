@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { CURRENCIES, currencyForCountry, DEFAULT_CURRENCY } from '../utils/currency';
 import {
   initializeDatabase,
   registerGroup,
@@ -86,6 +87,8 @@ export default function ConstitutionScreen({
   const [groupName, setGroupName] = useState('');
   const [district, setDistrict] = useState('');
   const [country, setCountry] = useState('');
+  const [currency, setCurrency] = useState(DEFAULT_CURRENCY);
+  const [currencyPicked, setCurrencyPicked] = useState(false);
 
   const [groupNumber, setGroupNumber] = useState<number | null>(null);
   const [currentGroupId, setCurrentGroupId] = useState<number | null>(null);
@@ -226,6 +229,7 @@ export default function ConstitutionScreen({
         groupName,
         district,
         country,
+        currency,
         isTestGroup,
       });
 
@@ -515,12 +519,43 @@ export default function ConstitutionScreen({
                             <TextInput
                               style={styles.input}
                               value={country}
-                              onChangeText={setCountry}
+                              onChangeText={(value) => {
+                                setCountry(value);
+                                // Suggest the country's usual currency until the admin picks one.
+                                const suggested = currencyForCountry(value);
+                                if (suggested && !currencyPicked) setCurrency(suggested);
+                              }}
                               placeholder="Enter country"
                               placeholderTextColor="#9ca3af"
                               autoCorrect={false}
                               autoCapitalize="words"
                             />
+
+                            <Text style={styles.inputLabel}>
+                              Group currency: {currency} (cannot be changed after the first record)
+                            </Text>
+
+                            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
+                              {CURRENCIES.map((item) => (
+                                <TouchableOpacity
+                                  key={item.code}
+                                  onPress={() => { setCurrency(item.code); setCurrencyPicked(true); }}
+                                  style={{
+                                    paddingVertical: 8,
+                                    paddingHorizontal: 12,
+                                    marginRight: 8,
+                                    borderRadius: 999,
+                                    borderWidth: 1,
+                                    borderColor: currency === item.code ? '#166534' : '#d1d5db',
+                                    backgroundColor: currency === item.code ? '#166534' : '#ffffff',
+                                  }}
+                                >
+                                  <Text style={{ color: currency === item.code ? '#ffffff' : '#111827', fontWeight: '700' }}>
+                                    {item.code}
+                                  </Text>
+                                </TouchableOpacity>
+                              ))}
+                            </ScrollView>
 
                             <View style={styles.numberBox}>
                               <Text style={styles.numberLabel}>

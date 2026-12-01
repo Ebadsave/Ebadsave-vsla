@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
@@ -63,9 +64,9 @@ const categories: {
 ];
 
 // Convert amount to a number safely.
-// Commas, spaces and UGX text are ignored.
+// Commas, spaces and currency text are ignored.
 const parseAmount = (value: string): number => {
-  const cleaned = value.replace(/[,\s]/g, '').replace(/UGX/gi, '');
+  const cleaned = value.replace(/[,\s]/g, '').replace(/[A-Za-z]{3}/g, '');
 
   if (!cleaned.trim()) return NaN;
 
@@ -397,9 +398,9 @@ export default function HistoricalMigrationScreen({
           loan_due_date: dueISO,
           loan_balance_date: balanceISO,
           description:
-            `Previous Loan Taken (TOTAL INCLUDING INTEREST): UGX ${prev}. ` +
-            `Current / Balance Loan: UGX ${curr}. ` +
-            `Amount Paid: UGX ${paid}. ` +
+            `Previous Loan Taken (TOTAL INCLUDING INTEREST): ${cur()} ${prev}. ` +
+            `Current / Balance Loan: ${cur()} ${curr}. ` +
+            `Amount Paid: ${cur()} ${paid}. ` +
             `Due: ${dueDate || currentLoanDate}. ` +
             `${description.trim()}`,
           source_reference: imp.source_reference || '',
@@ -414,9 +415,9 @@ export default function HistoricalMigrationScreen({
           amount: curr,
           is_opening_balance: false,
           description:
-            `Current / Balance Loan: UGX ${curr}. ` +
-            `Original Previous Loan INCLUDING INTEREST: UGX ${prev}. ` +
-            `Amount Paid: UGX ${paid}. ` +
+            `Current / Balance Loan: ${cur()} ${curr}. ` +
+            `Original Previous Loan INCLUDING INTEREST: ${cur()} ${prev}. ` +
+            `Amount Paid: ${cur()} ${paid}. ` +
             `Due: ${dueDate || currentLoanDate}.`,
           source_reference: imp.source_reference || '',
         });
@@ -468,7 +469,7 @@ export default function HistoricalMigrationScreen({
     if (!Number.isFinite(value) || value < 0) {
       Alert.alert(
         'Check amount',
-        'Enter correct amount in UGX.'
+        'Enter correct amount in ' + cur() + '.'
       );
       return;
     }
@@ -768,7 +769,7 @@ export default function HistoricalMigrationScreen({
                   </Text>
 
                   <Text style={styles.label}>
-                    Previous Loan Amount (UGX) - INCLUDING INTEREST
+                    Previous Loan Amount ({cur()}) - INCLUDING INTEREST
                   </Text>
 
                   <TextInput
@@ -803,7 +804,7 @@ export default function HistoricalMigrationScreen({
                   </Text>
 
                   <Text style={styles.label}>
-                    Current Loan Amount (UGX)
+                    Current Loan Amount ({cur()})
                   </Text>
 
                   <TextInput
@@ -847,7 +848,7 @@ export default function HistoricalMigrationScreen({
 
                   <View style={styles.autoBox}>
                     <Text style={styles.autoText}>
-                      UGX {amountPaid.toLocaleString()}
+                      {cur()} {amountPaid.toLocaleString()}
                     </Text>
 
                     <Text style={styles.help}>
@@ -873,7 +874,7 @@ export default function HistoricalMigrationScreen({
                   />
 
                   <Text style={styles.label}>
-                    Amount in UGX
+                    Amount in {cur()}
                   </Text>
 
                   <TextInput
@@ -922,7 +923,7 @@ export default function HistoricalMigrationScreen({
                   </Text>
 
                   <Text style={styles.rowValue}>
-                    UGX {totalPrev.toLocaleString()}
+                    {cur()} {totalPrev.toLocaleString()}
                   </Text>
                 </View>
 
@@ -932,7 +933,7 @@ export default function HistoricalMigrationScreen({
                   </Text>
 
                   <Text style={styles.rowValue}>
-                    UGX {totalCurr.toLocaleString()}
+                    {cur()} {totalCurr.toLocaleString()}
                   </Text>
                 </View>
 
@@ -942,7 +943,7 @@ export default function HistoricalMigrationScreen({
                   </Text>
 
                   <Text style={styles.rowValue}>
-                    UGX {totalPaid.toLocaleString()}
+                    {cur()} {totalPaid.toLocaleString()}
                   </Text>
                 </View>
 
@@ -983,7 +984,7 @@ export default function HistoricalMigrationScreen({
                           : draft.category === 'loan_issued'
                             ? 'Current Loan'
                             : draft.category}{' '}
-                        • UGX {Number(draft.amount).toLocaleString()}
+                        • {cur()} {Number(draft.amount).toLocaleString()}
                       </Text>
 
                       {overdue && (

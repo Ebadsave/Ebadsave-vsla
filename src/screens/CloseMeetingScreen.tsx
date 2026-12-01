@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -43,7 +44,7 @@ type CashCheck = {
   balanced: boolean;
 };
 
-const money = (value: number) => `UGX ${Number(value || 0).toLocaleString()}`;
+const money = (value: number) => `${cur()} ${Number(value || 0).toLocaleString()}`;
 
 export default function CloseMeetingScreen({ route, navigation }: Props) {
   const { groupId, executiveMemberId, meetingId } = route.params;
@@ -328,7 +329,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
         {step === 0 && <View style={styles.card}>
           <Text style={styles.sectionTitle}>Step 1 — Check Cash in the Box</Text>
           <Text style={styles.body}>Count the actual cash physically available and enter the amount below. The app compares it with expected cash from recorded transactions.</Text>
-          <Text style={styles.label}>Actual cash in box (UGX)</Text>
+          <Text style={styles.label}>Actual cash in box ({cur()})</Text>
           <TextInput value={cashInBox} onChangeText={(value) => { setCashInBox(value); setCashCheck(null); setBackupReceipt(null); setSigned(false); }} keyboardType="decimal-pad" placeholder="0" placeholderTextColor="#9ca3af" style={styles.input} />
           <TouchableOpacity style={styles.primaryButton} onPress={() => void handleCheckCash()} disabled={checkingCash}>
             {checkingCash ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Check Cash</Text>}

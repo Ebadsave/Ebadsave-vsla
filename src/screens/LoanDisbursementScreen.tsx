@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -111,7 +112,7 @@ export default function LoanDisbursementScreen() {
   const suppliedMeetingId = params.meetingId == null ? null : Number(params.meetingId);
   const [activeMeetingId, setActiveMeetingId] = useState<number | null>(suppliedMeetingId);
   const executiveMemberId = params.executiveMemberId == null ? null : Number(params.executiveMemberId);
-  const currency = params.currency?.trim() || 'UGX';
+  const currency = params.currency?.trim() || getActiveCurrency();
 
   const [loanFund, setLoanFund] = useState(0);
   const [rules, setRules] = useState<VSLASetupRuleRecord | null>(null);

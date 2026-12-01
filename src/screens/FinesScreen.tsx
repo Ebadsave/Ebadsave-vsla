@@ -1,3 +1,4 @@
+import { getActiveCurrency } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -48,7 +49,7 @@ export default function FinesScreen() {
   const suppliedMeetingId = params.meetingId == null
     ? null
     : Number(params.meetingId);
-  const currency = params.currency?.trim() || 'UGX';
+  const currency = params.currency?.trim() || getActiveCurrency();
 
   const [meetingId, setMeetingId] = useState<number | null>(suppliedMeetingId);
   const [members, setMembers] = useState<Member[]>([]);

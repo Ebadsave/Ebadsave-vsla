@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -113,7 +114,7 @@ export default function SavingsActionScreen() {
     if (numericAmount <= 0) {
       Alert.alert(
         'Invalid amount',
-        'Savings amount must be greater than UGX 0.',
+        'Savings amount must be greater than ' + cur() + ' 0.',
       );
       return null;
     }
@@ -159,7 +160,7 @@ export default function SavingsActionScreen() {
 
       Alert.alert(
         'Savings recorded',
-        `UGX ${numericAmount.toLocaleString()} has been recorded for ${selectedMember.full_name}.`,
+        `${cur()} ${numericAmount.toLocaleString()} has been recorded for ${selectedMember.full_name}.`,
         [
           {
             text: 'OK',
@@ -400,7 +401,7 @@ export default function SavingsActionScreen() {
           {/* AMOUNT */}
           <View style={styles.section}>
             <Text style={styles.label}>
-              Savings Amount (UGX)
+              Savings Amount ({cur()})
             </Text>
 
             <TextInput
@@ -465,7 +466,7 @@ export default function SavingsActionScreen() {
                   </Text>
 
                   <Text style={styles.summaryAmount}>
-                    UGX {amount.replace(/,/g, '')}
+                    {cur()} {amount.replace(/,/g, '')}
                   </Text>
                 </View>
               </View>

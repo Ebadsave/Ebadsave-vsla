@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -91,7 +92,7 @@ export default function SavingsScreen({ route }: Props) {
 
       Alert.alert(
         'Savings Recorded',
-        `UGX ${savingsAmount.toLocaleString()} has been recorded successfully.`,
+        `${cur()} ${savingsAmount.toLocaleString()} has been recorded successfully.`,
       );
     } catch (error) {
       console.error('Failed to record savings:', error);
@@ -113,7 +114,7 @@ export default function SavingsScreen({ route }: Props) {
         <Text style={styles.title}>Savings</Text>
 
         <Text style={styles.amount}>
-          UGX {totalSavings.toLocaleString()}
+          {cur()} {totalSavings.toLocaleString()}
         </Text>
 
         <Text style={styles.subtitle}>

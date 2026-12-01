@@ -1,3 +1,4 @@
+import { cur } from '../utils/currency';
 import React, { useState } from 'react';
 import {
   Alert,
@@ -81,7 +82,7 @@ export default function ExpenditureScreen({
 
       Alert.alert(
         'Expenditure recorded',
-        `UGX ${numericAmount.toLocaleString()} has been recorded successfully.`,
+        `${cur()} ${numericAmount.toLocaleString()} has been recorded successfully.`,
       );
 
       setAmount('');
@@ -107,7 +108,7 @@ export default function ExpenditureScreen({
           Group: KYA {groupId ?? '—'}
         </Text>
 
-        <Text style={styles.label}>Amount (UGX)</Text>
+        <Text style={styles.label}>Amount ({cur()})</Text>
 
         <TextInput
           style={styles.input}

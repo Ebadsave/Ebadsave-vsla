@@ -1,3 +1,4 @@
+import { normalizePhone, isValidPhone, phoneExample, phoneLocalExample, supportedPhoneCountriesText } from '../utils/phone';
 import React, { useCallback, useState } from 'react';
 import {
   Alert,
@@ -59,16 +60,16 @@ function getMemberPost(member: MemberRecord): string {
   return matchingRole || 'Member';
 }
 
-function normalizeInternationalPhone(phoneValue: string): string {
-  // Uganda international/E.164 format only: +256 followed by 9 digits.
-  // Formatting spaces, hyphens and parentheses are removed before saving.
-  return phoneValue.trim().replace(/[\s()-]/g, '');
+function normalizeInternationalPhone(phoneValue: string, country?: string | null): string {
+  // East African / neighbouring-country numbers are saved in international
+  // form (+254..., +256...). Local numbers (0712345678) are read using the
+  // group's country. Spaces, hyphens and brackets are removed.
+  const normalized = normalizePhone(phoneValue, country);
+  return normalized === null ? phoneValue.trim().replace(/[\s()-]/g, '') : normalized;
 }
 
-function isValidInternationalPhone(phoneValue: string): boolean {
-  const compact = normalizeInternationalPhone(phoneValue);
-  if (!compact) return true; // Phone is optional.
-  return /^\+256[0-9]{9}$/.test(compact);
+function isValidInternationalPhone(phoneValue: string, country?: string | null): boolean {
+  return isValidPhone(phoneValue, country); // Empty phone is valid (optional).
 }
 
 export default function AddMembersScreen({ navigation, route }: Props) {
@@ -185,10 +186,10 @@ export default function AddMembersScreen({ navigation, route }: Props) {
       return;
     }
 
-    if (!isValidInternationalPhone(phone)) {
+    if (!isValidInternationalPhone(phone, group?.country)) {
       Alert.alert(
         'Invalid Phone Number',
-        'Enter the international format +256 followed by 9 digits, for example +256772123456. Local formats such as 0772123456 are not accepted. You may leave the phone blank.',
+        `Enter a valid phone number, for example ${phoneLocalExample(group?.country)} or ${phoneExample(group?.country)}. Supported: ${supportedPhoneCountriesText()}. You may leave the phone blank.`,
       );
       return;
     }
@@ -197,7 +198,7 @@ export default function AddMembersScreen({ navigation, route }: Props) {
     const cleanConfirmPasscode = confirmPasscode.trim();
     const passcodePattern = /^\d{6,12}$/;
 
-    const normalizedPhone = normalizeInternationalPhone(phone);
+    const normalizedPhone = normalizeInternationalPhone(phone, group?.country);
 
     const existingMember = editingMemberId === null
       ? undefined
@@ -427,7 +428,7 @@ export default function AddMembersScreen({ navigation, route }: Props) {
               label="Phone (optional)"
               value={phone}
               onChangeText={setPhone}
-              placeholder="+256772123456"
+              placeholder={phoneExample(group?.country)}
               keyboardType="phone-pad"
             />
 
@@ -466,7 +467,7 @@ export default function AddMembersScreen({ navigation, route }: Props) {
             />
 
             <Text style={styles.helperText}>
-              Members with phone numbers must have a 6 to 12 digit numeric PIN. Members without phone numbers do not need one and cannot authorize app access. Phone numbers must use international format, for example +256772123456. For an existing member, leave both passcode fields blank to retain an existing passcode; enter a new one when assigning or changing it. Never share passcodes.
+              Members with phone numbers must have a 6 to 12 digit numeric PIN. Members without phone numbers do not need one and cannot authorize app access. Phone numbers can be written in local form or international form, for example {phoneLocalExample(group?.country)} or {phoneExample(group?.country)}. For an existing member, leave both passcode fields blank to retain an existing passcode; enter a new one when assigning or changing it. Never share passcodes.
             </Text>
 
             <Text style={styles.label}>Member Role / Executive Post (choose one)</Text>
