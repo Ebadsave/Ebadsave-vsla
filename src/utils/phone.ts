@@ -103,4 +103,4 @@ export function phoneLocalExample(country?: string | null): string {
 
 export function supportedPhoneCountriesText(): string {
   return PHONE_RULES.map((r) => `${r.country} +${r.dial}`).join(', ');
-  }
+}
