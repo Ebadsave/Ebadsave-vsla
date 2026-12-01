@@ -2727,7 +2727,13 @@ export async function getHistoricalExtraEntries(groupId: number, limit = 100): P
  * lock permanently once the SECOND meeting is closed. (Existing-group
  * opening balances still lock at the first meeting, as before.)
  */
+// TEMPORARILY OFF while the confirmed records are tested: historical records
+// can still be entered and posted to the Home screen at any time. Set to true
+// to bring back the lock that starts when the second meeting is closed.
+const HISTORICAL_LOCK_ENABLED = false;
+
 async function historicalSetupLocked(db: SQLite.SQLiteDatabase, groupId: number): Promise<boolean> {
+  if (!HISTORICAL_LOCK_ENABLED) return false;
   const row = await db.getFirstAsync<{ c: number }>(
     "SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ? AND meeting_number >= 2 AND status = 'closed'",
     groupId,
