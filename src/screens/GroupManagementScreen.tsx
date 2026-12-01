@@ -222,9 +222,9 @@ export default function GroupManagementScreen({
           </View>
           <Text style={styles.onboardingDescription}>
             {onboardingLocked
-              ? 'Opening balances are locked because the first digital meeting has been closed. Use an authorised adjustment with an audit record for any genuine correction.'
+              ? 'Opening balances are locked because the second digital meeting has been closed. Use an authorised adjustment with an audit record for any genuine correction.'
               : onboardingMode === 'existing'
-                ? 'Existing balances can be entered and verified before the first digital meeting is closed.'
+                ? 'Existing balances can be entered and verified before the second digital meeting is closed.'
                 : 'This group starts with zero opening balances.'}
           </Text>
         </View>

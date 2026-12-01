@@ -273,7 +273,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     { title: 'Loans Out (Unpaid)', value: money(dashboard.currency, dashboard.loansOut), icon: 'L', action: () => navigateWithGroup('Loans') },
     { title: 'Members', value: String(dashboard.members), icon: 'M', action: openAddMembers },
     { title: 'Fund Balance', value: money(dashboard.currency, dashboard.fundBalance), icon: 'F', action: () => navigateWithGroup('FinancialTransactions') },
-    { title: 'Expenditure', value: money(dashboard.currency, Math.abs(dashboard.expenditureFund)), icon: 'E', action: () => navigateWithGroup('Expenditure') },
+    { title: 'Expenditure', value: money(dashboard.currency, Math.abs(dashboard.expenditureFund)), icon: 'E', action: () => navigateWithGroup('MiscellaneousTransactions') },
     { title: 'Insurance Fund', value: money(dashboard.currency, dashboard.insuranceFund), icon: 'I', action: () => navigateWithGroup('Insurance') },
     { title: 'Fines Fund (Collected)', value: money(dashboard.currency, dashboard.fines), icon: 'N', action: () => navigateWithGroup('Fines') },
     { title: 'Outstanding Fines', value: money(dashboard.currency, dashboard.outstandingFines), icon: '!', action: () => navigateWithGroup('Fines') },
@@ -390,7 +390,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
           <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('HistoricalRecords')}><Text style={styles.actionButtonText}>Enter Historical Passbook Records</Text></TouchableOpacity>
           <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('ShareOutCalculation')}><Text style={styles.actionButtonText}>Share-out Calculation Preview</Text></TouchableOpacity>
           <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('MemberCollection')}><Text style={styles.actionButtonText}>Member Collection</Text></TouchableOpacity>
-          <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('Expenditure')}><Text style={styles.actionButtonText}>Expenditure</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('MiscellaneousTransactions')}><Text style={styles.actionButtonText}>Miscellaneous Transactions (Expenditure & Income)</Text></TouchableOpacity>
         </View>
       </ScrollView>
 

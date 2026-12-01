@@ -11,7 +11,7 @@ import type { RootStackParamList } from '../../App';
 import {
   canManageHistoricalEntries, editHistoricalEntry, getGroupById,
   getHistoricalExtraEntries, getHistoricalFinancialSummary, getHistoricalFinancialTransactions,
-  getHistoricalLoanBalanceEntries, getMembersByGroupId, getVSLASetupRules, getGroupOnboardingLock,
+  getHistoricalLoanBalanceEntries, getMembersByGroupId, getVSLASetupRules, isHistoricalSetupLocked,
   recordHistoricalExtraEntry, recordHistoricalFinancialTransaction, recordHistoricalLoanBalance,
   editHistoricalLoanBalanceEntry, softDeleteHistoricalLoanBalanceEntry, softDeleteHistoricalEntry,
   type HistoricalExtraRecord, type HistoricalFinancialTransactionRecord,
@@ -99,9 +99,9 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         getHistoricalFinancialSummary(groupId),
         getVSLASetupRules(groupId),
         executiveMemberId ? canManageHistoricalEntries(groupId, executiveMemberId) : Promise.resolve(false),
-        getGroupOnboardingLock(groupId),
+        isHistoricalSetupLocked(groupId),
       ]);
-      setHistoricalLocked(onboardingLock.onboarding_locked);
+      setHistoricalLocked(onboardingLock);
       if (!group) throw new Error('The selected group could not be found.');
       setGroupName(group.group_name || '');
       setGroupNumber(`KYA ${group.group_number}`);
@@ -211,7 +211,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   };
 
   const save = async () => {
-    if (historicalLocked) { Alert.alert('Historical setup locked', 'The first meeting has been closed. New historical entries are no longer allowed.'); return; }
+    if (historicalLocked) { Alert.alert('Historical setup locked', 'The second meeting has been closed. New historical entries are no longer allowed.'); return; }
     if (type !== 'external_loan' && !selectedMemberId) { Alert.alert('Choose a member', 'Tap a member photo first.'); return; }
     const iso = toIsoDate(date);
     if (!iso) { Alert.alert('Date is not correct', 'Enter date as DD-MM-YYYY, for example 17-04-2025.'); return; }
@@ -291,7 +291,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     if (entry.kind === 'snapshot') setPreviousBalance(entry.amount);
   };
   const beginEdit = async (entry: Entry) => {
-    if (historicalLocked) { Alert.alert('Historical records locked', 'After the first meeting closes, historical records can only be viewed.'); return; }
+    if (historicalLocked) { Alert.alert('Historical records locked', 'After the second meeting closes, historical records can only be viewed.'); return; }
     if (!canAdmin) { Alert.alert('Admin only', 'Only the group administrator can edit entries.'); return; }
     setPendingEdit(entry); setPasscodeEntry('');
     const stored = await AsyncStorage.getItem(`@ebadsave/historical_records_passcode_${groupId}`);
@@ -308,7 +308,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     if (entry) openEditForm(entry);
   };
   const askDelete = (entry: Entry) => {
-    if (historicalLocked) { Alert.alert('Historical records locked', 'After the first meeting closes, historical records can only be viewed.'); return; }
+    if (historicalLocked) { Alert.alert('Historical records locked', 'After the second meeting closes, historical records can only be viewed.'); return; }
     if (!canAdmin) { Alert.alert('Admin only', 'Only the group administrator can delete entries.'); return; }
     setDeleteTarget(entry);
   };
@@ -332,7 +332,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
 
   return <SafeAreaView style={styles.safe}><KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      {historicalLocked && <View style={styles.lockedNotice}><Text style={styles.lockedTitle}>HISTORICAL SETUP LOCKED</Text><Text style={styles.lockedText}>The first meeting has been closed. New historical entries are disabled; existing records remain available for viewing.</Text></View>}
+      {historicalLocked && <View style={styles.lockedNotice}><Text style={styles.lockedTitle}>HISTORICAL SETUP LOCKED</Text><Text style={styles.lockedText}>The second meeting has been closed. New historical entries are disabled; existing records remain available for viewing.</Text></View>}
       <View style={styles.header}><Text style={styles.eyebrow}>EBADSAVE • KYAMUSONI TUTUNGUKYE</Text><Text style={styles.title}>{groupName}</Text><Text style={styles.groupNo}>{groupNumber}</Text><Text style={styles.subtitle}>Tap the big picture buttons. Enter what is written in the passbook.</Text></View>
 
       <TouchableOpacity onPress={() => navigation.navigate('HistoricalMigration', { groupId, executiveMemberId })} style={{backgroundColor:'#166534',borderRadius:12,padding:14,marginBottom:12,alignItems:'center'}}>

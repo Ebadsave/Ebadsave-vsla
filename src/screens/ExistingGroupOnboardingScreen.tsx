@@ -112,7 +112,7 @@ export default function ExistingGroupOnboardingScreen({ route, navigation }: Pro
 
   const handleSave = async () => {
     if (locked) {
-      Alert.alert('Onboarding locked', 'Opening balances cannot be changed after the first digital meeting has been closed.');
+      Alert.alert('Onboarding locked', 'Opening balances cannot be changed after the second digital meeting has been closed.');
       return;
     }
 
@@ -164,7 +164,7 @@ export default function ExistingGroupOnboardingScreen({ route, navigation }: Pro
           {locked ? (
             <View style={styles.lockNotice}>
               <Text style={styles.lockTitle}>🔒 Opening balances locked</Text>
-              <Text style={styles.lockText}>The first digital meeting has been closed. Additional opening balances are not allowed. Use an authorised, audited adjustment for a genuine correction.</Text>
+              <Text style={styles.lockText}>The second digital meeting has been closed. Additional opening balances are not allowed. Use an authorised, audited adjustment for a genuine correction.</Text>
             </View>
           ) : (
             <View style={styles.notice}>
