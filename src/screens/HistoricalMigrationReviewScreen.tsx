@@ -19,7 +19,8 @@ import {
   getMembersByGroupId,
   getHistoricalMigrationImports,
   getHistoricalMigrationDrafts,
-  verifyMemberPasscode,
+  verifyHistoricalAdminPin,
+  confirmAllHistoricalRecords,
   type HistoricalMigrationDraft,
 } from '../database/database';
 
@@ -85,6 +86,7 @@ export default function HistoricalMigrationReviewScreen({
   const [pin, setPin] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [confirmedUntil, setConfirmedUntil] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<'confirm' | 'edit'>('confirm');
 
   const CONFIRM_KEY = 'hm_confirm_' + groupId;
   const TRUST_DAYS = 20;
@@ -175,9 +177,18 @@ export default function HistoricalMigrationReviewScreen({
 
   const onConfirmPress = () => {
     if (confirmedUntil) {
-      Alert.alert('Already confirmed', 'Confirmed until ' + formatDDMMYYYY(confirmedUntil) + '. No PIN needed.');
+      Alert.alert('Already confirmed', 'Confirmed until ' + formatDDMMYYYY(confirmedUntil) + '.');
       return;
     }
+    setPendingAction('confirm');
+    setPin('');
+    setPinVisible(false);
+    setShowPin(true);
+  };
+
+  // Editing ALWAYS needs the admin PIN, even while records are confirmed.
+  const onEditPress = () => {
+    setPendingAction('edit');
     setPin('');
     setPinVisible(false);
     setShowPin(true);
@@ -186,40 +197,43 @@ export default function HistoricalMigrationReviewScreen({
   const confirmWithPin = async () => {
     if (verifying) return;
     const entered = pin.trim();
-    if (entered && !/^[0-9]{6,12}$/.test(entered)) {
-      Alert.alert('Invalid PIN', 'Enter a 6–12 digit PIN.');
+    if (!/^[0-9]{6,12}$/.test(entered)) {
+      Alert.alert('Invalid PIN', 'Enter the Admin 6–12 digit PIN.');
       return;
     }
     if (!executiveMemberId || !groupId) {
-      Alert.alert('Cannot confirm', 'Executive or group was not selected. Go back and open this screen again.');
+      Alert.alert('Cannot continue', 'Admin or group was not selected. Go back and open this screen again.');
       return;
     }
     setVerifying(true);
     try {
-      const result: any = await verifyMemberPasscode(
-        executiveMemberId,
-        groupId,
-        entered,
-        { requirePhone: false, allowNoPin: true }
-      );
-
+      // Both actions need the group Admin + correct PIN. Confirming also
+      // posts the records to the ledger (Home screen) in the same call.
+      const result: any =
+        pendingAction === 'edit'
+          ? await verifyHistoricalAdminPin(groupId, executiveMemberId, entered)
+          : await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: executiveMemberId, pin: entered });
       if (result.success === false) {
         const messages: Record<string, string> = {
-          invalid_passcode: 'Enter your 6–12 digit PIN.',
-          incorrect_passcode: 'Wrong PIN. Please try again.',
+          not_admin: 'Only the group Admin can confirm or edit historical records.',
+          no_pin: 'The Admin has no PIN yet. Set the Admin PIN first, then try again.',
+          invalid_passcode: 'Enter the Admin 6–12 digit PIN.',
+          incorrect_passcode: 'Wrong Admin PIN. Please try again.',
           locked: 'Too many wrong attempts. Try again in 15 minutes.',
-          member_not_found: 'This executive was not found on this phone.',
-          member_inactive: 'This member is not active.',
+          member_not_found: 'Admin was not found on this phone.',
+          member_inactive: 'This Admin is not active.',
           wrong_group: 'This member belongs to a different group.',
-          phone_required: 'A registered phone number is required.',
-          not_activated: 'This member is not activated yet. Please try again.',
         };
-        Alert.alert('Cannot confirm', messages[String(result.reason)] || 'Confirmation failed.');
+        Alert.alert('Not allowed', messages[String(result.reason)] || 'Admin PIN check failed.');
         return;
       }
-      const role = String(result.memberRole);
-      if (role !== 'executive' && role !== 'admin') {
-        Alert.alert('Not allowed', 'Only an executive or admin can confirm all records.');
+
+      setShowPin(false);
+      setPin('');
+      setPinVisible(false);
+
+      if (pendingAction === 'edit') {
+        navigation.navigate('HistoricalMigration', { groupId, executiveMemberId, bookName });
         return;
       }
 
@@ -228,12 +242,17 @@ export default function HistoricalMigrationReviewScreen({
       const confirmationDate = until.toISOString();
       await AsyncStorage.setItem(CONFIRM_KEY, confirmationDate);
       setConfirmedUntil(confirmationDate);
-      setShowPin(false);
-      setPin('');
-      setPinVisible(false);
-      Alert.alert('Confirmed', 'All records confirmed successfully. Trust rests for 20 days until ' + formatDDMMYYYY(confirmationDate) + '.');
+      await load();
+      const posted = Number(result.approved_drafts || 0);
+      Alert.alert(
+        'Confirmed',
+        (posted > 0
+          ? posted + ' record(s) were added to the group books and now show on the Home screen.\n\n'
+          : 'All records were already added to the group books.\n\n') +
+        'Trust rests for 20 days until ' + formatDDMMYYYY(confirmationDate) + '.'
+      );
     } catch (e: any) {
-      Alert.alert('Confirmation failed', e?.message || String(e));
+      Alert.alert('Failed', e?.message || String(e));
     } finally {
       setVerifying(false);
     }
@@ -296,7 +315,7 @@ export default function HistoricalMigrationReviewScreen({
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>UGX {s.fines.toLocaleString()}</Text></View>
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>UGX {s.insurance.toLocaleString()}</Text></View>
                 <View style={styles.row}>
-                  <TouchableOpacity onPress={() => navigation.navigate('HistoricalMigration', { groupId, executiveMemberId, bookName })} style={styles.smallButton}>
+                  <TouchableOpacity onPress={onEditPress} style={styles.smallButton}>
                     <Text style={styles.smallText}>Edit</Text>
                   </TouchableOpacity>
                 </View>
@@ -309,16 +328,16 @@ export default function HistoricalMigrationReviewScreen({
             </TouchableOpacity>
           ) : (
             <View style={styles.pinCard}>
-              <Text style={styles.pinTitle}>Enter Admin / Executive PIN</Text>
-              <Text style={styles.label}>Admin / Executive PIN (6–12 digits). Leave blank if no PIN has been set.</Text>
+              <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Admin PIN required to edit' : 'Admin PIN required to confirm'}</Text>
+              <Text style={styles.label}>Admin PIN (6–12 digits)</Text>
               <View style={styles.pinInputRow}>
-                <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Admin / Executive PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
+                <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Admin PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
                 <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
                   <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
                 </TouchableOpacity>
               </View>
               <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
-                {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>CONFIRM WITH PIN</Text>}
+                {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{pendingAction === 'edit' ? 'UNLOCK EDITING' : 'CONFIRM WITH PIN'}</Text>}
               </TouchableOpacity>
               <TouchableOpacity disabled={verifying} onPress={() => { setShowPin(false); setPin(''); setPinVisible(false); }} style={styles.secondary}>
                 <Text style={styles.secondaryText}>Cancel</Text>
