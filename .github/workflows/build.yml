@@ -114,37 +114,34 @@ jobs:
           const fs = require('fs');
           const path = require('path');
           let patched = 0;
-          function fix(dir) {
-            const configPath = path.join(dir, 'expo-module.config.json');
-            if (!fs.existsSync(configPath)) return;
-            try {
-              const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-              const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-              let changed = false;
-              for (const project of (config.projects || [])) {
-                if (project.publication) {
-                  console.log(`FOUND publication in ${pkg.name}@${pkg.version}: ${JSON.stringify(project.publication)} file=${configPath}`);
-                  // FIX: delete publication entirely - no publication = no version required
-                  // This is stronger than setting version, which still fails if other fields missing
-                  delete project.publication;
-                  changed = true; patched++;
-                }
+          function walk(dir) {
+            let entries;
+            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+            for (const e of entries) {
+              const p = path.join(dir, e.name);
+              if (e.isDirectory() || e.isSymbolicLink()) {
+                if (e.name === '.bin' || e.name === '.cache') continue;
+                let isDir = e.isDirectory();
+                if (!isDir) { try { isDir = fs.statSync(p).isDirectory(); } catch (_) {} }
+                if (isDir) walk(p);
+              } else if (e.name === 'expo-module.config.json') {
+                try {
+                  const config = JSON.parse(fs.readFileSync(p, 'utf8'));
+                  let changed = false;
+                  for (const project of (config.projects || [])) {
+                    if (project && project.publication) {
+                      console.log('REMOVING publication in ' + p + ': ' + JSON.stringify(project.publication));
+                      delete project.publication;
+                      changed = true; patched++;
+                    }
+                  }
+                  if (changed) fs.writeFileSync(p, JSON.stringify(config, null, 2));
+                } catch (err) { console.log('Skip ' + p + ': ' + err.message); }
               }
-              if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-            } catch (e) {
-              console.log(`Skip ${dir}: ${e.message}`);
             }
           }
-          for (const name of fs.readdirSync('node_modules')) {
-            if (name.startsWith('@')) {
-              for (const sub of fs.readdirSync(path.join('node_modules', name))) {
-                fix(path.join('node_modules', name, sub));
-              }
-            } else {
-              fix(path.join('node_modules', name));
-            }
-          }
-          console.log(`Total publication blocks removed: ${patched}`);
+          walk('node_modules');
+          console.log('Total publication blocks removed (recursive): ' + patched);
           NODE
 
       - name: DEBUG - Show which module is modules[1]
@@ -184,29 +181,34 @@ jobs:
           const fs = require('fs');
           const path = require('path');
           let patched = 0;
-          function fix(dir) {
-            const configPath = path.join(dir, 'expo-module.config.json');
-            if (!fs.existsSync(configPath)) return;
-            try {
-              const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-              const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-              let changed = false;
-              for (const project of (config.projects || [])) {
-                if (project.publication) {
-                  console.log(`FOUND AFTER PREBUILD in ${pkg.name}: ${JSON.stringify(project.publication)}`);
-                  delete project.publication;
-                  changed = true; patched++;
-                }
+          function walk(dir) {
+            let entries;
+            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+            for (const e of entries) {
+              const p = path.join(dir, e.name);
+              if (e.isDirectory() || e.isSymbolicLink()) {
+                if (e.name === '.bin' || e.name === '.cache') continue;
+                let isDir = e.isDirectory();
+                if (!isDir) { try { isDir = fs.statSync(p).isDirectory(); } catch (_) {} }
+                if (isDir) walk(p);
+              } else if (e.name === 'expo-module.config.json') {
+                try {
+                  const config = JSON.parse(fs.readFileSync(p, 'utf8'));
+                  let changed = false;
+                  for (const project of (config.projects || [])) {
+                    if (project && project.publication) {
+                      console.log('REMOVING publication in ' + p + ': ' + JSON.stringify(project.publication));
+                      delete project.publication;
+                      changed = true; patched++;
+                    }
+                  }
+                  if (changed) fs.writeFileSync(p, JSON.stringify(config, null, 2));
+                } catch (err) { console.log('Skip ' + p + ': ' + err.message); }
               }
-              if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-            } catch (e) {}
+            }
           }
-          for (const name of fs.readdirSync('node_modules')) {
-            if (name.startsWith('@')) {
-              for (const sub of fs.readdirSync(path.join('node_modules', name))) fix(path.join('node_modules', name, sub));
-            } else fix(path.join('node_modules', name));
-          }
-          console.log(`Total publication blocks removed after prebuild: ${patched}`);
+          walk('node_modules');
+          console.log('Total publication blocks removed (recursive): ' + patched);
           NODE
 
       - name: Configure Maven mirror
