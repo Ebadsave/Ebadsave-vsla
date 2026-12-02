@@ -1,101 +1,4 @@
-name: Build Ebadsave VSLA Release APK
-
-'on':
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Apply pending Ebadsave D1 migrations
-        working-directory: Cloudflare-worker
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          npm install --no-save wrangler@4.86.0
-
-          echo "Checking D1 migration history..."
-          npx wrangler d1 migrations list ebadsave-vsla-db --remote
-
-          echo "Applying pending D1 migrations..."
-          npx wrangler d1 migrations apply ebadsave-vsla-db --remote
-
-          echo "D1 migration step completed."
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
-          fi
-
-          if [ -z "${SDKMANAGER:-}" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: Android sdkmanager was not found."
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;27.1.12297006"
-
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-
-      - name: Install JavaScript dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [ ! -f package.json ]; then
-            echo "ERROR: package.json was not found in the repository root."
-            exit 1
-          fi
-
-          npm install
-
-      - name: Verify Crypto-JS installation
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          node -e "console.log('crypto-js:', require.resolve('crypto-js'))"
-          npm ls crypto-js @types/crypto-js
-
-      - name: Verify Bluetooth library installation
-        shell: bash
-        run: |
+error    run: |
           set -euo pipefail
 
           node -e "console.log('bluetooth-classic:', require.resolve('react-native-bluetooth-classic'))"
@@ -122,11 +25,13 @@ jobs:
               const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
               let changed = false;
               for (const project of (config.projects || [])) {
-                if (project.publication) {
-                  console.log(`FOUND publication in ${pkg.name}@${pkg.version}: ${JSON.stringify(project.publication)} file=${configPath}`);
-                  // FIX: delete publication entirely - no publication = no version required
-                  // This is stronger than setting version, which still fails if other fields missing
-                  delete project.publication;
+                if (!project.publication) {
+                  project.publication = { version: pkg.version || "1.0.0" };
+                  console.log(`CREATED publication.version=${project.publication.version} for ${pkg.name}`);
+                  changed = true; patched++;
+                } else if (!project.publication.version) {
+                  project.publication.version = pkg.version || "1.0.0";
+                  console.log(`SET publication.version=${project.publication.version} for ${pkg.name}`);
                   changed = true; patched++;
                 }
               }
@@ -144,7 +49,10 @@ jobs:
               fix(path.join('node_modules', name));
             }
           }
-          console.log(`Total publication blocks removed: ${patched}`);
+          console.log(`Total patched: ${patched}`);
+          try {
+            console.log('expo-asset config now: ' + fs.readFileSync('node_modules/expo-asset/expo-module.config.json','utf8'));
+          } catch(e) { console.log('expo-asset config not found: ' + e.message); }
           NODE
 
       - name: DEBUG - Show which module is modules[1]
@@ -192,9 +100,13 @@ jobs:
               const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
               let changed = false;
               for (const project of (config.projects || [])) {
-                if (project.publication) {
-                  console.log(`FOUND AFTER PREBUILD in ${pkg.name}: ${JSON.stringify(project.publication)}`);
-                  delete project.publication;
+                if (!project.publication) {
+                  project.publication = { version: pkg.version || "1.0.0" };
+                  console.log(`CREATED AFTER PREBUILD publication.version=${project.publication.version} for ${pkg.name}`);
+                  changed = true; patched++;
+                } else if (!project.publication.version) {
+                  project.publication.version = pkg.version || "1.0.0";
+                  console.log(`SET AFTER PREBUILD publication.version=${project.publication.version} for ${pkg.name}`);
                   changed = true; patched++;
                 }
               }
@@ -206,7 +118,10 @@ jobs:
               for (const sub of fs.readdirSync(path.join('node_modules', name))) fix(path.join('node_modules', name, sub));
             } else fix(path.join('node_modules', name));
           }
-          console.log(`Total publication blocks removed after prebuild: ${patched}`);
+          console.log(`Total patched after prebuild: ${patched}`);
+          try {
+            console.log('expo-asset config after prebuild: ' + fs.readFileSync('node_modules/expo-asset/expo-module.config.json','utf8'));
+          } catch(e) { console.log('expo-asset config not found after prebuild'); }
           NODE
 
       - name: Configure Maven mirror
@@ -409,7 +324,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          set -euo pipefail
+                  set -euo pipefail
 
           cd android
 
@@ -492,3 +407,4 @@ jobs:
           name: Ebadsave-vsla-release-apk
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+         
