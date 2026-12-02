@@ -3,7 +3,7 @@ import { cur, setActiveCurrency, normalizeCurrency, currencyForCountry, DEFAULT_
 import { cloudflareRequest } from '../services/cloudflareApi';
 import { CLOUDFLARE_ENDPOINTS } from '../config/cloudflare';
 import * as SQLite from 'expo-sqlite';
-import * as FileSystem from 'expo-file-system/legacy';
+import * as FileSystem from 'expo-file-system';
 import * as Crypto from 'expo-crypto';
 function generateLocalId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
