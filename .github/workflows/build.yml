@@ -1,64 +1,4 @@
-name: Build Ebadsave VSLA Release APK
-
-'on':
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Apply pending Ebadsave D1 migrations
-        working-directory: Cloudflare-worker
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          npm install --no-save wrangler@4.86.0
-
-          echo "Checking D1 migration history..."
-          npx wrangler d1 migrations list ebadsave-vsla-db --remote
-
-          echo "Applying pending D1 migrations..."
-          npx wrangler d1 migrations apply ebadsave-vsla-db --remote
-
-          echo "D1 migration step completed."
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
-          fi
-
-          if [ -z "${SDKMANAGER:-}" ] || [ ! -x "$SDKMANAGER" ]; then
+NODE| [ ! -x "$SDKMANAGER" ]; then
             echo "ERROR: Android sdkmanager was not found."
             exit 1
           fi
@@ -106,6 +46,43 @@ jobs:
           set -euo pipefail
           npx tsc --noEmit
 
+      - name: Patch Expo modules missing publication version
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          function fix(dir) {
+            const configPath = path.join(dir, 'expo-module.config.json');
+            if (!fs.existsSync(configPath)) return;
+            try {
+              const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+              const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+              let changed = false;
+              for (const project of (config.projects || [])) {
+                if (project.publication && !project.publication.version) {
+                  project.publication.version = pkg.version;
+                  changed = true;
+                  console.log(`Patched ${pkg.name}@${pkg.version}: set publication.version`);
+                }
+              }
+              if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+            } catch (e) {
+              console.log(`Skip ${dir}: ${e.message}`);
+            }
+          }
+          for (const name of fs.readdirSync('node_modules')) {
+            if (name.startsWith('@')) {
+              for (const sub of fs.readdirSync(path.join('node_modules', name))) {
+                fix(path.join('node_modules', name, sub));
+              }
+            } else {
+              fix(path.join('node_modules', name));
+            }
+          }
+          NODE
+          
       - name: Check Expo configuration
         shell: bash
         run: |
