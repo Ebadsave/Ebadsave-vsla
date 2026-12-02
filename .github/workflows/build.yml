@@ -128,10 +128,12 @@ jobs:
                 try {
                   const config = JSON.parse(fs.readFileSync(p, 'utf8'));
                   let changed = false;
+                  let ver = '1.0.0';
+                  try { ver = JSON.parse(fs.readFileSync(path.join(path.dirname(p), 'package.json'), 'utf8')).version || ver; } catch (_) {}
                   for (const project of (config.projects || [])) {
-                    if (project && project.publication) {
-                      console.log('REMOVING publication in ' + p + ': ' + JSON.stringify(project.publication));
-                      delete project.publication;
+                    if (project && project.publication && !project.publication.version) {
+                      project.publication.version = ver;
+                      console.log('SET publication.version=' + ver + ' in ' + p);
                       changed = true; patched++;
                     }
                   }
@@ -141,8 +143,19 @@ jobs:
             }
           }
           walk('node_modules');
-          console.log('Total publication blocks removed (recursive): ' + patched);
+          console.log('Total publication blocks patched (recursive): ' + patched);
           NODE
+
+      - name: DIAG - Expo versions and expo-asset config
+        shell: bash
+        run: |
+          npm ls expo expo-modules-autolinking expo-modules-core expo-asset || true
+          echo "--- expo-asset/expo-module.config.json ---"
+          cat node_modules/expo-asset/expo-module.config.json || true
+          echo "--- expo-asset/android/build.gradle (head) ---"
+          head -n 40 node_modules/expo-asset/android/build.gradle || true
+          echo "--- expo SDK in package.json ---"
+          grep -E '"(expo|expo-asset|expo-modules-core)"' package.json || true
 
       - name: DEBUG - Show which module is modules[1]
         shell: bash
@@ -195,10 +208,12 @@ jobs:
                 try {
                   const config = JSON.parse(fs.readFileSync(p, 'utf8'));
                   let changed = false;
+                  let ver = '1.0.0';
+                  try { ver = JSON.parse(fs.readFileSync(path.join(path.dirname(p), 'package.json'), 'utf8')).version || ver; } catch (_) {}
                   for (const project of (config.projects || [])) {
-                    if (project && project.publication) {
-                      console.log('REMOVING publication in ' + p + ': ' + JSON.stringify(project.publication));
-                      delete project.publication;
+                    if (project && project.publication && !project.publication.version) {
+                      project.publication.version = ver;
+                      console.log('SET publication.version=' + ver + ' in ' + p);
                       changed = true; patched++;
                     }
                   }
@@ -208,7 +223,7 @@ jobs:
             }
           }
           walk('node_modules');
-          console.log('Total publication blocks removed (recursive): ' + patched);
+          console.log('Total publication blocks patched (recursive): ' + patched);
           NODE
 
       - name: Configure Maven mirror
