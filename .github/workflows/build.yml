@@ -113,6 +113,7 @@ jobs:
           node <<'NODE'
           const fs = require('fs');
           const path = require('path');
+          let patched = 0;
           function fix(dir) {
             const configPath = path.join(dir, 'expo-module.config.json');
             if (!fs.existsSync(configPath)) return;
@@ -121,10 +122,12 @@ jobs:
               const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
               let changed = false;
               for (const project of (config.projects || [])) {
-                if (project.publication && !project.publication.version) {
-                  project.publication.version = pkg.version;
-                  changed = true;
-                  console.log(`Patched ${pkg.name}@${pkg.version}: set publication.version`);
+                if (project.publication) {
+                  console.log(`FOUND publication in ${pkg.name}@${pkg.version}: ${JSON.stringify(project.publication)} file=${configPath}`);
+                  // FIX: delete publication entirely - no publication = no version required
+                  // This is stronger than setting version, which still fails if other fields missing
+                  delete project.publication;
+                  changed = true; patched++;
                 }
               }
               if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
@@ -141,8 +144,26 @@ jobs:
               fix(path.join('node_modules', name));
             }
           }
+          console.log(`Total publication blocks removed: ${patched}`);
           NODE
-          
+
+      - name: DEBUG - Show which module is modules[1]
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx expo-modules-autolinking resolve --platform android --json > /tmp/modules.json || true
+          node -e "
+          const fs=require('fs');
+          try {
+            const j=JSON.parse(fs.readFileSync('/tmp/modules.json','utf8'));
+            const mods=j.modules||j;
+            console.log('TOTAL MODULES:', mods.length);
+            mods.forEach((m,i)=> console.log(i+': '+(m.packageName||m.name||JSON.stringify(m).slice(0,200))));
+            console.log('--- modules[1] FULL ---');
+            console.log(JSON.stringify(mods[1], null, 2));
+          } catch(e){ console.log('Could not parse modules.json: '+e.message); }
+          "
+
       - name: Check Expo configuration
         shell: bash
         run: |
@@ -154,6 +175,39 @@ jobs:
         run: |
           set -euo pipefail
           npx expo prebuild --platform android --clean --non-interactive
+
+      - name: Patch Expo modules AGAIN after prebuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          let patched = 0;
+          function fix(dir) {
+            const configPath = path.join(dir, 'expo-module.config.json');
+            if (!fs.existsSync(configPath)) return;
+            try {
+              const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+              const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+              let changed = false;
+              for (const project of (config.projects || [])) {
+                if (project.publication) {
+                  console.log(`FOUND AFTER PREBUILD in ${pkg.name}: ${JSON.stringify(project.publication)}`);
+                  delete project.publication;
+                  changed = true; patched++;
+                }
+              }
+              if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+            } catch (e) {}
+          }
+          for (const name of fs.readdirSync('node_modules')) {
+            if (name.startsWith('@')) {
+              for (const sub of fs.readdirSync(path.join('node_modules', name))) fix(path.join('node_modules', name, sub));
+            } else fix(path.join('node_modules', name));
+          }
+          console.log(`Total publication blocks removed after prebuild: ${patched}`);
+          NODE
 
       - name: Configure Maven mirror
         shell: bash
