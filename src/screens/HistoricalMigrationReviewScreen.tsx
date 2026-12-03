@@ -30,6 +30,7 @@ type Props = {
     params: {
       groupId: number;
       executiveMemberId: number;
+      adminMemberId: number | null;
       bookName?: string;
     };
   };
@@ -83,7 +84,7 @@ export default function HistoricalMigrationReviewScreen({
   route,
   navigation,
 }: Props) {
-  const { groupId, executiveMemberId, bookName } = route.params;
+  const { groupId, executiveMemberId, adminMemberId, bookName } = route.params;
 
   const [loading, setLoading] = useState(true);
   const [members, setMembers] = useState<Member[]>([]);
@@ -228,8 +229,8 @@ export default function HistoricalMigrationReviewScreen({
       Alert.alert('Invalid PIN', 'Enter the Admin 6–12 digit PIN.');
       return;
     }
-    if (!executiveMemberId || !groupId) {
-      Alert.alert('Cannot continue', 'Admin or group was not selected. Go back and open this screen again.');
+    if (!adminMemberId || !groupId) {
+      Alert.alert('Cannot continue', 'No active Group Admin was found. Assign an active Admin, then reopen this screen.');
       return;
     }
     setVerifying(true);
@@ -238,8 +239,8 @@ export default function HistoricalMigrationReviewScreen({
       // posts the records to the ledger (Home screen) in the same call.
       const result: any =
         pendingAction === 'edit'
-          ? await verifyHistoricalAdminPin(groupId, executiveMemberId, entered)
-          : await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: executiveMemberId, pin: entered });
+          ? await verifyHistoricalAdminPin(groupId, adminMemberId, entered)
+          : await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: adminMemberId, pin: entered });
       if (result.success === false) {
         const messages: Record<string, string> = {
           not_admin: 'Only the group Admin can confirm or edit historical records.',
@@ -260,7 +261,7 @@ export default function HistoricalMigrationReviewScreen({
       setPinVisible(false);
 
       if (pendingAction === 'edit') {
-        navigation.navigate('HistoricalMigration', { groupId, executiveMemberId, bookName });
+        navigation.navigate('HistoricalMigration', { groupId, executiveMemberId, adminMemberId, bookName });
         return;
       }
 
