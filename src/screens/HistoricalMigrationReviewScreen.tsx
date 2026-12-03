@@ -1,423 +1,523 @@
-import { cur } from '../utils/currency';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
-  KeyboardAvoidingView,
-  Platform,
+  Modal,
   SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useFocusEffect } from '@react-navigation/native';
 
 import {
+  getAllGroups,
+  getHomeDashboardSummary,
+  getLastConcludedMeeting,
   getMembersByGroupId,
-  getHistoricalMigrationImports,
-  getHistoricalMigrationDrafts,
-  verifyHistoricalAdminPin,
-  confirmAllHistoricalRecords,
-  type HistoricalMigrationDraft,
+  getOpenMeeting,
+  type GroupRecord,
+  type MemberRecord,
 } from '../database/database';
 
-type Props = {
-  route: {
-    params: {
-      groupId: number;
-      executiveMemberId: number;
-      adminMemberId: number | null;
-      bookName?: string;
-    };
-  };
-  navigation: {
-    goBack: () => void;
-    navigate: (screen: string, params: any) => void;
-  };
+type HomeScreenProps = {
+  navigation: any;
+  route?: any;
 };
 
-type Member = {
-  id: number;
-  full_name: string;
-  member_number: string;
+// Keep one explicit selection so the group name on screen and all data queries
+// always use the same group, including after navigating away and returning.
+export const ACTIVE_GROUP_STORAGE_KEY = '@ebadsave/activeGroupId';
+
+type Dashboard = {
+  savings: number;
+  loanFund: number;
+  loanRepayment: number;
+  socialFund: number;
+  fines: number;
+  externalFund: number;
+  expenditureFund: number;
+  insuranceFund: number;
+  fundBalance: number;
+  loansOut: number;
+  outstandingFines: number;
+  members: number;
+  currency: string;
+  openMeetingId: number | null;
+  lastClosedMeetingId: number | null;
 };
 
-const formatDDMMYYYY = (iso: string) => {
-  if (!iso || iso.length < 10) return iso;
-  const parts = iso.slice(0, 10).split('-');
-  return parts[2] + '-' + parts[1] + '-' + parts[0];
+const emptyDashboard: Dashboard = {
+  savings: 0,
+  loanFund: 0,
+  loanRepayment: 0,
+  socialFund: 0,
+  fines: 0,
+  externalFund: 0,
+  expenditureFund: 0,
+  insuranceFund: 0,
+  fundBalance: 0,
+  loansOut: 0,
+  outstandingFines: 0,
+  members: 0,
+  currency: '',
+  openMeetingId: null,
+  lastClosedMeetingId: null,
 };
 
-const formatTime = (iso: string) => {
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return iso;
-  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+const money = (currency: string, value: number) => {
+  const amount = Number(value || 0).toLocaleString();
+  return currency?.trim() ? `${currency.trim()} ${amount}` : amount;
 };
 
-const isOverdue = (isoDate: string, amount: number) => {
-  if (!isoDate || amount <= 0) return false;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return new Date(isoDate.slice(0, 10) + 'T00:00:00') < today;
-};
+export default function HomeScreen({ navigation, route }: HomeScreenProps) {
+  const routeGroupId = typeof route?.params?.groupId === 'number'
+    ? route.params.groupId
+    : undefined;
+  const [activeGroup, setActiveGroup] = useState<GroupRecord | null>(null);
+  const [availableGroups, setAvailableGroups] = useState<GroupRecord[]>([]);
+  const [groupPickerVisible, setGroupPickerVisible] = useState(false);
+  const [executiveMemberId, setExecutiveMemberId] = useState<number | null>(null);
+  const [adminMemberId, setAdminMemberId] = useState<number | null>(null);
+  const [dashboard, setDashboard] = useState<Dashboard>(emptyDashboard);
+  const [lastMeetingNumber, setLastMeetingNumber] = useState<number | null>(null);
+  const [currentMeetingNumber, setCurrentMeetingNumber] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
 
-const toAmount = (v: any) => {
-  const n = Number(
-    String(v === null || v === undefined ? 0 : v).replace(/,/g, '')
-  );
-  return isNaN(n) ? 0 : n;
-};
-
-const getImportId = (d: any) => {
-  if (d.import_id) return Number(d.import_id);
-  if (d.importId) return Number(d.importId);
-  return 0;
-};
-
-const getAmountValue = (d: any) => toAmount(d.amount);
-
-export default function HistoricalMigrationReviewScreen({
-  route,
-  navigation,
-}: Props) {
-  const { groupId, executiveMemberId, adminMemberId, bookName } = route.params;
-
-  const [loading, setLoading] = useState(true);
-  const [members, setMembers] = useState<Member[]>([]);
-  const [drafts, setDrafts] = useState<HistoricalMigrationDraft[]>([]);
-  const [showPin, setShowPin] = useState(false);
-  const [pinVisible, setPinVisible] = useState(false);
-  const [pin, setPin] = useState('');
-  const [verifying, setVerifying] = useState(false);
-  const [confirmedUntil, setConfirmedUntil] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<'confirm' | 'edit'>('confirm');
-
-  const CONFIRM_KEY = 'hm_confirm_' + groupId;
-  const TRUST_MINUTES = 2;
-
-  const load = useCallback(async () => {
-    setLoading(true);
+  const loadHome = useCallback(async (preferredGroupId?: number) => {
     try {
-      const loadedMembers: any = await getMembersByGroupId(groupId);
-      const loadedImports: any = await getHistoricalMigrationImports(groupId);
-      const sorted = (loadedMembers as Member[]).slice().sort((a, b) => a.full_name.localeCompare(b.full_name));
-      setMembers(sorted);
-      let allDrafts: HistoricalMigrationDraft[] = [];
-      for (let i = 0; i < loadedImports.length; i++) {
-        const imp = loadedImports[i];
-        const d = await getHistoricalMigrationDrafts(imp.id, groupId);
-        allDrafts = allDrafts.concat(d);
-      }
-      setDrafts(allDrafts);
-      const saved = await AsyncStorage.getItem(CONFIRM_KEY);
-      if (saved) {
-        const until = new Date(saved);
-        if (until > new Date()) {
-          setConfirmedUntil(saved);
-        } else {
-          await AsyncStorage.removeItem(CONFIRM_KEY);
-          setConfirmedUntil(null);
-        }
-      } else {
-        setConfirmedUntil(null);
-      }
-    } catch (e: any) {
-      Alert.alert('Could not load', e && e.message ? e.message : 'Try again.');
+      setLoading(true);
+
+      const [allGroups, savedGroupId] = await Promise.all([
+        getAllGroups(),
+        AsyncStorage.getItem(ACTIVE_GROUP_STORAGE_KEY),
+      ]);
+      const activeGroups = allGroups.filter(
+        (item: GroupRecord) => item.status?.toLowerCase() === 'active',
+      );
+      setAvailableGroups(activeGroups);
+
+      const storedId = savedGroupId ? Number(savedGroupId) : NaN;
+      const requestedId = preferredGroupId ?? storedId;
+      const group = activeGroups.find(
+        (item: GroupRecord) => item.id === requestedId,
+      ) || activeGroups[0] || null;
+
+      setActiveGroup(group);
+      setDashboard(emptyDashboard);
+      setExecutiveMemberId(null);
+      setAdminMemberId(null);
+      setLastMeetingNumber(null);
+      setCurrentMeetingNumber(null);
+
+      if (!group) return;
+
+      await AsyncStorage.setItem(ACTIVE_GROUP_STORAGE_KEY, String(group.id));
+
+      const members = await getMembersByGroupId(group.id);
+      const executive = members.find(
+        (member: MemberRecord) =>
+          member.status?.toLowerCase() === 'active' &&
+          (member.role?.toLowerCase() === 'executive' || Number(member.is_super_user ?? 0) === 1),
+      );
+      setExecutiveMemberId(executive?.id ?? null);
+
+      // Historical migration approval must use the actual group Admin,
+      // not the executive selected for routine meeting operations.
+      const admin = members.find((member: MemberRecord) => {
+        if (member.status?.toLowerCase() !== 'active') return false;
+        const roles = [member.role ?? '', ...(member.assigned_roles ?? '').split(',')]
+          .map((role) => role.trim().toLowerCase());
+        return Number(member.is_super_user ?? 0) === 1 ||
+          roles.includes('admin') ||
+          roles.includes('group admin');
+      });
+      setAdminMemberId(admin?.id ?? null);
+
+      const summary = await getHomeDashboardSummary(group.id);
+      setDashboard(summary);
+
+      const last = summary.lastClosedMeetingId
+        ? await getLastConcludedMeeting(group.id)
+        : null;
+      const open = summary.openMeetingId
+        ? await getOpenMeeting(group.id)
+        : null;
+
+      setLastMeetingNumber(last?.meeting_number ?? null);
+      setCurrentMeetingNumber(open?.meeting_number ?? null);
+    } catch (error) {
+      console.error('Failed to load Home dashboard:', error);
+      Alert.alert('Home screen error', 'Unable to load the selected group and its database totals.');
     } finally {
       setLoading(false);
     }
-  }, [groupId, CONFIRM_KEY]);
+  }, []);
 
-  useFocusEffect(useCallback(() => { void load(); }, [load]));
-
-  // Clear the 2-minute trust banner automatically when it expires.
-  useEffect(() => {
-    if (!confirmedUntil) return;
-    const ms = new Date(confirmedUntil).getTime() - Date.now();
-    if (ms <= 0) {
-      setConfirmedUntil(null);
-      void AsyncStorage.removeItem(CONFIRM_KEY);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setConfirmedUntil(null);
-      void AsyncStorage.removeItem(CONFIRM_KEY);
-    }, ms);
-    return () => clearTimeout(timer);
-  }, [confirmedUntil, CONFIRM_KEY]);
-
-  const getLatestAmount = (memberId: number, category: string) => {
-    const list = drafts.filter((d: any) => d.member_id === memberId && d.category === category);
-    if (list.length === 0) return 0;
-    let latestImportId = 0;
-    for (let i = 0; i < list.length; i++) {
-      const id = getImportId(list[i]);
-      if (id > latestImportId) latestImportId = id;
-    }
-    let total = 0;
-    for (let i = 0; i < list.length; i++) {
-      if (getImportId(list[i]) === latestImportId) total += getAmountValue(list[i]);
-    }
-    return total;
-  };
-
-  const getMemberSummary = (memberId: number) => {
-    const list: any = drafts.filter((d: any) => d.member_id === memberId);
-    const savings = getLatestAmount(memberId, 'savings');
-    const prev = getLatestAmount(memberId, 'previous_loan_balance');
-    const curr = getLatestAmount(memberId, 'loan_issued');
-    const fines = getLatestAmount(memberId, 'fine');
-    const insurance = getLatestAmount(memberId, 'insurance');
-    let paid = prev - curr;
-    if (paid < 0) paid = 0;
-    let loanDueDate = '';
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].category === 'previous_loan_balance' && list[i].loan_due_date) {
-        loanDueDate = list[i].loan_due_date;
-      }
-    }
-    const overdue = isOverdue(loanDueDate, curr);
-    return { savings, prev, curr, fines, insurance, paid, loanDueDate, overdue, count: list.length };
-  };
-
-  let totalSavings = 0;
-  let totalPrev = 0;
-  let totalCurr = 0;
-  let totalFines = 0;
-  let totalInsurance = 0;
-  for (let i = 0; i < members.length; i++) {
-    totalSavings += getLatestAmount(members[i].id, 'savings');
-    totalPrev += getLatestAmount(members[i].id, 'previous_loan_balance');
-    totalCurr += getLatestAmount(members[i].id, 'loan_issued');
-    totalFines += getLatestAmount(members[i].id, 'fine');
-    totalInsurance += getLatestAmount(members[i].id, 'insurance');
-  }
-  let totalPaid = totalPrev - totalCurr;
-  if (totalPaid < 0) totalPaid = 0;
-
-  const pendingCount = drafts.filter(
-    (d: any) => d.status !== 'approved' && d.status !== 'rejected'
-  ).length;
-
-  const onConfirmPress = () => {
-    if (pendingCount === 0) {
-      Alert.alert('Nothing to confirm', 'All records are already on the group books.');
-      return;
-    }
-    setPendingAction('confirm');
-    setPin('');
-    setPinVisible(false);
-    setShowPin(true);
-  };
-
-  // Editing ALWAYS needs the admin PIN, even while records are confirmed.
-  const onEditPress = () => {
-    setPendingAction('edit');
-    setPin('');
-    setPinVisible(false);
-    setShowPin(true);
-  };
-
-  const confirmWithPin = async () => {
-    if (verifying) return;
-    const entered = pin.trim();
-    if (!/^[0-9]{6,12}$/.test(entered)) {
-      Alert.alert('Invalid PIN', 'Enter the Admin 6–12 digit PIN.');
-      return;
-    }
-    if (!adminMemberId || !groupId) {
-      Alert.alert('Cannot continue', 'No active Group Admin was found. Assign an active Admin, then reopen this screen.');
-      return;
-    }
-    setVerifying(true);
+  const switchToGroup = async (group: GroupRecord) => {
     try {
-      // Both actions need the group Admin + correct PIN. Confirming also
-      // posts the records to the ledger (Home screen) in the same call.
-      const result: any =
-        pendingAction === 'edit'
-          ? await verifyHistoricalAdminPin(groupId, adminMemberId, entered)
-          : await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: adminMemberId, pin: entered });
-      if (result.success === false) {
-        const messages: Record<string, string> = {
-          not_admin: 'Only the group Admin can confirm or edit historical records.',
-          no_pin: 'The Admin has no PIN yet. Set the Admin PIN first, then try again.',
-          invalid_passcode: 'Enter the Admin 6–12 digit PIN.',
-          incorrect_passcode: 'Wrong Admin PIN. Please try again.',
-          locked: 'Too many wrong attempts. Try again in 15 minutes.',
-          member_not_found: 'Admin was not found on this phone.',
-          member_inactive: 'This Admin is not active.',
-          wrong_group: 'This member belongs to a different group.',
-        };
-        Alert.alert('Not allowed', messages[String(result.reason)] || 'Admin PIN check failed.');
-        return;
-      }
-
-      setShowPin(false);
-      setPin('');
-      setPinVisible(false);
-
-      if (pendingAction === 'edit') {
-        navigation.navigate('HistoricalMigration', { groupId, executiveMemberId, adminMemberId, bookName });
-        return;
-      }
-
-      const until = new Date();
-      until.setMinutes(until.getMinutes() + TRUST_MINUTES);
-      const confirmationDate = until.toISOString();
-      await AsyncStorage.setItem(CONFIRM_KEY, confirmationDate);
-      setConfirmedUntil(confirmationDate);
-      await load();
-      const posted = Number(result.approved_drafts || 0);
-      Alert.alert(
-        'Confirmed',
-        (posted > 0
-          ? posted + ' record(s) were added to the group books and now show on the Home screen.\n\n'
-          : 'All records were already added to the group books.\n\n') +
-        'Trust rests for 2 minutes, until ' + formatTime(confirmationDate) + '.'
-      );
-    } catch (e: any) {
-      Alert.alert('Failed', e?.message || String(e));
-    } finally {
-      setVerifying(false);
+      setGroupPickerVisible(false);
+      await AsyncStorage.setItem(ACTIVE_GROUP_STORAGE_KEY, String(group.id));
+      await loadHome(group.id);
+    } catch (error) {
+      console.error('Failed to switch group:', error);
+      Alert.alert('Group switch failed', 'Could not switch to the selected group. Please try again.');
     }
   };
 
-  if (loading) {
-    return (
-      <SafeAreaView style={styles.center}>
-        <ActivityIndicator size="large" color="#16a34a" />
-        <Text style={styles.help}>Loading summary...</Text>
-      </SafeAreaView>
-    );
-  }
+  useFocusEffect(
+    useCallback(() => {
+      let focused = true;
+      const loadRequestedGroup = async () => {
+        await loadHome(routeGroupId);
+        if (focused && routeGroupId !== undefined) {
+          navigation.setParams?.({ groupId: undefined });
+        }
+      };
+      void loadRequestedGroup();
+      return () => {
+        focused = false;
+      };
+    }, [loadHome, navigation, routeGroupId]),
+  );
+
+  const requireGroup = () => {
+    if (!activeGroup) {
+      Alert.alert('No Active Group', 'Please register a group before continuing.');
+      return false;
+    }
+    return true;
+  };
+
+  const requireExecutive = () => {
+    if (!requireGroup()) return false;
+    if (!executiveMemberId) {
+      Alert.alert('Executive Required', 'Please assign an executive member first.');
+      return false;
+    }
+    return true;
+  };
+
+  const openAddMembers = () => {
+    if (!requireGroup()) return;
+    navigation.navigate('AddMembers', { groupId: activeGroup!.id });
+  };
+
+  const currentMeeting = async () => {
+    if (!requireExecutive()) return;
+    const meeting = await getOpenMeeting(activeGroup!.id);
+    if (!meeting) {
+      Alert.alert('No Current Meeting', 'There is no open meeting. Start a new meeting first.');
+      return;
+    }
+    navigation.navigate('MeetingRollCall', {
+      groupId: activeGroup!.id,
+      meetingId: meeting.id,
+      executiveMemberId: executiveMemberId!,
+    });
+  };
+
+  const openFinancialTransactions = async () => {
+    if (!requireExecutive()) return;
+    const meeting = await getOpenMeeting(activeGroup!.id);
+    if (!meeting) {
+      Alert.alert('No Current Meeting', 'Start a new meeting before opening its financial transactions.');
+      return;
+    }
+    navigation.navigate('FinancialTransactions', {
+      groupId: activeGroup!.id,
+      meetingId: meeting.id,
+      executiveMemberId: executiveMemberId!,
+      currency: dashboard.currency,
+    });
+  };
+
+  const previousSummary = async () => {
+    if (!requireGroup()) return;
+    const meeting = await getLastConcludedMeeting(activeGroup!.id);
+    if (!meeting) {
+      Alert.alert('No Meeting Summary', 'No concluded meeting is available yet.');
+      return;
+    }
+    navigation.navigate('MeetingSummary', {
+      groupId: activeGroup!.id,
+      meetingId: meeting.id,
+      meetingNumber: meeting.meeting_number,
+    });
+  };
+
+  const navigateWithGroup = (screen: string, extra: Record<string, unknown> = {}) => {
+    if (!requireExecutive()) return;
+    navigation.navigate(screen, {
+      groupId: activeGroup!.id,
+      executiveMemberId: executiveMemberId!,
+      adminMemberId: adminMemberId ?? undefined,
+      currency: dashboard.currency,
+      ...extra,
+    });
+  };
+
+  const startMeeting = () => {
+    if (!requireExecutive()) return;
+    navigation.navigate('NewMeeting', {
+      groupId: activeGroup!.id,
+      executiveMemberId: executiveMemberId!,
+    });
+  };
+
+  const openLoanDisbursement = async () => {
+    if (!requireExecutive()) return;
+    const meeting = await getOpenMeeting(activeGroup!.id);
+    navigation.navigate('LoanDisbursement', {
+      groupId: activeGroup!.id,
+      meetingId: meeting?.id ?? 0,
+      executiveMemberId: executiveMemberId!,
+      currency: dashboard.currency,
+    });
+  };
+
+  const openBackupRestore = () => {
+  navigation.navigate('CloudHome'); // Screen 1 of your 3 screens
+};
+
+  const cards = [
+    { title: 'Total Savings', value: money(dashboard.currency, dashboard.savings), icon: 'S', action: () => navigateWithGroup('FinancialTransactions') },
+    { title: 'Loan Fund (Cash in Box)', value: money(dashboard.currency, dashboard.loanFund), icon: 'C', action: () => navigateWithGroup('FinancialTransactions') },
+    { title: 'Loans Out (Unpaid)', value: money(dashboard.currency, dashboard.loansOut), icon: 'L', action: () => navigateWithGroup('Loans') },
+    { title: 'Members', value: String(dashboard.members), icon: 'M', action: openAddMembers },
+    { title: 'Fund Balance', value: money(dashboard.currency, dashboard.fundBalance), icon: 'F', action: () => navigateWithGroup('FinancialTransactions') },
+    { title: 'Expenditure', value: money(dashboard.currency, Math.abs(dashboard.expenditureFund)), icon: 'E', action: () => navigateWithGroup('MiscellaneousTransactions') },
+    { title: 'Insurance Fund', value: money(dashboard.currency, dashboard.insuranceFund), icon: 'I', action: () => navigateWithGroup('Insurance') },
+    { title: 'Fines Fund (Collected)', value: money(dashboard.currency, dashboard.fines), icon: 'N', action: () => navigateWithGroup('Fines') },
+    { title: 'Outstanding Fines', value: money(dashboard.currency, dashboard.outstandingFines), icon: '!', action: () => navigateWithGroup('Fines') },
+  ];
 
   return (
-    <SafeAreaView style={styles.safe}>
-      <KeyboardAvoidingView style={styles.keyboardArea} behavior={Platform.OS === 'ios' ? 'padding' : 'height'} keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}>
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'} showsVerticalScrollIndicator={true}>
-          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.back}>
-            <Text style={styles.backText}>‹ Back</Text>
+    <SafeAreaView style={styles.container}>
+      <View style={styles.header}>
+        <View style={styles.headerInfo}>
+          <View style={styles.logo}><Text style={styles.logoText}>E</Text></View>
+          <View style={styles.titleContainer}>
+            <Text style={styles.appName}>Ebadsave VSLA</Text>
+            <Text style={styles.tagline}>save together,grow together</Text>
+          </View>
+        </View>
+        <View style={styles.headerButtons}>
+          <TouchableOpacity style={styles.headerButton} onPress={() => navigation.navigate('Constitution')}>
+            <Text style={styles.headerButtonText}>Constitution</Text>
           </TouchableOpacity>
-          <View style={styles.header}>
-            <Text style={styles.kicker}>EBADSAVE VSLA</Text>
-            <Text style={styles.title}>Check All Records</Text>
-            <Text style={styles.sub}>{bookName || 'Old Book'} - Summary of all members</Text>
+          <TouchableOpacity style={styles.headerButton} onPress={() => requireGroup() && navigation.navigate('SetupRules', { groupId: activeGroup!.id })}>
+            <Text style={styles.headerButtonText}>Setup Rules</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.content}>
+        <View style={styles.groupSwitcherRow}>
+          <View style={styles.groupTitleArea}>
+            <Text style={styles.groupTitle}>
+              {activeGroup ? `KYA ${activeGroup.group_number} • ${activeGroup.group_name}` : 'No active group'}
+            </Text>
+            {activeGroup ? (
+              <Text style={styles.groupSubtitle}>{activeGroup.district}, {activeGroup.country}</Text>
+            ) : null}
           </View>
-          {confirmedUntil ? (
-            <View style={styles.confirmedBox}>
-              <Text style={styles.confirmedText}>CONFIRMED - Trust rests until {formatTime(confirmedUntil)}</Text>
-              <Text style={styles.help}>Trust lasts 2 minutes. New or edited records still need the Admin PIN.</Text>
-            </View>
-          ) : (
-            <View style={styles.notice}>
-              <Text style={styles.noticeText}>Not confirmed yet. Check all members, then Confirm with Admin / Executive PIN.</Text>
-            </View>
-          )}
-          <View style={styles.summaryCard}>
-            <Text style={styles.summaryTitle}>Group Totals - Latest Intake Only</Text>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Members</Text><Text style={styles.rowValue}>{members.length}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Savings</Text><Text style={styles.rowValue}>{cur()} {totalSavings.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Previous Loan</Text><Text style={styles.rowValue}>{cur()} {totalPrev.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Current Loan</Text><Text style={styles.rowValue}>{cur()} {totalCurr.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Paid</Text><Text style={styles.rowValue}>{cur()} {totalPaid.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Fines</Text><Text style={styles.rowValue}>{cur()} {totalFines.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Insurance</Text><Text style={styles.rowValue}>{cur()} {totalInsurance.toLocaleString()}</Text></View>
-          </View>
-          {members.map((m) => {
-            const s = getMemberSummary(m.id);
-            return (
-              <View key={m.id} style={[styles.draftCard, s.overdue && styles.overdueCard]}>
-                <View style={styles.detailRow}><Text style={styles.groupTitle}>{m.full_name}</Text>{s.overdue && <Text style={styles.overdueText}>OVERDUE</Text>}</View>
-                <Text style={styles.groupCode}>{m.member_number} - {s.count} records</Text>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>{cur()} {s.savings.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>{cur()} {s.prev.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{cur()} {s.curr.toLocaleString()}</Text></View>
-                {s.loanDueDate !== '' && (
-                  <View style={styles.detailRow}><Text style={styles.rowLabel}>Loan Due Date</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{formatDDMMYYYY(s.loanDueDate)}</Text></View>
-                )}
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Amount Paid</Text><Text style={styles.rowValue}>{cur()} {s.paid.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>{cur()} {s.fines.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>{cur()} {s.insurance.toLocaleString()}</Text></View>
-                <View style={styles.row}>
-                  <TouchableOpacity onPress={onEditPress} style={styles.smallButton}>
-                    <Text style={styles.smallText}>Edit</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            );
-          })}
-          {!showPin ? (
-            <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: pendingCount === 0 ? '#94a3b8' : '#16a34a' }]}>
-              <Text style={styles.primaryText}>{pendingCount === 0 ? 'ALL RECORDS CONFIRMED' : 'CONFIRM ' + pendingCount + ' RECORD(S)'}</Text>
+          <TouchableOpacity
+            style={styles.switchGroupButton}
+            onPress={() => setGroupPickerVisible(true)}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.switchGroupButtonText}>Switch group ▾</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.backupButtonsRow}>
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Open Cloudflare backup and restore"
+            style={[styles.backupProviderButton, styles.cloudflareButton]}
+            onPress={openBackupRestore}
+            activeOpacity={0.85}
+          >
+            <Text style={[styles.backupProviderTitle, styles.cloudflareButtonTitle]}>Cloudflare Backup & Restore</Text>
+            <Text style={[styles.backupProviderSubtitle, styles.cloudflareButtonTitle]}>Secure group cloud backup</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.cardsGrid}>
+          {cards.map((card) => (
+            <TouchableOpacity key={card.title} style={styles.card} onPress={card.action} activeOpacity={0.8}>
+              <View style={styles.iconCircle}><Text style={styles.iconText}>{card.icon}</Text></View>
+              <Text style={styles.cardTitle}>{card.title}</Text>
+              <Text style={styles.cardValue}>{card.value}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
+        <View style={styles.navigationSection}>
+          <Text style={styles.sectionTitle}>Quick Navigation</Text>
+          <TouchableOpacity style={styles.actionButton} onPress={openLoanDisbursement}>
+            <Text style={styles.actionButtonText}>Loan Disbursement</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.actionButton} onPress={openFinancialTransactions}>
+            <Text style={styles.actionButtonText}>Financial Transactions</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.meetingPanel}>
+          <Text style={styles.sectionTitle}>Meeting</Text>
+          {dashboard.openMeetingId ? (
+            <TouchableOpacity style={styles.primaryButton} onPress={currentMeeting}>
+              <Text style={styles.primaryButtonText}>Current Meeting</Text>
+              <Text style={styles.buttonSubtext}>Resume meeting #{currentMeetingNumber ?? 'open'}</Text>
             </TouchableOpacity>
           ) : (
-            <View style={styles.pinCard}>
-              <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Admin PIN required to edit' : 'Admin PIN required to confirm'}</Text>
-              <Text style={styles.label}>Admin PIN (6–12 digits)</Text>
-              <View style={styles.pinInputRow}>
-                <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Admin PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
-                <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
-                  <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
-                </TouchableOpacity>
-              </View>
-              <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
-                {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{pendingAction === 'edit' ? 'UNLOCK EDITING' : 'CONFIRM WITH PIN'}</Text>}
-              </TouchableOpacity>
-              <TouchableOpacity disabled={verifying} onPress={() => { setShowPin(false); setPin(''); setPinVisible(false); }} style={styles.secondary}>
-                <Text style={styles.secondaryText}>Cancel</Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity style={styles.primaryButton} onPress={startMeeting}>
+              <Text style={styles.primaryButtonText}>Start New Meeting</Text>
+              <Text style={styles.buttonSubtext}>Register and continue with a new meeting</Text>
+            </TouchableOpacity>
           )}
-        </ScrollView>
-      </KeyboardAvoidingView>
+
+          {dashboard.lastClosedMeetingId && (
+            <TouchableOpacity style={styles.secondaryButton} onPress={previousSummary}>
+              <Text style={styles.secondaryButtonText}>
+                Read Previous Meeting Summary{lastMeetingNumber ? ` #${lastMeetingNumber}` : ''}
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        <View style={styles.activityContainer}>
+          <Text style={styles.sectionTitle}>Database Status</Text>
+          <View style={styles.statusBox}>
+            <Text style={styles.statusText}>{loading ? 'Updating database totals…' : 'Home totals are linked to the database.'}</Text>
+            <Text style={styles.statusText}>Loan fund: {money(dashboard.currency, dashboard.loanFund)}</Text>
+            <Text style={styles.statusText}>Insurance: {money(dashboard.currency, dashboard.insuranceFund)}</Text>
+            <Text style={styles.statusText}>Fines: {money(dashboard.currency, dashboard.fines)}</Text>
+          </View>
+        </View>
+
+        <View style={styles.navigationSection}>
+          <Text style={styles.sectionTitle}>Group Management</Text>
+          <TouchableOpacity style={styles.actionButton} onPress={openAddMembers}><Text style={styles.actionButtonText}>Add Members</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('HistoricalRecords')}><Text style={styles.actionButtonText}>Enter Historical Passbook Records</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('ShareOutCalculation')}><Text style={styles.actionButtonText}>Share-out Calculation Preview</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('MemberCollection')}><Text style={styles.actionButtonText}>Member Collection</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.actionButton} onPress={() => navigateWithGroup('MiscellaneousTransactions')}><Text style={styles.actionButtonText}>Miscellaneous Transactions (Expenditure & Income)</Text></TouchableOpacity>
+        </View>
+      </ScrollView>
+
+      <Modal
+        visible={groupPickerVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setGroupPickerVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.groupPickerCard}>
+            <Text style={styles.groupPickerTitle}>Switch group</Text>
+            <Text style={styles.groupPickerDescription}>
+              Choose a registered active group. The dashboard and next screens will use only that group’s data.
+            </Text>
+
+            {availableGroups.length === 0 ? (
+              <Text style={styles.noGroupsText}>No active registered groups were found.</Text>
+            ) : (
+              <ScrollView style={styles.groupPickerList} keyboardShouldPersistTaps="handled">
+                {availableGroups.map((group) => {
+                  const selected = group.id === activeGroup?.id;
+                  return (
+                    <TouchableOpacity
+                      key={group.id}
+                      style={[styles.groupOption, selected && styles.groupOptionSelected]}
+                      onPress={() => void switchToGroup(group)}
+                      activeOpacity={0.8}
+                    >
+                      <View style={styles.groupOptionText}>
+                        <Text style={styles.groupOptionNumber}>KYA {group.group_number}</Text>
+                        <Text style={styles.groupOptionName}>{group.group_name}</Text>
+                        <Text style={styles.groupOptionLocation}>{group.district}, {group.country}</Text>
+                      </View>
+                      <Text style={styles.groupOptionStatus}>{selected ? 'CURRENT' : 'SELECT'}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
+
+            <TouchableOpacity
+              style={styles.cancelPickerButton}
+              onPress={() => setGroupPickerVisible(false)}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.cancelPickerText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#f3f6f4' },
-  keyboardArea: { flex: 1 },
-  scroll: { flex: 1 },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  content: { flexGrow: 1, padding: 13, paddingBottom: 110 },
-  back: { paddingVertical: 10 },
-  backText: { color: '#166534', fontWeight: '500', fontSize: 13 },
-  header: { backgroundColor: '#14532d', borderRadius: 16, padding: 17, marginBottom: 16 },
-  kicker: { color: '#bbf7d0', fontSize: 10, fontWeight: '500' },
-  title: { color: '#fff', fontSize: 19, fontWeight: '700', lineHeight: 25, marginTop: 7 },
-  sub: { color: '#f0fdf4', fontSize: 12, lineHeight: 18, marginTop: 7 },
-  label: { fontSize: 13, fontWeight: '600', color: '#334155', marginTop: 12, marginBottom: 8 },
-  groupTitle: { flex: 1, fontSize: 17, fontWeight: '600', lineHeight: 23, color: '#111827' },
-  groupCode: { fontSize: 12, fontWeight: '400', color: '#64748b', marginTop: 5 },
-  detailRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', columnGap: 8, rowGap: 4, marginTop: 8 },
-  rowLabel: { flex: 1, fontSize: 12, fontWeight: '500', color: '#334155' },
-  rowValue: { fontSize: 12, fontWeight: '600', color: '#111827', textAlign: 'right', flexShrink: 0 },
-  summaryCard: { backgroundColor: '#eff6ff', borderWidth: 1, borderColor: '#93c5fd', borderRadius: 10, padding: 13, marginTop: 14 },
-  summaryTitle: { fontSize: 13, fontWeight: '700', color: '#1e3a8a', marginBottom: 5 },
-  draftCard: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dbe4dc', borderRadius: 10, padding: 13, marginTop: 10 },
-  overdueCard: { borderColor: '#dc2626', borderWidth: 1, backgroundColor: '#fef2f2' },
-  overdueText: { fontSize: 12, fontWeight: '700', color: '#dc2626' },
-  row: { flexDirection: 'row', gap: 8, marginTop: 12 },
-  smallButton: { flex: 1, backgroundColor: '#dbeafe', padding: 12, borderRadius: 8, alignItems: 'center' },
-  smallText: { color: '#1d4ed8', fontWeight: '600', fontSize: 12 },
-  primary: { minHeight: 52, backgroundColor: '#16a34a', borderRadius: 11, alignItems: 'center', justifyContent: 'center', marginTop: 16, paddingHorizontal: 14, paddingVertical: 12 },
-  primaryText: { color: '#fff', fontSize: 13, fontWeight: '700', textAlign: 'center' },
-  secondary: { minHeight: 46, padding: 12, alignItems: 'center', justifyContent: 'center', marginTop: 5 },
-  secondaryText: { color: '#475569', fontWeight: '600', fontSize: 14 },
-  notice: { backgroundColor: '#fef3c7', borderColor: '#f59e0b', borderWidth: 1, borderRadius: 10, padding: 12, marginBottom: 10 },
-  noticeText: { color: '#92400e', fontSize: 12, lineHeight: 18 },
-  confirmedBox: { backgroundColor: '#f0fdf4', borderColor: '#86efac', borderWidth: 1, borderRadius: 10, padding: 12, marginBottom: 10 },
-  confirmedText: { fontSize: 12, fontWeight: '700', color: '#166534', lineHeight: 18 },
-  help: { fontSize: 12, color: '#64748b', lineHeight: 18, marginTop: 8 },
-  pinCard: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#86efac', borderRadius: 12, padding: 14, marginTop: 16, marginBottom: 20 },
-  pinTitle: { fontSize: 16, fontWeight: '700', color: '#14532d' },
-  pinInputRow: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10, backgroundColor: '#fff', minHeight: 52 },
-  pinInput: { flex: 1, minWidth: 0, minHeight: 50, paddingHorizontal: 12, fontSize: 17, color: '#111827', letterSpacing: 3 },
-  eyeButton: { paddingHorizontal: 12, paddingVertical: 13, borderLeftWidth: 1, borderLeftColor: '#e2e8f0' },
-  eyeText: { fontSize: 12, fontWeight: '700', color: '#166534' },
-  disabled: { opacity: 0.55 },
+  container: { flex: 1, backgroundColor: '#fff' },
+  header: { backgroundColor: '#16a34a', paddingHorizontal: 16, paddingTop: 12, paddingBottom: 14 },
+  headerInfo: { flexDirection: 'row', alignItems: 'center' },
+  logo: { width: 48, height: 48, borderRadius: 24, backgroundColor: '#fff', justifyContent: 'center', alignItems: 'center' },
+  logoText: { fontSize: 26, fontWeight: '800', color: '#16a34a' },
+  titleContainer: { marginLeft: 12 },
+  appName: { fontSize: 20, fontWeight: '700', color: '#fff' },
+  tagline: { marginTop: 2, fontSize: 12, color: '#fff' },
+  headerButtons: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 12, gap: 8 },
+  headerButton: { backgroundColor: '#fff', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 },
+  headerButtonText: { color: '#16a34a', fontSize: 13, fontWeight: '700' },
+  content: { padding: 16, paddingBottom: 32 },
+  groupSwitcherRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 10 },
+  groupTitleArea: { flex: 1 },
+  groupTitle: { fontSize: 15, fontWeight: '700', color: '#166534' },
+  groupSubtitle: { fontSize: 12, color: '#64748b', marginTop: 4 },
+  switchGroupButton: { backgroundColor: '#dcfce7', borderColor: '#86efac', borderWidth: 1, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 10 },
+  switchGroupButtonText: { color: '#166534', fontWeight: '800', fontSize: 12 },
+  modalOverlay: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.55)', justifyContent: 'center', padding: 20 },
+  groupPickerCard: { backgroundColor: '#ffffff', borderRadius: 16, padding: 18, maxHeight: '85%' },
+  groupPickerTitle: { color: '#14532d', fontSize: 21, fontWeight: '800' },
+  groupPickerDescription: { color: '#64748b', fontSize: 13, lineHeight: 19, marginTop: 6, marginBottom: 12 },
+  groupPickerList: { flexGrow: 0, flexShrink: 1 },
+  groupOption: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 11, padding: 12, marginTop: 8, backgroundColor: '#ffffff' },
+  groupOptionSelected: { borderColor: '#16a34a', backgroundColor: '#f0fdf4' },
+  groupOptionText: { flex: 1, paddingRight: 8 },
+  groupOptionNumber: { color: '#16a34a', fontSize: 12, fontWeight: '800' },
+  groupOptionName: { color: '#111827', fontSize: 15, fontWeight: '700', marginTop: 2 },
+  groupOptionLocation: { color: '#64748b', fontSize: 11, marginTop: 3 },
+  groupOptionStatus: { color: '#15803d', fontSize: 10, fontWeight: '800' },
+  noGroupsText: { color: '#b45309', backgroundColor: '#fffbeb', borderRadius: 9, padding: 12, marginTop: 8 },
+  cancelPickerButton: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 9, paddingVertical: 12, alignItems: 'center', marginTop: 14 },
+  cancelPickerText: { color: '#334155', fontWeight: '700' },
+  backupButtonsRow: { flexDirection: 'row', gap: 10, marginBottom: 14 },
+  backupProviderButton: { flex: 1, minHeight: 82, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 13, justifyContent: 'center' },
+  cloudflareButton: { backgroundColor: '#fff7ed', borderWidth: 1, borderColor: '#f97316' },
+  backupProviderTitle: { color: '#ffffff', fontSize: 14, fontWeight: '800' },
+  backupProviderSubtitle: { color: '#ffffff', fontSize: 11, marginTop: 5 },
+  cloudflareButtonTitle: { color: '#9a3412' },
+  cardsGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' },
+  card: { width: '48%', backgroundColor: '#fff', borderRadius: 12, padding: 14, marginBottom: 12, borderWidth: 1, borderColor: '#e5e7eb' },
+  iconCircle: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#dcfce7', justifyContent: 'center', alignItems: 'center', marginBottom: 10 },
+  iconText: { fontSize: 17, fontWeight: '800', color: '#16a34a' },
+  cardTitle: { fontSize: 13, color: '#374151' },
+  cardValue: { marginTop: 4, fontSize: 17, fontWeight: '700', color: '#111827' },
+  meetingPanel: { marginTop: 8 },
+  sectionTitle: { fontSize: 18, fontWeight: '700', color: '#111827', marginBottom: 10 },
+  primaryButton: { backgroundColor: '#16a34a', borderRadius: 10, paddingVertical: 14, paddingHorizontal: 16, marginBottom: 10 },
+  primaryButtonText: { color: '#fff', fontSize: 16, fontWeight: '800', textAlign: 'center' },
+  buttonSubtext: { color: '#dcfce7', fontSize: 12, textAlign: 'center', marginTop: 4 },
+  secondaryButton: { borderWidth: 1, borderColor: '#16a34a', borderRadius: 10, paddingVertical: 13, paddingHorizontal: 16, marginBottom: 10 },
+  secondaryButtonText: { color: '#16a34a', fontSize: 14, fontWeight: '700', textAlign: 'center' },
+  activityContainer: { marginTop: 12 },
+  statusBox: { borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 12, padding: 14 },
+  statusText: { fontSize: 13, color: '#374151', marginBottom: 5 },
+  navigationSection: { marginTop: 22 },
+  actionButton: { backgroundColor: '#16a34a', borderRadius: 10, paddingVertical: 14, paddingHorizontal: 16, marginBottom: 10 },
+  actionButtonText: { color: '#fff', fontSize: 15, fontWeight: '700', textAlign: 'center' },
 });
