@@ -2222,39 +2222,9 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'groups', 'onboarding_locked', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'groups', 'onboarding_locked_at', 'TEXT');
 
-  // Preserve the lock for groups whose second digital meeting was already closed.
+  // No meeting-based lock exists any more: re-open any group locked by the old rule.
   await db.runAsync(
-    `UPDATE groups
-     SET onboarding_locked = 1,
-         onboarding_locked_at = COALESCE(onboarding_locked_at, (
-           SELECT gm.closed_at
-           FROM group_meetings gm
-           WHERE gm.group_id = groups.id
-             AND gm.meeting_number >= 2
-             AND gm.status = 'closed'
-           LIMIT 1
-         ))
-     WHERE EXISTS (
-       SELECT 1
-       FROM group_meetings gm
-       WHERE gm.group_id = groups.id
-         AND gm.meeting_number >= 2
-         AND gm.status = 'closed'
-     )`,
-  );
-
-  // The lock now starts when the SECOND meeting is closed (not the first).
-  // Groups locked earlier by the old first-meeting rule are re-opened.
-  await db.runAsync(
-    `UPDATE groups
-     SET onboarding_locked = 0, onboarding_locked_at = NULL
-     WHERE onboarding_locked = 1
-       AND NOT EXISTS (
-         SELECT 1 FROM group_meetings gm
-         WHERE gm.group_id = groups.id
-           AND gm.meeting_number >= 2
-           AND gm.status = 'closed'
-       )`,
+    `UPDATE groups SET onboarding_locked = 0, onboarding_locked_at = NULL WHERE onboarding_locked = 1`,
   );
 
   await addColumnIfMissing(db, 'meeting_closures', 'cash_at_hand', 'REAL');
@@ -2361,7 +2331,6 @@ export async function recordHistoricalFinancialTransaction(
   // Retained below for source-history only; unreachable while legacy imports
   // are disabled. Existing rows remain available to read-only calculations.
   const db = await getDatabase();
-  if (await historicalSetupLocked(db, groupId)) throw new Error('Historical setup is permanently disabled because the second meeting has been closed.');
   const type = input.historical_type;
   const amount = Number(input.amount);
   const sourceReference = normalizeText(input.source_reference);
@@ -2727,28 +2696,13 @@ export async function getHistoricalExtraEntries(groupId: number, limit = 100): P
  * lock permanently once the SECOND meeting is closed. (Existing-group
  * opening balances still lock at the first meeting, as before.)
  */
-// TEMPORARILY OFF while the confirmed records are tested: historical records
-// can still be entered and posted to the Home screen at any time. Set to true
-// to bring back the lock that starts when the second meeting is closed.
-const HISTORICAL_LOCK_ENABLED = false;
-
-async function historicalSetupLocked(db: SQLite.SQLiteDatabase, groupId: number): Promise<boolean> {
-  if (!HISTORICAL_LOCK_ENABLED) return false;
-  const row = await db.getFirstAsync<{ c: number }>(
-    "SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ? AND meeting_number >= 2 AND status = 'closed'",
-    groupId,
-  );
-  return Number(row?.c ?? 0) > 0;
-}
-
-export async function isHistoricalSetupLocked(groupId: number): Promise<boolean> {
-  const db = await getDatabase();
-  return historicalSetupLocked(db, groupId);
+// Historical records are never locked by meeting closure.
+export async function isHistoricalSetupLocked(_groupId: number): Promise<boolean> {
+  return false;
 }
 
 export async function recordHistoricalExtraEntry(groupId: number, input: HistoricalExtraInput): Promise<{ id: number; cloudSynced: boolean }> {
   const db = await getDatabase();
-  if (await historicalSetupLocked(db, groupId)) throw new Error('Historical setup is permanently disabled because the second meeting has been closed.');
   const amount = Number(input.amount); const date = normalizeText(input.transaction_date);
   if (!Number.isInteger(groupId) || groupId <= 0) throw new Error('Select a valid group.');
   if (!['fine', 'insurance', 'external_loan'].includes(input.entry_type)) throw new Error('Select a valid entry type.');
@@ -3669,8 +3623,8 @@ export async function getGroupOnboardingLock(groupId: number): Promise<{
   if (!row) throw new Error('Group not found.');
   return {
     onboarding_mode: row.onboarding_mode,
-    onboarding_locked: Number(row.onboarding_locked) === 1,
-    onboarding_locked_at: row.onboarding_locked_at,
+    onboarding_locked: false,
+    onboarding_locked_at: null,
   };
 }
 
@@ -3686,11 +3640,8 @@ export async function setGroupOnboardingMode(
     groupId,
   );
   if (!group) throw new Error('Group not found.');
-  if (Number(group.onboarding_locked) === 1) {
-    throw new Error('Onboarding is permanently locked because the second digital meeting has been closed.');
-  }
   await db.runAsync(
-    `UPDATE groups SET onboarding_mode = ? WHERE id = ? AND onboarding_locked = 0`,
+    `UPDATE groups SET onboarding_mode = ? WHERE id = ?`,
     mode,
     groupId,
   );
@@ -3742,9 +3693,6 @@ export async function saveMemberOpeningBalances(
     groupId,
   );
   if (!group) throw new Error('Group not found.');
-  if (Number(group.onboarding_locked) === 1) {
-    throw new Error('Onboarding is permanently locked because the second digital meeting has been closed.');
-  }
 
   for (const entry of entries) {
     const values = [entry.opening_shares, entry.share_value, entry.opening_savings, entry.opening_loan_balance];
@@ -3762,9 +3710,6 @@ export async function saveMemberOpeningBalances(
       groupId,
     );
     if (!currentGroup) throw new Error('Group not found.');
-    if (Number(currentGroup.onboarding_locked) === 1) {
-      throw new Error('Onboarding is permanently locked because the second digital meeting has been closed.');
-    }
 
     for (const entry of entries) {
       const member = await db.getFirstAsync<{ id: number }>(
@@ -5804,50 +5749,14 @@ export async function getHomeDashboardSummary(
 
   // Loans Out is the actual outstanding amount owed by members.
   // It is NOT the Loan Fund balance.
-  const outstandingLoans = await db.getFirstAsync<{ total: number }>(
-    `SELECT COALESCE(SUM(balance), 0) AS total
-     FROM (
-       SELECT m.id, MAX(0,
-         COALESCE((SELECT SUM(ABS(ft.amount))
-           FROM financial_transactions ft
-           WHERE ft.group_id = ?
-             AND ft.member_id = m.id
-             AND ft.account_type = 'loan_fund'
-             AND ft.transaction_type = 'loan_issued'
-             AND ft.reversed = 0), 0)
-         + COALESCE((SELECT SUM(lic.interest_amount)
-           FROM loan_interest_charges lic
-           WHERE lic.group_id = ?
-             AND lic.member_id = m.id), 0)
-         + COALESCE((SELECT SUM(lr.total_interest)
-           FROM loan_records lr
-           JOIN financial_transactions lft ON lft.id = lr.disbursement_transaction_id
-           WHERE lr.group_id = ? AND lr.member_id = m.id
-             AND lr.status != 'cancelled' AND lft.reversed = 0), 0)
-         + COALESCE((SELECT SUM(mlic.interest_amount)
-           FROM meeting_loan_interest_charges mlic
-           WHERE mlic.group_id = ? AND mlic.member_id = m.id), 0)
-         - COALESCE((SELECT SUM(ft2.amount)
-           FROM financial_transactions ft2
-           WHERE ft2.group_id = ?
-             AND ft2.member_id = m.id
-             AND ft2.account_type = 'loan_repayment'
-             AND ft2.transaction_type = 'loan_repayment'
-             AND ft2.reversed = 0), 0)
-       ) AS balance
-       FROM members m
-       WHERE m.group_id = ?
-         AND m.status = 'active'
-     )`,
-    groupId,
-    groupId,
-    groupId,
-    groupId,
-    groupId,
-    groupId,
+  const activeLoanMembers = await db.getAllAsync<{ id: number }>(
+    `SELECT id FROM members WHERE group_id = ? AND status = 'active'`, groupId,
   );
-
-  const loansOut = Number(outstandingLoans?.total) || 0;
+  let loansOut = 0;
+  for (const m of activeLoanMembers) {
+    const loan = await getMemberLoanBalance(groupId, Number(m.id));
+    loansOut += Math.max(0, Number(loan.balance) || 0);
+  }
   const fineTotals = await db.getFirstAsync<{ assessed: number; paid: number }>(
     `SELECT
        COALESCE(SUM(CASE WHEN transaction_type = 'fine' THEN amount ELSE 0 END), 0) AS assessed,
@@ -11267,19 +11176,6 @@ export async function closeMeeting(
     timestamp,
     meetingId,
   );
-
-  // Closing the second digital meeting permanently locks existing-group
-  // onboarding (opening balances) and historical entries.
-  if (Number(meeting.meeting_number) >= 2) {
-    await db.runAsync(
-      `UPDATE groups
-       SET onboarding_locked = 1,
-           onboarding_locked_at = COALESCE(onboarding_locked_at, ?)
-       WHERE id = ?`,
-      timestamp,
-      meeting.group_id,
-    );
-  }
 
   await addMeetingAudit(
     db,
