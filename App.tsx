@@ -347,7 +347,18 @@ export default function App() {
         <Stack.Screen name="HistoricalMigration" component={HistoricalMigrationScreen} />
         <Stack.Screen name="HistoricalMigrationReview" component={HistoricalMigrationReviewScreen} />
         <Stack.Screen name="ShareOutCalculation" component={ShareOutCalculationScreen} />
-        <Stack.Screen name="PreAppAuthorization" component={PreAppAuthorizationScreen} />
+        <Stack.Screen
+          name="PreAppAuthorization"
+          component={PreAppAuthorizationScreen}
+          options={{
+            headerShown: true,
+            title: 'Group Authorization',
+            headerBackVisible: true,
+            headerTintColor: '#16a34a',
+            headerStyle: { backgroundColor: '#ffffff' },
+            headerTitleStyle: { fontWeight: '700' },
+          }}
+        />
         <Stack.Screen name="Home" component={HomeScreen} />
         <Stack.Screen name="Constitution" component={ConstitutionScreen} />
         <Stack.Screen name="BackupRestore" component={BackupRestoreScreen} />
