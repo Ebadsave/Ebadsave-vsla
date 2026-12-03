@@ -32,6 +32,7 @@ type Props = {
     params: {
       groupId: number;
       executiveMemberId: number;
+      adminMemberId: number | null;
       bookName?: string;
       groupName?: string;
       adminPin?: string;
@@ -148,6 +149,7 @@ export default function HistoricalMigrationScreen({
   const {
     groupId,
     executiveMemberId,
+    adminMemberId,
     bookName,
     groupName,
     adminPin,
@@ -680,6 +682,7 @@ export default function HistoricalMigrationScreen({
             navigation.navigate('HistoricalMigrationReview', {
               groupId,
               executiveMemberId,
+              adminMemberId,
               bookName: displayBookName,
               adminPin: String(adminPin || ''),
             })
