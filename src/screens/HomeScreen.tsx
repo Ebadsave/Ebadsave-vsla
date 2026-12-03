@@ -80,6 +80,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const [availableGroups, setAvailableGroups] = useState<GroupRecord[]>([]);
   const [groupPickerVisible, setGroupPickerVisible] = useState(false);
   const [executiveMemberId, setExecutiveMemberId] = useState<number | null>(null);
+  const [adminMemberId, setAdminMemberId] = useState<number | null>(null);
   const [dashboard, setDashboard] = useState<Dashboard>(emptyDashboard);
   const [lastMeetingNumber, setLastMeetingNumber] = useState<number | null>(null);
   const [currentMeetingNumber, setCurrentMeetingNumber] = useState<number | null>(null);
@@ -107,6 +108,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       setActiveGroup(group);
       setDashboard(emptyDashboard);
       setExecutiveMemberId(null);
+      setAdminMemberId(null);
       setLastMeetingNumber(null);
       setCurrentMeetingNumber(null);
 
@@ -121,6 +123,18 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
           (member.role?.toLowerCase() === 'executive' || Number(member.is_super_user ?? 0) === 1),
       );
       setExecutiveMemberId(executive?.id ?? null);
+
+      // Historical migration approval must use the actual group Admin,
+      // not the executive selected for routine meeting operations.
+      const admin = members.find((member: MemberRecord) => {
+        if (member.status?.toLowerCase() !== 'active') return false;
+        const roles = [member.role ?? '', ...(member.assigned_roles ?? '').split(',')]
+          .map((role) => role.trim().toLowerCase());
+        return Number(member.is_super_user ?? 0) === 1 ||
+          roles.includes('admin') ||
+          roles.includes('group admin');
+      });
+      setAdminMemberId(admin?.id ?? null);
 
       const summary = await getHomeDashboardSummary(group.id);
       setDashboard(summary);
@@ -239,6 +253,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     navigation.navigate(screen, {
       groupId: activeGroup!.id,
       executiveMemberId: executiveMemberId!,
+      adminMemberId: adminMemberId ?? undefined,
       currency: dashboard.currency,
       ...extra,
     });
