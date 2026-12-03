@@ -1,5 +1,5 @@
 import { cur } from '../utils/currency';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -51,6 +51,12 @@ const formatDDMMYYYY = (iso: string) => {
   return parts[2] + '-' + parts[1] + '-' + parts[0];
 };
 
+const formatTime = (iso: string) => {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+};
+
 const isOverdue = (isoDate: string, amount: number) => {
   if (!isoDate || amount <= 0) return false;
   const today = new Date();
@@ -90,7 +96,7 @@ export default function HistoricalMigrationReviewScreen({
   const [pendingAction, setPendingAction] = useState<'confirm' | 'edit'>('confirm');
 
   const CONFIRM_KEY = 'hm_confirm_' + groupId;
-  const TRUST_DAYS = 20;
+  const TRUST_MINUTES = 2;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -126,6 +132,22 @@ export default function HistoricalMigrationReviewScreen({
   }, [groupId, CONFIRM_KEY]);
 
   useFocusEffect(useCallback(() => { void load(); }, [load]));
+
+  // Clear the 2-minute trust banner automatically when it expires.
+  useEffect(() => {
+    if (!confirmedUntil) return;
+    const ms = new Date(confirmedUntil).getTime() - Date.now();
+    if (ms <= 0) {
+      setConfirmedUntil(null);
+      void AsyncStorage.removeItem(CONFIRM_KEY);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setConfirmedUntil(null);
+      void AsyncStorage.removeItem(CONFIRM_KEY);
+    }, ms);
+    return () => clearTimeout(timer);
+  }, [confirmedUntil, CONFIRM_KEY]);
 
   const getLatestAmount = (memberId: number, category: string) => {
     const list = drafts.filter((d: any) => d.member_id === memberId && d.category === category);
@@ -176,9 +198,13 @@ export default function HistoricalMigrationReviewScreen({
   let totalPaid = totalPrev - totalCurr;
   if (totalPaid < 0) totalPaid = 0;
 
+  const pendingCount = drafts.filter(
+    (d: any) => d.status !== 'approved' && d.status !== 'rejected'
+  ).length;
+
   const onConfirmPress = () => {
-    if (confirmedUntil) {
-      Alert.alert('Already confirmed', 'Confirmed until ' + formatDDMMYYYY(confirmedUntil) + '.');
+    if (pendingCount === 0) {
+      Alert.alert('Nothing to confirm', 'All records are already on the group books.');
       return;
     }
     setPendingAction('confirm');
@@ -239,7 +265,7 @@ export default function HistoricalMigrationReviewScreen({
       }
 
       const until = new Date();
-      until.setDate(until.getDate() + TRUST_DAYS);
+      until.setMinutes(until.getMinutes() + TRUST_MINUTES);
       const confirmationDate = until.toISOString();
       await AsyncStorage.setItem(CONFIRM_KEY, confirmationDate);
       setConfirmedUntil(confirmationDate);
@@ -250,7 +276,7 @@ export default function HistoricalMigrationReviewScreen({
         (posted > 0
           ? posted + ' record(s) were added to the group books and now show on the Home screen.\n\n'
           : 'All records were already added to the group books.\n\n') +
-        'Trust rests for 20 days until ' + formatDDMMYYYY(confirmationDate) + '.'
+        'Trust rests for 2 minutes, until ' + formatTime(confirmationDate) + '.'
       );
     } catch (e: any) {
       Alert.alert('Failed', e?.message || String(e));
@@ -282,8 +308,8 @@ export default function HistoricalMigrationReviewScreen({
           </View>
           {confirmedUntil ? (
             <View style={styles.confirmedBox}>
-              <Text style={styles.confirmedText}>CONFIRMED - Trust rests until {formatDDMMYYYY(confirmedUntil)}</Text>
-              <Text style={styles.help}>No PIN needed until that date.</Text>
+              <Text style={styles.confirmedText}>CONFIRMED - Trust rests until {formatTime(confirmedUntil)}</Text>
+              <Text style={styles.help}>Trust lasts 2 minutes. New or edited records still need the Admin PIN.</Text>
             </View>
           ) : (
             <View style={styles.notice}>
@@ -324,8 +350,8 @@ export default function HistoricalMigrationReviewScreen({
             );
           })}
           {!showPin ? (
-            <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: confirmedUntil ? '#94a3b8' : '#16a34a' }]}>
-              <Text style={styles.primaryText}>{confirmedUntil ? 'ALREADY CONFIRMED' : 'CONFIRM ALL RECORDS'}</Text>
+            <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: pendingCount === 0 ? '#94a3b8' : '#16a34a' }]}>
+              <Text style={styles.primaryText}>{pendingCount === 0 ? 'ALL RECORDS CONFIRMED' : 'CONFIRM ' + pendingCount + ' RECORD(S)'}</Text>
             </TouchableOpacity>
           ) : (
             <View style={styles.pinCard}>
