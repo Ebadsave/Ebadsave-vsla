@@ -11799,7 +11799,9 @@ export async function verifyHistoricalAdminPin(
   const isAdmin =
     Number(m.is_super_user ?? 0) === 1 ||
     roles.includes('admin') ||
-    roles.includes('group admin');
+    roles.includes('group admin') ||
+    roles.includes('chairperson') ||
+    roles.includes('chair');
   if (!isAdmin) return { success: false, reason: 'not_admin' };
 
   if (!m.passcode_hash) return { success: false, reason: 'no_pin' };
