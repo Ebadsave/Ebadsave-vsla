@@ -76,7 +76,7 @@ const parseAmount = (value: string): number => {
 };
 
 const formatDDMMYYYY = (iso: string) => {
-  if (!iso || iso.length < 10) return iso;
+  if (!iso || iso.length < 10) return iso || '';
 
   const [y, m, d] = iso.slice(0, 10).split('-');
 
@@ -368,15 +368,25 @@ export default function HistoricalMigrationScreen({
         );
         return;
       }
-      
-        // MIGRATION FIX: For historical records, Current Loan CAN be greater than Previous Loan
-// Because it includes accumulated default interest.
-// Example: Previous = 200,000, Current after default = 450,000 - This is CORRECT, allow it.
-// No check here - allow any Current Loan in migration.
+
+      // MIGRATION: Current Loan CAN be greater than Previous Loan because it
+      // may include accumulated default interest. Allow it.
 
       // No additional interest is calculated or added.
       // The entered previous loan amount is already inclusive of interest.
       const paid = prev - curr;
+
+      // FIX: when editing a loan, remember the OLD loan drafts of this member
+      // so they can be removed AFTER the new ones are saved (no duplicates,
+      // and nothing is lost if saving fails).
+      const oldLoanDrafts = editing
+        ? drafts.filter(
+            d =>
+              d.member_id === selectedMemberView.id &&
+              (d.category === 'previous_loan_balance' ||
+                d.category === 'loan_issued')
+          )
+        : [];
 
       setSaving(true);
 
@@ -390,7 +400,7 @@ export default function HistoricalMigrationScreen({
           group_id: groupId,
           member_id: selectedMemberView.id,
           category: 'previous_loan_balance',
-          transaction_date: toISO(prevLoanDate),
+          transaction_date: issueISO,
           amount: prev,
           is_opening_balance: false,
           loan_issued_plus_interest: prev,
@@ -422,6 +432,15 @@ export default function HistoricalMigrationScreen({
           source_reference: imp.source_reference || '',
         });
 
+        // FIX: remove the old loan drafts only after both new ones saved.
+        for (const old of oldLoanDrafts) {
+          await deleteHistoricalMigrationDraft(
+            old.id,
+            old.import_id,
+            groupId
+          );
+        }
+
         setDrafts(
           await getHistoricalMigrationDrafts(imp.id, groupId)
         );
@@ -430,7 +449,9 @@ export default function HistoricalMigrationScreen({
 
         Alert.alert(
           'Saved',
-          'Previous Loan and Current Loan saved successfully. The original loan amount was recorded INCLUDING interest.'
+          editing
+            ? 'Loan record updated successfully.'
+            : 'Previous Loan and Current Loan saved successfully. The original loan amount was recorded INCLUDING interest.'
         );
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'Try again.';
@@ -523,15 +544,42 @@ export default function HistoricalMigrationScreen({
     }
   };
 
+  // FIX: loan records now load ALL their values into the form when editing.
   const editDraft = (draft: HistoricalMigrationDraft) => {
-    setEditing(draft);
-
-    setCategory(
+    if (
+      draft.category === 'previous_loan_balance' ||
       draft.category === 'loan_issued'
-        ? 'previous_loan_balance'
-        : draft.category
-    );
+    ) {
+      const prev = drafts.find(
+        d =>
+          d.member_id === draft.member_id &&
+          d.category === 'previous_loan_balance'
+      );
+      const curr = drafts.find(
+        d =>
+          d.member_id === draft.member_id &&
+          d.category === 'loan_issued'
+      );
 
+      setEditing(draft);
+      setCategory('previous_loan_balance');
+      setPrevLoanAmount(
+        String(prev?.loan_issued_plus_interest ?? prev?.amount ?? '')
+      );
+      setPrevLoanDate(
+        formatDDMMYYYY(prev?.loan_issued_date || prev?.transaction_date || '')
+      );
+      setCurrentLoanAmount(String(curr?.amount ?? ''));
+      setCurrentLoanDate(
+        formatDDMMYYYY(prev?.loan_balance_date || curr?.transaction_date || '')
+      );
+      setDueDate(formatDDMMYYYY(prev?.loan_due_date || ''));
+      setDescription('');
+      return;
+    }
+
+    setEditing(draft);
+    setCategory(draft.category);
     setDate(formatDDMMYYYY(draft.transaction_date));
     setAmount(String(draft.amount));
     setDescription(draft.description);
@@ -908,9 +956,23 @@ export default function HistoricalMigrationScreen({
                 ]}
               >
                 <Text style={styles.primaryText}>
-                  {saving ? 'SAVING…' : 'SAVE OLD RECORD'}
+                  {saving
+                    ? 'SAVING…'
+                    : editing
+                      ? 'UPDATE OLD RECORD'
+                      : 'SAVE OLD RECORD'}
                 </Text>
               </TouchableOpacity>
+
+              {editing && (
+                <TouchableOpacity
+                  disabled={saving}
+                  onPress={resetForm}
+                  style={styles.smallButton}
+                >
+                  <Text style={styles.smallText}>Cancel change</Text>
+                </TouchableOpacity>
+              )}
 
               <View style={styles.summaryCard}>
                 <Text style={styles.summaryTitle}>
