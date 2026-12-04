@@ -17,9 +17,10 @@ import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   confirmAllHistoricalRecords,
-  getGroupSuperUser,
   getHistoricalMigrationDrafts,
   getHistoricalMigrationImports,
+  getMembersByGroupId,
+  verifyHistoricalChairpersonPin,
   type HistoricalMigrationDraft,
 } from '../database/database';
 
@@ -43,7 +44,6 @@ type Member = {
   full_name: string;
   member_number: string;
   role?: string | null;
-  is_super_user?: number | null;
   assigned_roles?: string | null;
 };
 
@@ -105,8 +105,8 @@ export default function HistoricalMigrationReviewScreen({
     try {
       const loadedMembers: any = await getMembersByGroupId(groupId);
       const loadedImports: any = await getHistoricalMigrationImports(groupId);
-      // Resolve the actual Admin from this group's active members here.
-      // Do not treat the executiveMemberId passed by Home as the Admin.
+      // Resolve the actual Chairperson from this group's active members here.
+      // Do not treat the executiveMemberId passed by Home as the Chairperson.
       const sorted = (loadedMembers as Member[]).slice().sort((a, b) => a.full_name.localeCompare(b.full_name));
       setMembers(sorted);
       let allDrafts: HistoricalMigrationDraft[] = [];
@@ -217,7 +217,7 @@ export default function HistoricalMigrationReviewScreen({
     setShowPin(true);
   };
 
-  // Editing ALWAYS needs the Group super user PIN, even while records are confirmed.
+  // Editing ALWAYS needs the Chairperson PIN, even while records are confirmed.
   const onEditPress = () => {
     setPendingAction('edit');
     setPin('');
@@ -229,50 +229,56 @@ export default function HistoricalMigrationReviewScreen({
     if (verifying) return;
     const entered = pin.trim();
     if (!/^[0-9]{6,12}$/.test(entered)) {
-      Alert.alert('Invalid PIN', 'Enter the Admin 6–12 digit PIN.');
+      Alert.alert('Invalid PIN', 'Enter the Chairperson 6–12 digit PIN.');
       return;
     }
 
-    const admin = members.find((member) => {
+    const chairperson = members.find((member) => {
       const roles = [member.role ?? '', ...(member.assigned_roles ?? '').split(',')]
-        .map((role) => role.trim().toLowerCase());
-      return Number(member.is_super_user ?? 0) === 1 ||
-        roles.includes('admin') ||
-        roles.includes('group admin');
+        .map((role) => role.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
+      return roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
     });
 
-    const groupsuperuserId = adminMemberId?.id;
-    if (!groupsuperuserId || !groupId) {
+    // Historical record editing and confirmation belong to the Chairperson.
+    const chairpersonMemberId = Number(chairperson?.id ?? 0);
+    if (!chairpersonMemberId || !groupId) {
       Alert.alert(
-        'Restore first',
-        'No Group super Adminn member was found in this group. Restore the group backup first, then return to Historical Records.',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Restore first',
-            onPress: () => navigation.navigate('BackupRestore', { groupId }),
-          },
-        ],
+        'Chairperson not found',
+        'No active Chairperson member was found in this group. Check the member role, then return to Historical Records.',
+        [{ text: 'OK', style: 'cancel' }],
       );
       return;
     }
 
     setVerifying(true);
     try {
-      // Verify the existing local Group super user resultdminMemberIdember's's PIN using the same
-      // app-access authorization used by PreAppAuthorization.
-      const sessionId = await createAppAccessSession(groupId);
-      await authorizeMemberForAppAccess(sessionId, adminMemberId, entered);
-
-      const result: any = pendingAction === 'confirm'
-        ? await confirmAllHistoricalRecords({
-            group_id: groupId,
-            groupsuperuser_member_id: groupsuperuserMemberId,
-          })
-        : { success: true };
-
-      if (result?.success === false) {
-        throw new Error(result.reason || 'Historical records could not be confirmed.');
+      // Historical-record authorization is separate from app-opening
+      // authorization. It checks this group's Chairperson PIN directly and does
+      // not require the multi-member app-access session.
+      if (pendingAction === 'confirm') {
+        const result = await confirmAllHistoricalRecords({
+          group_id: groupId,
+          chairperson_member_id: chairpersonMemberId,
+          pin: entered,
+        });
+        if (result?.success === false) {
+          throw new Error(result.reason || 'Historical records could not be confirmed.');
+        }
+      } else {
+        const auth = await verifyHistoricalChairpersonPin(groupId, chairpersonMemberId, entered);
+        if (!auth.success) {
+          const messages: Record<string, string> = {
+            not_chairperson: 'This member is not the Chairperson.',
+            no_pin: 'The Chairperson has not set a PIN.',
+            invalid_passcode: 'Enter a valid 6–12 digit Chairperson PIN.',
+            incorrect_passcode: 'Incorrect Chairperson PIN.',
+            locked: 'Too many failed attempts. Try again after the lockout period.',
+            member_not_found: 'Chairperson member was not found.',
+            member_inactive: 'The Chairperson account is not active.',
+            wrong_group: 'The Chairperson does not belong to this group.',
+          };
+          throw new Error(messages[auth.reason] || 'Chairperson authorization failed.');
+        }
       }
 
       setShowPin(false);
@@ -318,11 +324,11 @@ export default function HistoricalMigrationReviewScreen({
           {confirmedUntil ? (
             <View style={styles.confirmedBox}>
               <Text style={styles.confirmedText}>CONFIRMED - Trust rests until {formatTime(confirmedUntil)}</Text>
-              <Text style={styles.help}>Trust lasts 2 minutes. New or edited records still need the Admin PIN.</Text>
+              <Text style={styles.help}>Trust lasts 2 minutes. New or edited records still need the Chairperson PIN.</Text>
             </View>
           ) : (
             <View style={styles.notice}>
-              <Text style={styles.noticeText}>Not confirmed yet. Check all members, then Confirm with Admin / Executive PIN.</Text>
+              <Text style={styles.noticeText}>Not confirmed yet. Check all members, then Confirm with Chairperson PIN.</Text>
             </View>
           )}
           <View style={styles.summaryCard}>
@@ -364,10 +370,10 @@ export default function HistoricalMigrationReviewScreen({
             </TouchableOpacity>
           ) : (
             <View style={styles.pinCard}>
-              <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Admin PIN required to edit' : 'Admin PIN required to confirm'}</Text>
-              <Text style={styles.label}>Admin PIN (6–12 digits)</Text>
+              <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Chairperson PIN required to edit' : 'Chairperson PIN required to confirm'}</Text>
+              <Text style={styles.label}>Chairperson PIN (6–12 digits)</Text>
               <View style={styles.pinInputRow}>
-                <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Admin PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
+                <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Chairperson PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
                 <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
                   <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
                 </TouchableOpacity>
