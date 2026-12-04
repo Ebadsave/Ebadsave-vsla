@@ -2523,7 +2523,7 @@ export async function getHistoricalFinancialSummary(
 }
 
 export async function canManageHistoricalEntries(groupId: number, memberId: number): Promise<boolean> {
-  try { await requireHistoricalGroupAdmin(groupId, memberId); return true; } catch { return false; }
+  try { await requireHistoricalChairperson(groupId, memberId); return true; } catch { return false; }
 }
 
 export type HistoricalExtraType = 'fine' | 'insurance' | 'external_loan';
@@ -2555,17 +2555,16 @@ function validateHistoricalDate(value: string | null | undefined, field = 'Trans
   if (!validIsoDateOnly(value)) throw new Error(`${field} must be a real date in YYYY-MM-DD format.`);
 }
 
-async function requireHistoricalGroupAdmin(groupId: number, memberId: number): Promise<void> {
+async function requireHistoricalChairperson(groupId: number, memberId: number): Promise<void> {
   const db = await getDatabase();
-  const member = await db.getFirstAsync<{ group_id: number; status: string; is_super_user: number; assigned_roles: string | null; role: string | null }>(
-    'SELECT group_id, status, is_super_user, assigned_roles, role FROM members WHERE id = ? AND group_id = ? LIMIT 1', memberId, groupId,
+  const member = await db.getFirstAsync<{ group_id: number; status: string; assigned_roles: string | null; role: string | null }>(
+    'SELECT group_id, status, assigned_roles, role FROM members WHERE id = ? AND group_id = ? LIMIT 1', memberId, groupId,
   );
   const roles = [member?.role || '', ...(member?.assigned_roles || '').split(',')]
     .map((role) => role.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
-  const isGroupSuperUser = Number(member?.is_super_user ?? 0) === 1 ||
-    roles.includes('group super user') || roles.includes('group superuser');
-  if (!member || member.status !== 'active' || !isGroupSuperUser) {
-    throw new Error('Only the active Group Super User can edit or delete historical entries.');
+  const isChairperson = roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
+  if (!member || member.status !== 'active' || !isChairperson) {
+    throw new Error('Only the active Chairperson can edit or delete historical entries.');
   }
 }
 
@@ -2635,7 +2634,7 @@ export async function recordHistoricalLoanBalance(
 export async function editHistoricalLoanBalanceEntry(
   groupId: number, entryId: number, input: HistoricalLoanBalanceInput, editorMemberId: number,
 ): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, editorMemberId);
+  await requireHistoricalChairperson(groupId, editorMemberId);
   const db = await getDatabase();
   const memberId = Number(input.member_id);
   const balance = Number(input.balance);
@@ -2670,15 +2669,15 @@ export async function editHistoricalLoanBalanceEntry(
 }
 
 export async function softDeleteHistoricalLoanBalanceEntry(
-  groupId: number, entryId: number, adminMemberId: number,
+  groupId: number, entryId: number, chairpersonMemberId: number,
 ): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, adminMemberId);
+  await requireHistoricalChairperson(groupId, chairpersonMemberId);
   const db = await getDatabase();
   const timestamp = now();
   const result = await db.runAsync(
     `UPDATE historical_member_loan_balances SET is_deleted = 1, edited_at = ?, edited_by_member_id = ?
      WHERE id = ? AND group_id = ? AND is_deleted = 0`,
-    timestamp, adminMemberId, entryId, groupId,
+    timestamp, chairpersonMemberId, entryId, groupId,
   );
   if (Number(result.changes) === 0) throw new Error('This loan balance entry is already deleted or does not exist.');
 }
@@ -2753,7 +2752,7 @@ export async function editHistoricalEntry(groupId: number, entryKind: 'standard'
     throw new Error('Editing through the old historical import system is disabled. Existing records are preserved.');
   }
 
-  await requireHistoricalGroupAdmin(groupId, editorMemberId);
+  await requireHistoricalChairperson(groupId, editorMemberId);
   const db = await getDatabase();
   const amount = Number(input.amount);
   const date = normalizeText(input.transaction_date);
@@ -2797,13 +2796,13 @@ export async function editHistoricalEntry(groupId: number, entryKind: 'standard'
   });
 }
 
-export async function softDeleteHistoricalEntry(groupId: number, entryKind: 'standard' | 'extra', entryId: number, adminMemberId: number): Promise<void> {
+export async function softDeleteHistoricalEntry(groupId: number, entryKind: 'standard' | 'extra', entryId: number, chairpersonMemberId: number): Promise<void> {
   // Legacy standard imports are preserved for reading but cannot be deleted.
   if (entryKind === 'standard') {
     throw new Error('Deleting through the old historical import system is disabled. Existing records are preserved.');
   }
 
-  await requireHistoricalGroupAdmin(groupId, adminMemberId);
+  await requireHistoricalChairperson(groupId, chairpersonMemberId);
   const db = await getDatabase();
   const timestamp = now();
   await db.withTransactionAsync(async () => {
@@ -2815,7 +2814,7 @@ export async function softDeleteHistoricalEntry(groupId: number, entryKind: 'sta
     const accountType: FinancialAccountType = row.entry_type === 'fine' ? 'fines' : row.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
     await db.runAsync(
       'UPDATE historical_extra_entries SET is_deleted = 1, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?',
-      timestamp, adminMemberId, entryId, groupId,
+      timestamp, chairpersonMemberId, entryId, groupId,
     );
     await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ? AND group_id = ?', row.transaction_id, groupId);
     await db.runAsync(
@@ -2825,7 +2824,7 @@ export async function softDeleteHistoricalEntry(groupId: number, entryKind: 'sta
     if (row.member_id != null) {
       await db.runAsync(
         'UPDATE member_passbook_records SET amount = 0, description = ? WHERE transaction_id = ? AND group_id = ?',
-        `DELETED on ${timestamp.slice(0, 10)} by admin ${adminMemberId}`, row.transaction_id, groupId,
+        `DELETED on ${timestamp.slice(0, 10)} by admin ${chairpersonMemberId}`, row.transaction_id, groupId,
       );
       await rebuildHistoricalPassbookBalance(db, groupId, Number(row.member_id));
     }
@@ -11751,12 +11750,12 @@ export async function activateMembersWithoutCredentials(
   return Number(result.changes ?? 0);
 }
 
-export type HistoricalAdminPinResult =
+export type HistoricalChairpersonPinResult =
   | { success: true }
   | {
       success: false;
       reason:
-        | 'not_admin'
+        | 'not_chairperson'
         | 'no_pin'
         | 'invalid_passcode'
         | 'incorrect_passcode'
@@ -11768,15 +11767,14 @@ export type HistoricalAdminPinResult =
 
 /**
  * STRICT RULE: confirming or editing historical records requires the
- * active Group Super User (the existing is_super_user flag or the exact
- * Group Super User role in role / assigned_roles) AND that member's own
- * correct 6–12 digit PIN. Other leadership positions are not substitutes.
+ * active Chairperson (Chairperson, Chairman, or Chair role) AND that
+ * member's own correct 6–12 digit PIN. Other leadership positions are not substitutes.
  */
-export async function verifyHistoricalAdminPin(
+export async function verifyHistoricalChairpersonPin(
   groupId: number,
   memberId: number,
   pin: string,
-): Promise<HistoricalAdminPinResult> {
+): Promise<HistoricalChairpersonPinResult> {
   const db = await getDatabase();
   const m = await db.getFirstAsync<{
     group_id: number;
@@ -11799,11 +11797,9 @@ export async function verifyHistoricalAdminPin(
 
   const roles = [m.role ?? '', ...(m.assigned_roles ?? '').split(',')]
     .map((r) => r.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
-  const isGroupSuperUser =
-    Number(m.is_super_user ?? 0) === 1 ||
-    roles.includes('group super user') ||
-    roles.includes('group superuser');
-  if (!isGroupSuperUser) return { success: false, reason: 'not_admin' };
+  const isChairperson =
+    roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
+  if (!isChairperson) return { success: false, reason: 'not_chairperson' };
 
   if (!m.passcode_hash) return { success: false, reason: 'no_pin' };
 
@@ -12378,7 +12374,7 @@ export async function setHistoricalMigrationDraftsAwaitingVerification(importId:
 export async function returnHistoricalMigrationImportForCorrection(
   groupId: number, importId: number, reviewerMemberId: number, reason = 'Returned by administrator for correction.',
 ): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, reviewerMemberId);
+  await requireHistoricalChairperson(groupId, reviewerMemberId);
   await assertHistoricalMigrationOpen(groupId);
   const db = await getDatabase();
   const row = await db.getFirstAsync<{ status: string; notes: string }>(
@@ -12417,7 +12413,7 @@ export async function approveHistoricalMigrationImport(input: {
   amounts_reviewed: boolean;
 }): Promise<HistoricalMigrationApprovalResult> {
   const { group_id: groupId, import_id: importId, approver_member_id: approverId } = input;
-  await requireHistoricalGroupAdmin(groupId, approverId);
+  await requireHistoricalChairperson(groupId, approverId);
   await assertHistoricalMigrationOpen(groupId);
   if (input.evidence_reviewed !== true || input.amounts_reviewed !== true) {
     throw new Error('Confirm that the original ledger evidence and every amount/date have been reviewed before approval.');
@@ -12640,14 +12636,14 @@ export type ConfirmAllHistoricalResult =
       saved_loan_snapshots: number;
       superseded_skipped: number;
     }
-  | Extract<HistoricalAdminPinResult, { success: false }>;
+  | Extract<HistoricalChairpersonPinResult, { success: false }>;
 
 /**
  * "CONFIRM ALL RECORDS": the ONLY path that moves reviewed historical
  * drafts into the real ledger (financial accounts, member passbooks, loan
  * snapshots) so they appear on the Home screen.
  *
- * Rule: the group ADMIN with the correct PIN only (checked here, inside the
+ * Rule: the active Chairperson with the correct PIN only (checked here, inside the
  * same call, so it cannot be bypassed from the screen).
  *
  * Same "latest intake only" rule as the review screen: for each member and
@@ -12658,12 +12654,12 @@ export type ConfirmAllHistoricalResult =
  */
 export async function confirmAllHistoricalRecords(input: {
   group_id: number;
-  admin_member_id: number;
+  chairperson_member_id: number;
   pin: string;
 }): Promise<ConfirmAllHistoricalResult> {
-  const { group_id: groupId, admin_member_id: adminId } = input;
+  const { group_id: groupId, chairperson_member_id: chairpersonId } = input;
 
-  const auth = await verifyHistoricalAdminPin(groupId, adminId, input.pin);
+  const auth = await verifyHistoricalChairpersonPin(groupId, chairpersonId, input.pin);
   if (auth.success === false) return auth;
 
   await assertHistoricalMigrationOpen(groupId);
@@ -12770,7 +12766,7 @@ export async function confirmAllHistoricalRecords(input: {
       const r = await approveHistoricalMigrationImport({
         group_id: groupId,
         import_id: importId,
-        approver_member_id: adminId,
+        approver_member_id: chairpersonId,
         confirmed_member_numbers: confirmed,
         evidence_reviewed: true,
         amounts_reviewed: true,
@@ -13056,7 +13052,7 @@ export async function closeHistoricalMigration(input: {
 }): Promise<number> {
   const groupId = Number(input.group_id);
   const signerId = Number(input.signed_off_by_member_id);
-  await requireHistoricalGroupAdmin(groupId, signerId);
+  await requireHistoricalChairperson(groupId, signerId);
   const confirmations = [
     input.paper_ledgers_reviewed,
     input.member_balances_reviewed,
