@@ -16,12 +16,10 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
-  authorizeMemberForAppAccess,
-  createAppAccessSession,
-  getMembersByGroupId,
-  getHistoricalMigrationImports,
-  getHistoricalMigrationDrafts,
   confirmAllHistoricalRecords,
+  getGroupSuperUser,
+  getHistoricalMigrationDrafts,
+  getHistoricalMigrationImports,
   type HistoricalMigrationDraft,
 } from '../database/database';
 
@@ -219,7 +217,7 @@ export default function HistoricalMigrationReviewScreen({
     setShowPin(true);
   };
 
-  // Editing ALWAYS needs the admin PIN, even while records are confirmed.
+  // Editing ALWAYS needs the Group super user PIN, even while records are confirmed.
   const onEditPress = () => {
     setPendingAction('edit');
     setPin('');
@@ -243,11 +241,11 @@ export default function HistoricalMigrationReviewScreen({
         roles.includes('group admin');
     });
 
-    const adminMemberId = admin?.id;
-    if (!adminMemberId || !groupId) {
+    const groupsuperuserId = adminMemberId?.id;
+    if (!groupsuperuserId || !groupId) {
       Alert.alert(
         'Restore first',
-        'No Admin member was found in this group. Restore the group backup first, then return to Historical Records.',
+        'No Group super Adminn member was found in this group. Restore the group backup first, then return to Historical Records.',
         [
           { text: 'Cancel', style: 'cancel' },
           {
@@ -261,7 +259,7 @@ export default function HistoricalMigrationReviewScreen({
 
     setVerifying(true);
     try {
-      // Verify the existing local Admin member's PIN using the same
+      // Verify the existing local Group super user resultdminMemberIdember's's PIN using the same
       // app-access authorization used by PreAppAuthorization.
       const sessionId = await createAppAccessSession(groupId);
       await authorizeMemberForAppAccess(sessionId, adminMemberId, entered);
@@ -269,7 +267,7 @@ export default function HistoricalMigrationReviewScreen({
       const result: any = pendingAction === 'confirm'
         ? await confirmAllHistoricalRecords({
             group_id: groupId,
-            admin_member_id: adminMemberId,
+            groupsuperuser_member_id: groupsuperuserMemberId,
           })
         : { success: true };
 
