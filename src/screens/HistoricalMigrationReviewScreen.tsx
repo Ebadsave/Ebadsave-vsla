@@ -15,12 +15,14 @@ import {
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
+
+const CLOUDFLARE_API = 'https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev';
 
 import {
   getMembersByGroupId,
   getHistoricalMigrationImports,
   getHistoricalMigrationDrafts,
-  verifyHistoricalAdminPin,
   confirmAllHistoricalRecords,
   type HistoricalMigrationDraft,
 } from '../database/database';
@@ -249,26 +251,38 @@ export default function HistoricalMigrationReviewScreen({
     }
     setVerifying(true);
     try {
-      // Both actions need the group Admin + correct PIN. Confirming also
-      // posts the records to the ledger (Home screen) in the same call.
-      const result: any =
-        pendingAction === 'edit'
-          ? await verifyHistoricalAdminPin(groupId, adminMemberId, entered)
-          : await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: adminMemberId, pin: entered });
-      if (result.success === false) {
-        const messages: Record<string, string> = {
-          not_admin: 'Only the group Admin can confirm or edit historical records.',
-          no_pin: 'The Admin has no PIN yet. Set the Admin PIN first, then try again.',
-          invalid_passcode: 'Enter the Admin 6–12 digit PIN.',
-          incorrect_passcode: 'Wrong Admin PIN. Please try again.',
-          locked: 'Too many wrong attempts. Try again in 15 minutes.',
-          member_not_found: 'Admin was not found on this phone.',
-          member_inactive: 'This Admin is not active.',
-          wrong_group: 'This member belongs to a different group.',
-        };
-        Alert.alert('Not allowed', messages[String(result.reason)] || 'Admin PIN check failed.');
-        return;
+      // Authenticate against the single Group Admin PIN stored by Cloudflare.
+      // On a restored phone, re-login silently with the entered PIN if the
+      // SecureStore access token was not restored.
+      let token = await SecureStore.getItemAsync('ebadsave_cloudflare_access_token');
+      const memberNumber = String(admin.member_number || '').trim();
+      const apiCall = async (path: string, bearer: string, body: any) => {
+        const response = await fetch(`${CLOUDFLARE_API}${path}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` },
+          body: JSON.stringify(body),
+        });
+        const raw = await response.text();
+        let data: any = {}; try { data = raw ? JSON.parse(raw) : {}; } catch {}
+        if (!response.ok) throw new Error(data.message || data.error || `Cloudflare authentication failed (${response.status}).`);
+        return data;
+      };
+      if (!token) {
+        if (!memberNumber) throw new Error('The Admin member number is missing from this group.');
+        const response = await fetch(`${CLOUDFLARE_API}/v1/auth/login`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ memberNumber, pin: entered }),
+        });
+        const raw = await response.text(); let login: any = {}; try { login = raw ? JSON.parse(raw) : {}; } catch {}
+        if (!response.ok || !login.accessToken) throw new Error(login.message || 'Wrong Group Admin PIN.');
+        token = String(login.accessToken);
+        await SecureStore.setItemAsync('ebadsave_cloudflare_access_token', token);
       }
+      const verified = await apiCall('/v1/auth/admin/verify-pin', token, { pin: entered });
+      if (verified.ok !== true) throw new Error('Group Admin PIN verification failed.');
+      const result: any = pendingAction === 'confirm'
+        ? await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: adminMemberId, cloudflareAdminVerified: true })
+        : { success: true };
+      if (result.success === false) throw new Error(result.reason || 'Historical records could not be confirmed.');
 
       setShowPin(false);
       setPin('');
