@@ -365,6 +365,51 @@ async function bootstrapAdmin(
   }, 201);
 }
 
+
+async function verifyAdminPinAgain(
+  request: Request,
+  env: Env,
+  claims: JwtClaims,
+): Promise<Response> {
+  if (claims.role !== 'admin') return json({ error: 'admin_required' }, 403);
+  if (!env.PIN_PEPPER || env.PIN_PEPPER.length < 32) {
+    return json({ error: 'server_pin_pepper_not_configured' }, 500);
+  }
+  const body = await readJson(request);
+  if (!body || typeof body.pin !== 'string' || !/^\d{6,12}$/.test(body.pin)) {
+    return json({ error: 'invalid_pin' }, 400);
+  }
+  const user = await env.DB.prepare(
+    `SELECT pin_hash AS pinHash, pin_salt AS pinSalt, failed_attempts AS failedAttempts, locked_until AS lockedUntil
+     FROM auth_users WHERE user_id = ? AND group_id = ? AND role = 'admin' AND status = 'active' LIMIT 1`,
+  ).bind(claims.sub, claims.groupId).first<{ pinHash: string; pinSalt: string; failedAttempts: number; lockedUntil: string | null }>();
+  if (!user) return json({ error: 'unauthorized' }, 401);
+  if (user.lockedUntil) {
+    const lockTime = Date.parse(`${user.lockedUntil.replace(' ', 'T')}Z`);
+    if (Number.isFinite(lockTime) && lockTime > Date.now()) {
+      return json({ error: 'account_locked' }, 423);
+    }
+  }
+  const correct = await verifyPin(body.pin, user.pinHash, user.pinSalt, env.PIN_PEPPER);
+  if (!correct) {
+    const attempts = Number(user.failedAttempts || 0) + 1;
+    await env.DB.prepare(
+      `UPDATE auth_users SET failed_attempts = ?, locked_until = CASE WHEN ? >= 5 THEN datetime('now', '+15 minutes') ELSE NULL END, updated_at = datetime('now') WHERE user_id = ? AND group_id = ?`,
+    ).bind(Math.min(attempts, 5), attempts, claims.sub, claims.groupId).run();
+    await env.DB.prepare(
+      `INSERT INTO auth_events (user_id, group_id, event_type, result, created_at) VALUES (?, ?, 'pin_recheck', 'failed', datetime('now'))`,
+    ).bind(claims.sub, claims.groupId).run();
+    return json({ error: attempts >= 5 ? 'account_locked' : 'invalid_credentials' }, attempts >= 5 ? 423 : 401);
+  }
+  await env.DB.prepare(
+    `UPDATE auth_users SET failed_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE user_id = ? AND group_id = ?`,
+  ).bind(claims.sub, claims.groupId).run();
+  await env.DB.prepare(
+    `INSERT INTO auth_events (user_id, group_id, event_type, result, created_at) VALUES (?, ?, 'pin_recheck', 'success', datetime('now'))`,
+  ).bind(claims.sub, claims.groupId).run();
+  return json({ ok: true, role: 'admin', groupId: claims.groupId });
+}
+
 async function resetMemberPin(
   request: Request,
   env: Env,
@@ -1809,6 +1854,14 @@ export default {
       }
 
       claims.role = currentIdentity.role;
+
+      if (
+        url.pathname === '/v1/auth/admin/verify-pin'
+        && request.method === 'POST'
+      ) {
+        response = await verifyAdminPinAgain(request, env, claims);
+        return cors(response, request);
+      }
 
       if (
         url.pathname === '/v1/auth/users/reset-pin'
