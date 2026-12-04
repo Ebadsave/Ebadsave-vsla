@@ -15,22 +15,9 @@ import {
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-// Same as PreAppAuthorization: check Admin PIN against local SQLite,
-// NOT against Cloudflare. Admin's job is restore + confirm, but confirm
-// is a local database job.
-const sessionId = await createAppAccessSession(groupId);
-await authorizeMemberForAppAccess(sessionId, adminMemberId, entered);
-
-// Only after local Admin PIN passes:
-const result = pendingAction === 'confirm'
-  ? await confirmAllHistoricalRecords({
-      group_id: groupId,
-      admin_member_id: adminMemberId,
-      cloudflareAdminVerified: true, // already verified locally as Admin
-    })
-  : { success: true };
-
 import {
+  authorizeMemberForAppAccess,
+  createAppAccessSession,
   getMembersByGroupId,
   getHistoricalMigrationImports,
   getHistoricalMigrationDrafts,
@@ -247,117 +234,48 @@ export default function HistoricalMigrationReviewScreen({
       Alert.alert('Invalid PIN', 'Enter the Admin 6–12 digit PIN.');
       return;
     }
+
     const admin = members.find((member) => {
       const roles = [member.role ?? '', ...(member.assigned_roles ?? '').split(',')]
         .map((role) => role.trim().toLowerCase());
       return Number(member.is_super_user ?? 0) === 1 ||
         roles.includes('admin') ||
-        roles.includes('group admin') ||
-        roles.includes('chairperson') ||
-        roles.includes('chair');
+        roles.includes('group admin');
     });
+
     const adminMemberId = admin?.id;
     if (!adminMemberId || !groupId) {
-      Alert.alert('Cannot continue', 'No active group Admin was found among this group’s members. Check the Admin member record, then reopen Historical Records.');
+      Alert.alert(
+        'Restore first',
+        'No Admin member was found in this group. Restore the group backup first, then return to Historical Records.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Restore first',
+            onPress: () => navigation.navigate('BackupRestore', { groupId }),
+          },
+        ],
+      );
       return;
     }
+
     setVerifying(true);
     try {
-      // Reuse the administrator session created by Group administrator setup.
-      // Only sign in again when there is no usable token for this group.
-      const memberNumber = String(admin.member_number || '')
-        .trim()
-        .toUpperCase()
-        .replace(/\s+/g, '');
-      if (!memberNumber) {
-        throw new Error('The Group Admin member number is missing from this group.');
-      }
-
-      const expectedGroupMatch = memberNumber.match(/^KYA(\d{4})\d{3}$/);
-      if (!expectedGroupMatch) {
-        throw new Error('The Group Admin member number is not in the expected KYA group format.');
-      }
-      const expectedCloudflareGroupId = `kya-${expectedGroupMatch[1]}`;
-      let token = await SecureStore.getItemAsync('ebadsave_cloudflare_access_token');
-      const savedCloudflareGroupId = await SecureStore.getItemAsync('ebadsave_cloudflare_group_id');
-
-      const verifyAdminPin = async (accessToken: string) => {
-        const response = await fetch(`${CLOUDFLARE_API}/v1/auth/admin/verify-pin`, {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({ pin: entered }),
-        });
-        const raw = await response.text();
-        let data: any = {};
-        try {
-          data = raw ? JSON.parse(raw) : {};
-        } catch {
-          throw new Error('Invalid response during Admin PIN verification.');
-        }
-        if (!response.ok || data.ok !== true) {
-          const error: any = new Error(
-            data.message || data.error || 'Group Admin PIN verification failed.'
-          );
-          error.status = response.status;
-          throw error;
-        }
-      };
-
-      // Never use a token created for a different KYA group.
-      if (token && savedCloudflareGroupId === expectedCloudflareGroupId) {
-        try {
-          await verifyAdminPin(token);
-        } catch (error: any) {
-          // An expired/unauthorized token can be replaced by signing in with
-          // this group's administrator member number and the PIN just entered.
-          if (error?.status !== 401 && error?.status !== 403) throw error;
-          token = null;
-        }
-      } else {
-        token = null;
-      }
-
-      if (!token) {
-        const loginResponse = await fetch(`${CLOUDFLARE_API}/v1/auth/login`, {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ memberNumber, pin: entered }),
-        });
-        const loginRaw = await loginResponse.text();
-        let login: any = {};
-        try {
-          login = loginRaw ? JSON.parse(loginRaw) : {};
-        } catch {
-          throw new Error('Invalid response from the administrator sign-in service.');
-        }
-        if (
-          !loginResponse.ok ||
-          login.ok === false ||
-          typeof login.accessToken !== 'string' ||
-          !login.accessToken
-        ) {
-          throw new Error(
-            login.message || login.error ||
-            'Group Admin sign-in failed. Check the administrator member number and PIN.'
-          );
-        }
-        token = login.accessToken as string;
-        await SecureStore.setItemAsync('ebadsave_cloudflare_access_token', token);
-        await SecureStore.setItemAsync('ebadsave_cloudflare_group_id', expectedCloudflareGroupId);
-        await verifyAdminPin(token);
-      }
+      // Verify the existing local Admin member's PIN using the same
+      // app-access authorization used by PreAppAuthorization.
+      const sessionId = await createAppAccessSession(groupId);
+      await authorizeMemberForAppAccess(sessionId, adminMemberId, entered);
 
       const result: any = pendingAction === 'confirm'
-        ? await confirmAllHistoricalRecords({ group_id: groupId, admin_member_id: adminMemberId, cloudflareAdminVerified: true })
+        ? await confirmAllHistoricalRecords({
+            group_id: groupId,
+            admin_member_id: adminMemberId,
+          })
         : { success: true };
-      if (result.success === false) throw new Error(result.reason || 'Historical records could not be confirmed.');
+
+      if (result?.success === false) {
+        throw new Error(result.reason || 'Historical records could not be confirmed.');
+      }
 
       setShowPin(false);
       setPin('');
@@ -368,9 +286,6 @@ export default function HistoricalMigrationReviewScreen({
         return;
       }
 
-      // Match the existing pre-app authorization flow: persist the active
-      // group, then replace the review/navigation stack with Home. This runs
-      // only after confirmAllHistoricalRecords has completed successfully.
       await AsyncStorage.setItem('@ebadsave/activeGroupId', String(groupId));
       await AsyncStorage.removeItem('@ebadsave/serverVerified');
       navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
