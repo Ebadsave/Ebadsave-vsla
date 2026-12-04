@@ -15,9 +15,20 @@ import {
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as SecureStore from 'expo-secure-store';
+// Same as PreAppAuthorization: check Admin PIN against local SQLite,
+// NOT against Cloudflare. Admin's job is restore + confirm, but confirm
+// is a local database job.
+const sessionId = await createAppAccessSession(groupId);
+await authorizeMemberForAppAccess(sessionId, adminMemberId, entered);
 
-const CLOUDFLARE_API = 'https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev';
+// Only after local Admin PIN passes:
+const result = pendingAction === 'confirm'
+  ? await confirmAllHistoricalRecords({
+      group_id: groupId,
+      admin_member_id: adminMemberId,
+      cloudflareAdminVerified: true, // already verified locally as Admin
+    })
+  : { success: true };
 
 import {
   getMembersByGroupId,
