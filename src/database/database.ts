@@ -12658,12 +12658,18 @@ export type ConfirmAllHistoricalResult =
 export async function confirmAllHistoricalRecords(input: {
   group_id: number;
   admin_member_id: number;
-  pin: string;
+  pin?: string;
+  cloudflareAdminVerified?: boolean;
 }): Promise<ConfirmAllHistoricalResult> {
   const { group_id: groupId, admin_member_id: adminId } = input;
 
-  const auth = await verifyHistoricalAdminPin(groupId, adminId, input.pin);
-  if (auth.success === false) return auth;
+  // The caller may set this only after a successful authenticated Cloudflare
+  // /v1/auth/admin/verify-pin response in the same user action.
+  if (input.cloudflareAdminVerified !== true) {
+    if (!input.pin) return { success: false, reason: 'invalid_passcode' } as any;
+    const auth = await verifyHistoricalAdminPin(groupId, adminId, input.pin);
+    if (auth.success === false) return auth;
+  }
 
   await assertHistoricalMigrationOpen(groupId);
   const db = await getDatabase();
