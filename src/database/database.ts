@@ -2560,9 +2560,12 @@ async function requireHistoricalGroupAdmin(groupId: number, memberId: number): P
   const member = await db.getFirstAsync<{ group_id: number; status: string; is_super_user: number; assigned_roles: string | null; role: string | null }>(
     'SELECT group_id, status, is_super_user, assigned_roles, role FROM members WHERE id = ? AND group_id = ? LIMIT 1', memberId, groupId,
   );
-  const roles = [member?.role || '', ...(member?.assigned_roles || '').split(',')].map((role) => role.trim().toLowerCase());
-  if (!member || member.status !== 'active' || (!Number(member.is_super_user) && !roles.includes('admin') && !roles.includes('group admin') && !roles.includes('chairperson') && !roles.includes('chair'))) {
-    throw new Error('Only this group’s administrator or Chairperson can edit or delete imported entries.');
+  const roles = [member?.role || '', ...(member?.assigned_roles || '').split(',')]
+    .map((role) => role.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
+  const isGroupSuperUser = Number(member?.is_super_user ?? 0) === 1 ||
+    roles.includes('group super user') || roles.includes('group superuser');
+  if (!member || member.status !== 'active' || !isGroupSuperUser) {
+    throw new Error('Only the active Group Super User can edit or delete historical entries.');
   }
 }
 
@@ -11765,9 +11768,9 @@ export type HistoricalAdminPinResult =
 
 /**
  * STRICT RULE: confirming or editing historical records requires the
- * group ADMIN (super user, or role / assigned role "admin" or
- * "group admin") AND that admin's own correct 6–12 digit PIN.
- * No PIN set = refused (never bypassed). Other executives are refused.
+ * active Group Super User (the existing is_super_user flag or the exact
+ * Group Super User role in role / assigned_roles) AND that member's own
+ * correct 6–12 digit PIN. Other leadership positions are not substitutes.
  */
 export async function verifyHistoricalAdminPin(
   groupId: number,
@@ -11795,14 +11798,12 @@ export async function verifyHistoricalAdminPin(
   if (m.status !== 'active') return { success: false, reason: 'member_inactive' };
 
   const roles = [m.role ?? '', ...(m.assigned_roles ?? '').split(',')]
-    .map((r) => r.trim().toLowerCase());
-  const isAdmin =
+    .map((r) => r.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
+  const isGroupSuperUser =
     Number(m.is_super_user ?? 0) === 1 ||
-    roles.includes('admin') ||
-    roles.includes('group admin') ||
-    roles.includes('chairperson') ||
-    roles.includes('chair');
-  if (!isAdmin) return { success: false, reason: 'not_admin' };
+    roles.includes('group super user') ||
+    roles.includes('group superuser');
+  if (!isGroupSuperUser) return { success: false, reason: 'not_admin' };
 
   if (!m.passcode_hash) return { success: false, reason: 'no_pin' };
 
@@ -12658,18 +12659,12 @@ export type ConfirmAllHistoricalResult =
 export async function confirmAllHistoricalRecords(input: {
   group_id: number;
   admin_member_id: number;
-  pin?: string;
-  cloudflareAdminVerified?: boolean;
+  pin: string;
 }): Promise<ConfirmAllHistoricalResult> {
   const { group_id: groupId, admin_member_id: adminId } = input;
 
-  // The caller may set this only after a successful authenticated Cloudflare
-  // /v1/auth/admin/verify-pin response in the same user action.
-  if (input.cloudflareAdminVerified !== true) {
-    if (!input.pin) return { success: false, reason: 'invalid_passcode' } as any;
-    const auth = await verifyHistoricalAdminPin(groupId, adminId, input.pin);
-    if (auth.success === false) return auth;
-  }
+  const auth = await verifyHistoricalAdminPin(groupId, adminId, input.pin);
+  if (auth.success === false) return auth;
 
   await assertHistoricalMigrationOpen(groupId);
   const db = await getDatabase();
