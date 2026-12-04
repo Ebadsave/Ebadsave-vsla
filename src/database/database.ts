@@ -1915,6 +1915,7 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_due_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_balance_date', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'validation_error', "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_issued_plus_interest', 'REAL');
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_issued_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_due_date', 'TEXT');
@@ -12177,6 +12178,7 @@ export type HistoricalMigrationDraft = {
   loan_issued_plus_interest: number | null; loan_issued_date: string | null;
   loan_due_date: string | null; loan_balance_date: string | null;
   description: string; source_reference: string; status: string;
+  validation_error?: string;
   created_at: string; updated_at: string;
 };
 
@@ -12330,7 +12332,7 @@ export async function updateHistoricalMigrationDraft(input: {
     throw new Error('Choose the member for this transaction category.');
   }
   const result = await db.runAsync(
-    `UPDATE historical_migration_drafts SET member_id = ?, member_name = ?, member_number = ?, category = ?, transaction_date = ?, amount = ?, loan_issued_plus_interest = ?, loan_issued_date = ?, loan_due_date = ?, loan_balance_date = ?, is_opening_balance = ?, description = ?, source_reference = ?, status = 'draft', updated_at = ?
+    `UPDATE historical_migration_drafts SET member_id = ?, member_name = ?, member_number = ?, category = ?, transaction_date = ?, amount = ?, loan_issued_plus_interest = ?, loan_issued_date = ?, loan_due_date = ?, loan_balance_date = ?, is_opening_balance = ?, description = ?, source_reference = ?, status = 'draft', validation_error = '', updated_at = ?
      WHERE id = ? AND import_id = ? AND group_id = ? AND status != 'approved'`,
     input.member_id ?? null, memberName, memberNumber, input.category, input.transaction_date, amount,
     input.category === 'previous_loan_balance' ? (input.loan_issued_plus_interest ?? null) : null,
@@ -12411,6 +12413,7 @@ export async function approveHistoricalMigrationImport(input: {
   confirmed_member_numbers: Record<number, string>;
   evidence_reviewed: boolean;
   amounts_reviewed: boolean;
+  draft_ids?: number[];
 }): Promise<HistoricalMigrationApprovalResult> {
   const { group_id: groupId, import_id: importId, approver_member_id: approverId } = input;
   await requireHistoricalChairperson(groupId, approverId);
@@ -12440,11 +12443,18 @@ export async function approveHistoricalMigrationImport(input: {
     if (!imp) throw new Error('The selected historical import does not belong to this group.');
     if (imp.status !== 'awaiting_verification') throw new Error('Only imports awaiting verification can be approved.');
 
+    const selectedDraftIds = Array.from(new Set((input.draft_ids ?? []).map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+    const draftFilter = selectedDraftIds.length
+      ? ` AND id IN (${selectedDraftIds.map(() => '?').join(',')})`
+      : '';
     const drafts = await db.getAllAsync<HistoricalMigrationDraft>(
-      "SELECT * FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status <> 'rejected' ORDER BY transaction_date ASC, id ASC",
-      importId, groupId,
+      `SELECT * FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status <> 'rejected'${draftFilter} ORDER BY transaction_date ASC, id ASC`,
+      importId, groupId, ...selectedDraftIds,
     );
     if (!drafts.length) throw new Error('There are no transaction drafts to approve.');
+    if (selectedDraftIds.length && drafts.length !== selectedDraftIds.length) {
+      throw new Error('One or more selected HASH records do not belong to this import or are no longer available.');
+    }
 
     const today = new Date();
     const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
@@ -12614,10 +12624,16 @@ export async function approveHistoricalMigrationImport(input: {
       result.approved_drafts += 1;
     }
 
-    await db.runAsync(
-      "UPDATE historical_migration_imports SET status = 'approved', updated_at = ? WHERE id = ? AND group_id = ?",
-      timestamp, importId, groupId,
+    const remainingDrafts = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+      importId, groupId,
     );
+    if (Number(remainingDrafts?.count ?? 0) === 0) {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'approved', updated_at = ? WHERE id = ? AND group_id = ?",
+        timestamp, importId, groupId,
+      );
+    }
     await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', timestamp, groupId);
   });
 
@@ -12635,6 +12651,7 @@ export type ConfirmAllHistoricalResult =
       saved_opening_balances: number;
       saved_loan_snapshots: number;
       superseded_skipped: number;
+      failed_records: Array<{ hash: number; reason: string }>;
     }
   | Extract<HistoricalChairpersonPinResult, { success: false }>;
 
@@ -12678,6 +12695,7 @@ export async function confirmAllHistoricalRecords(input: {
     saved_opening_balances: 0,
     saved_loan_snapshots: 0,
     superseded_skipped: 0,
+    failed_records: [] as Array<{ hash: number; reason: string }>,
   };
   if (!imports.length) return { ...totals, already_confirmed: true };
 
@@ -12693,7 +12711,7 @@ export async function confirmAllHistoricalRecords(input: {
   const memberCategories = new Set(['savings', 'loan_issued', 'loan_repayment', 'previous_loan_balance', 'fine', 'insurance']);
   const keyOf = (d: HistoricalMigrationDraft) => `${d.member_id ?? 0}|${d.category}`;
 
-  // Newest import wins per member + category (same as the review screen).
+  // Preserve the existing latest-import-wins rule.
   const latest = new Map<string, number>();
   for (const d of drafts) {
     if (d.member_id != null && memberCategories.has(d.category)) {
@@ -12706,31 +12724,10 @@ export async function confirmAllHistoricalRecords(input: {
   const supersededIds = new Set(superseded.map((d) => Number(d.id)));
   const toPost = drafts.filter((d) => !supersededIds.has(Number(d.id)));
 
-  if (toPost.some((d) => d.category === 'other')) {
-    throw new Error('Some records use the category "other". Open Edit, choose a real category (savings, loan, fine, insurance...) and confirm again.');
-  }
-
-  // Never double count something already posted by an earlier confirmation.
-  const conflicts: string[] = [];
-  for (const d of toPost) {
-    if (d.member_id == null || !memberCategories.has(d.category)) continue;
-    const prior = await db.getFirstAsync<{ id: number }>(
-      `SELECT a.id FROM historical_migration_approvals a
-       JOIN historical_migration_drafts pd ON pd.id = a.draft_id
-       WHERE a.group_id = ? AND pd.member_id = ? AND pd.category = ? LIMIT 1`,
-      groupId, d.member_id, d.category,
-    );
-    if (prior) conflicts.push(`${d.member_name || 'Member ' + d.member_id} (${d.category.replace(/_/g, ' ')})`);
-  }
-  if (conflicts.length) {
-    const shown = Array.from(new Set(conflicts)).slice(0, 5).join(', ');
-    throw new Error(`These records were already posted to the ledger and cannot be posted again: ${shown}. Correct posted records from Historical Records, not by entering them again.`);
-  }
-
   const timestamp = now();
   for (const d of superseded) {
     await db.runAsync(
-      "UPDATE historical_migration_drafts SET status = 'rejected', updated_at = ? WHERE id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+      "UPDATE historical_migration_drafts SET status = 'rejected', validation_error = '', updated_at = ? WHERE id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
       timestamp, d.id, groupId,
     );
   }
@@ -12750,40 +12747,87 @@ export async function confirmAllHistoricalRecords(input: {
       );
       continue;
     }
-    await db.runAsync(
-      "UPDATE historical_migration_drafts SET status = 'awaiting_verification', updated_at = ? WHERE import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
-      timestamp, importId, groupId,
-    );
-    await db.runAsync(
-      "UPDATE historical_migration_imports SET status = 'awaiting_verification', updated_at = ? WHERE id = ? AND group_id = ?",
-      timestamp, importId, groupId,
-    );
-    const confirmed: Record<number, string> = {};
-    for (const d of mine) {
-      if (d.member_id != null) confirmed[Number(d.id)] = memberNumbers.get(Number(d.member_id)) ?? '';
+
+    for (const draft of mine) {
+      try {
+        // A prior confirmation of the same member/category remains a conflict,
+        // but it now fails only this HASH record instead of blocking the batch.
+        if (draft.member_id != null && memberCategories.has(draft.category)) {
+          const prior = await db.getFirstAsync<{ id: number }>(
+            `SELECT a.id
+             FROM historical_migration_approvals a
+             JOIN historical_migration_drafts pd ON pd.id = a.draft_id
+             WHERE a.group_id = ? AND pd.member_id = ? AND pd.category = ?
+               AND pd.import_id <> ? LIMIT 1`,
+            groupId, draft.member_id, draft.category, importId,
+          );
+          if (prior) {
+            throw new Error(`This member already has an approved ${draft.category.replace(/_/g, ' ')} record from an earlier import. Correct the existing ledger record instead of importing it again.`);
+          }
+        }
+
+        // The approval function expects the import to be awaiting verification.
+        await db.runAsync(
+          "UPDATE historical_migration_drafts SET status = 'awaiting_verification', validation_error = '', updated_at = ? WHERE id = ? AND import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+          now(), draft.id, importId, groupId,
+        );
+        await db.runAsync(
+          "UPDATE historical_migration_imports SET status = 'awaiting_verification', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+          now(), importId, groupId,
+        );
+
+        const confirmed: Record<number, string> = {};
+        if (draft.member_id != null) {
+          confirmed[Number(draft.id)] = memberNumbers.get(Number(draft.member_id)) ?? '';
+        }
+
+        const result = await approveHistoricalMigrationImport({
+          group_id: groupId,
+          import_id: importId,
+          approver_member_id: chairpersonId,
+          confirmed_member_numbers: confirmed,
+          evidence_reviewed: true,
+          amounts_reviewed: true,
+          draft_ids: [Number(draft.id)],
+        });
+        totals.approved_drafts += result.approved_drafts;
+        totals.posted_transactions += result.posted_transactions;
+        totals.saved_opening_balances += result.saved_opening_balances;
+        totals.saved_loan_snapshots += result.saved_loan_snapshots;
+      } catch (error: any) {
+        const reason = String(error?.message || error || 'This record could not be imported.');
+        totals.failed_records.push({ hash: Number(draft.id), reason });
+        await db.runAsync(
+          "UPDATE historical_migration_drafts SET status = 'needs_correction', validation_error = ?, updated_at = ? WHERE id = ? AND import_id = ? AND group_id = ? AND status <> 'approved'",
+          reason, now(), draft.id, importId, groupId,
+        );
+        await db.runAsync(
+          "UPDATE historical_migration_imports SET status = 'needs_correction', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+          now(), importId, groupId,
+        );
+      }
     }
-    try {
-      const r = await approveHistoricalMigrationImport({
-        group_id: groupId,
-        import_id: importId,
-        approver_member_id: chairpersonId,
-        confirmed_member_numbers: confirmed,
-        evidence_reviewed: true,
-        amounts_reviewed: true,
-      });
+
+    const remaining = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+      importId, groupId,
+    );
+    if (Number(remaining?.count ?? 0) === 0) {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'approved', updated_at = ? WHERE id = ? AND group_id = ?",
+        now(), importId, groupId,
+      );
       totals.imports_approved += 1;
-      totals.approved_drafts += r.approved_drafts;
-      totals.posted_transactions += r.posted_transactions;
-      totals.saved_opening_balances += r.saved_opening_balances;
-      totals.saved_loan_snapshots += r.saved_loan_snapshots;
-    } catch (e: any) {
-      throw new Error(`Import #${importId} was not posted: ${e?.message || String(e)}`);
+    } else {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'needs_correction', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+        now(), importId, groupId,
+      );
     }
   }
 
   return totals;
 }
-
 
 /* ============================================================
    HISTORICAL LEDGER MIGRATION — STEP 4
