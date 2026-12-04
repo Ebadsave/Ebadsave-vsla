@@ -266,7 +266,7 @@ export default function HistoricalMigrationReviewScreen({
         }
       } else {
         const auth = await verifyHistoricalChairpersonPin(groupId, chairpersonMemberId, entered);
-        if (!auth.success) {
+        if (auth.success === false) {
           const messages: Record<string, string> = {
             not_chairperson: 'This member is not the Chairperson.',
             no_pin: 'The Chairperson has not set a PIN.',
