@@ -14,6 +14,7 @@ import {
   getHistoricalLoanBalanceEntries, getMembersByGroupId, getVSLASetupRules, isHistoricalSetupLocked,
   recordHistoricalExtraEntry, recordHistoricalFinancialTransaction, recordHistoricalLoanBalance,
   editHistoricalLoanBalanceEntry, softDeleteHistoricalLoanBalanceEntry, softDeleteHistoricalEntry,
+  getHistoricalOutsideChecklist, removeHistoricalEntriesOutsideChecklist, verifyHistoricalChairpersonPin,
   type HistoricalExtraRecord, type HistoricalFinancialTransactionRecord,
   type HistoricalLoanBalanceRecord,
 } from '../database/database';
@@ -86,6 +87,56 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   const [passcodeEntry, setPasscodeEntry] = useState('');
   const [pendingEdit, setPendingEdit] = useState<Entry | null>(null);
   const [passcodeSetup, setPasscodeSetup] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [cleanupPin, setCleanupPin] = useState('');
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [cleanupLines, setCleanupLines] = useState<string[]>([]);
+  const [cleanupTotal, setCleanupTotal] = useState(0);
+
+  const findChairperson = () => members.find((member) => {
+    const m = member as any;
+    const roles = [m.role ?? '', ...(m.assigned_roles ?? '').split(',')]
+      .map((role: string) => role.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
+    return roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
+  });
+
+  const openCleanup = async () => {
+    try {
+      const outside = await getHistoricalOutsideChecklist(groupId);
+      const lines: string[] = [
+        ...outside.legacy.map(r => `${r.historical_type === 'savings' ? 'Savings' : r.historical_type === 'loan_disbursement' ? 'Loan Issued' : 'Repayment'} · ${r.member_name || 'Member'} · ${money(r.amount)}`),
+        ...outside.extras.map(r => `${r.entry_type === 'fine' ? 'Fine' : 'Insurance'} · ${r.member_name || 'Member'} · ${money(r.amount)}`),
+        ...outside.snapshots.map(r => `Previous Loan · ${r.member_name || 'Member'} · ${money(r.balance)}`),
+      ];
+      if (lines.length === 0) { Alert.alert('Already matches', 'Nothing was found outside Check All Records.'); return; }
+      setCleanupLines(lines);
+      setCleanupTotal(lines.length);
+      setCleanupPin('');
+      setCleanupOpen(true);
+    } catch (e) {
+      Alert.alert('Could not check', e instanceof Error ? e.message : 'Please try again.');
+    }
+  };
+
+  const runCleanup = async () => {
+    if (cleanupBusy) return;
+    const entered = cleanupPin.trim();
+    if (!/^[0-9]{6,12}$/.test(entered)) { Alert.alert('Invalid PIN', 'Enter the Chairperson 6-12 digit PIN.'); return; }
+    const chairperson = findChairperson();
+    if (!chairperson) { Alert.alert('Chairperson not found', 'No active Chairperson member was found in this group.'); return; }
+    setCleanupBusy(true);
+    try {
+      const auth = await verifyHistoricalChairpersonPin(groupId, chairperson.id, entered);
+      if (auth.success === false) throw new Error('The Chairperson PIN was not accepted.');
+      const result = await removeHistoricalEntriesOutsideChecklist(groupId, chairperson.id);
+      setCleanupOpen(false);
+      setCleanupPin('');
+      Alert.alert('Done', `${result.legacy + result.extras + result.snapshots} entries not in Check All Records were removed. The books now follow Check All Records.`);
+      await loadData();
+    } catch (e) {
+      Alert.alert('Could not remove entries', e instanceof Error ? e.message : 'Please try again.');
+    } finally { setCleanupBusy(false); }
+  };
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -145,7 +196,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         insurance: baseSummary.insurance,
         externalLoans: baseSummary.externalLoans,
         loanDisbursements: baseSummary.loanDisbursements,
-        loanBalances: Array.from(latestSnapshots.values()).reduce((sum, row) => sum + row.amount, 0),
+        loanBalances: baseSummary.loanBalances ?? 0,
         loanRepayments: 0,
       });
       const chosenSnapshot = nextSelectedId == null ? null : latestSnapshots.get(nextSelectedId);
@@ -366,6 +417,11 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         <Text style={[styles.help,{color:'#b91c1c'}]}>Estimate = Cash in box (physical cash kept idle in the box, earning no profit) + Current Loan (money members still owe). Not audited accounts.</Text>
       </View>
 
+      {canAdmin && <TouchableOpacity onPress={() => void openCleanup()} style={{borderWidth:2,borderColor:'#b91c1c',borderRadius:12,padding:13,alignItems:'center',marginBottom:16,backgroundColor:'#fef2f2'}}>
+        <Text style={{color:'#b91c1c',fontSize:14,fontWeight:'900'}}>🧹 Make books match Check All Records</Text>
+        <Text style={{color:'#991b1b',fontSize:11,marginTop:4,textAlign:'center'}}>Removes every entry that is not in Check All Records. Chairperson PIN required.</Text>
+      </TouchableOpacity>}
+
       <Text style={styles.sectionTitle}>{editing ? '✏️ Edit entry' : '➕ Add historical entry'}</Text>
       <View style={styles.formCard}>
         <View style={styles.typeGrid}>
@@ -481,6 +537,23 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
       <TextInput value={passcodeEntry} onChangeText={setPasscodeEntry} style={styles.input} placeholder="Enter passcode" secureTextEntry autoCapitalize="none" autoCorrect={false}/>
       <TouchableOpacity onPress={() => void unlockEdit()} style={styles.saveButton}><Text style={styles.saveText}>{passcodeSetup?'Set passcode & edit':'Unlock & edit'}</Text></TouchableOpacity>
       <TouchableOpacity onPress={() => {setPasscodeVisible(false);setPendingEdit(null);setPasscodeEntry('');}} style={styles.noButton}><Text style={styles.noText}>Cancel</Text></TouchableOpacity>
+    </View></View>
+  </Modal>
+
+  <Modal visible={cleanupOpen} transparent animationType="fade" onRequestClose={() => setCleanupOpen(false)}>
+    <View style={styles.modalShade}><View style={[styles.deleteModal,{alignItems:'stretch',maxHeight:'88%'}]}>
+      <Text style={styles.modalTitle}>🧹 Remove entries not in Check All Records</Text>
+      <Text style={styles.help}>{cleanupTotal} entries will be removed. They are marked deleted and reversed in the books, not erased. Check All Records is not changed.</Text>
+      <ScrollView style={{maxHeight:220,marginTop:8}}>
+        {cleanupLines.slice(0, 60).map((line, i) => <Text key={i} style={styles.entryMeta}>{line}</Text>)}
+        {cleanupLines.length > 60 && <Text style={styles.entryMeta}>…and {cleanupLines.length - 60} more</Text>}
+      </ScrollView>
+      <Text style={styles.label}>Chairperson PIN (6-12 digits)</Text>
+      <TextInput value={cleanupPin} onChangeText={(v) => setCleanupPin(v.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.input} placeholder="Enter Chairperson PIN" keyboardType="number-pad" secureTextEntry maxLength={12} editable={!cleanupBusy} autoCorrect={false}/>
+      <TouchableOpacity disabled={cleanupBusy} onPress={() => void runCleanup()} style={[styles.saveButton,{backgroundColor:'#b91c1c'},cleanupBusy&&styles.disabled]}>
+        {cleanupBusy ? <ActivityIndicator color="#fff"/> : <Text style={styles.saveText}>REMOVE {cleanupTotal} ENTRIES</Text>}
+      </TouchableOpacity>
+      <TouchableOpacity disabled={cleanupBusy} onPress={() => { setCleanupOpen(false); setCleanupPin(''); }} style={styles.noButton}><Text style={styles.noText}>Cancel</Text></TouchableOpacity>
     </View></View>
   </Modal>
 
