@@ -13180,3 +13180,48 @@ export async function closeHistoricalMigration(input: {
 export async function getAppDatabase(): Promise<SQLite.SQLiteDatabase> {
   return getDatabase();
 }
+
+    // export async function confirmAndMergeHistoricalRecords(groupId: number) {
+  const db = await getDb();
+  const drafts: any[] = await getHistoricalMigrationDrafts(groupId);
+  const pending = drafts.filter((d) => (d.status ?? 'pending') === 'pending');
+
+  for (const draft of pending) {
+    const memberName = String(draft.member_name ?? draft.memberName ?? '').trim();
+    if (!memberName) continue;
+
+    const members = await getMembersByGroupId(groupId);
+    let member = members.find((m: any) => String(m.full_name ?? m.name ?? '').trim().toLowerCase() === memberName.toLowerCase());
+
+    if (!member) {
+      // Insert into REAL members table - same columns Add Member uses
+      const res: any = await db.runAsync(
+        `INSERT INTO members (group_id, full_name, phone, status) VALUES (?, ?, ?, 'active')`,
+        [groupId, memberName, draft.phone ?? '']
+      );
+      const newId = res?.lastInsertRowId;
+      const refreshed = await getMembersByGroupId(groupId);
+      member = refreshed.find((m: any) => m.id === newId) ?? refreshed.find((m: any) => String(m.full_name ?? '').trim().toLowerCase() === memberName.toLowerCase());
+    }
+    if (!member) continue;
+
+    // Merge into REAL ledger - replace table/column names below with YOUR ledger table if different
+    const savings = Number(draft.savings ?? draft.savings_amount ?? 0);
+    const loans = Number(draft.loans ?? draft.loan_amount ?? 0);
+    if (savings > 0) {
+      await db.runAsync(
+        `INSERT INTO transactions (group_id, member_id, type, amount, source, note) VALUES (?, ?, 'savings', ?, 'historical_migration', 'Historical savings')`,
+        [groupId, member.id, savings]
+      );
+    }
+    if (loans > 0) {
+      await db.runAsync(
+        `INSERT INTO transactions (group_id, member_id, type, amount, source, note) VALUES (?, ?, 'loan', ?, 'historical_migration', 'Historical loan')`,
+        [groupId, member.id, loans]
+      );
+    }
+
+    await db.runAsync(`UPDATE historical_migration_drafts SET status = 'confirmed' WHERE id = ?`, [draft.id]);
+  }
+  return true;
+    }
