@@ -2736,7 +2736,7 @@ export async function recordHistoricalExtraEntry(groupId: number, input: Histori
     const transactionType = input.entry_type === 'fine' ? 'fine_payment' : input.entry_type === 'insurance' ? 'insurance_contribution' : 'external_loan_received';
     const transaction = await db.runAsync(
       `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
-      groupId, accountType, amount, input.entry_type === 'fine_payment' ? `Historical fine: ${input.fine_reason || 'other'}` : input.entry_type === 'insurance' ? 'Historical insurance contribution' : `External group loan from ${normalizeText(input.lender_name)}`,
+      groupId, accountType, amount, input.entry_type === 'fine' ? `Historical fine: ${input.fine_reason || 'other'}` : input.entry_type === 'insurance' ? 'Historical insurance contribution' : `External group loan from ${normalizeText(input.lender_name)}`,
       input.member_id ?? null, transactionType, `${date}T12:00:00.000Z`,
     );
     await db.runAsync('UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?', amount, timestamp, groupId, accountType);
