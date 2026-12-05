@@ -2205,7 +2205,7 @@ status TEXT NOT NULL DEFAULT 'active',
        AND id IN (SELECT transaction_id FROM historical_extra_entries
                   WHERE entry_type = 'fine' AND transaction_id IS NOT NULL)`,
   );
-  
+
   await ensureFinancialAccountsForAllGroups(db);
 
   const groups =
@@ -2495,6 +2495,9 @@ export async function getHistoricalFinancialSummary(
   groupId: number,
 ): Promise<HistoricalFinancialSummary> {
   const db = await getDatabase();
+
+  // Legacy rows are counted only for members that have NO confirmed record of
+  // the same kind in the new migration flow, so nothing is counted twice.
   const row = await db.getFirstAsync<{
     records: number;
     savings: number;
@@ -2503,11 +2506,18 @@ export async function getHistoricalFinancialSummary(
     recordedHistoricalInterest: number;
   }>(
     `SELECT COUNT(*) AS records,
-       COALESCE(SUM(CASE WHEN historical_type = 'savings' THEN amount ELSE 0 END), 0) AS savings,
-       COALESCE(SUM(CASE WHEN historical_type = 'loan_disbursement' THEN amount ELSE 0 END), 0) AS loanDisbursements,
-       COALESCE(SUM(CASE WHEN historical_type = 'loan_repayment' THEN amount ELSE 0 END), 0) AS loanRepayments,
-       COALESCE(SUM(CASE WHEN historical_type = 'loan_disbursement' THEN historical_interest ELSE 0 END), 0) AS recordedHistoricalInterest
-     FROM historical_transaction_imports WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0`,
+       COALESCE(SUM(CASE WHEN h.historical_type = 'savings' THEN h.amount ELSE 0 END), 0) AS savings,
+       COALESCE(SUM(CASE WHEN h.historical_type = 'loan_disbursement' THEN h.amount ELSE 0 END), 0) AS loanDisbursements,
+       COALESCE(SUM(CASE WHEN h.historical_type = 'loan_repayment' THEN h.amount ELSE 0 END), 0) AS loanRepayments,
+       COALESCE(SUM(CASE WHEN h.historical_type = 'loan_disbursement' THEN h.historical_interest ELSE 0 END), 0) AS recordedHistoricalInterest
+     FROM historical_transaction_imports h
+     WHERE h.group_id = ? AND COALESCE(h.is_deleted, 0) = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id
+         WHERE a.group_id = h.group_id AND d.member_id = h.member_id
+           AND d.category = CASE h.historical_type WHEN 'loan_disbursement' THEN 'loan_issued' ELSE h.historical_type END
+       )`,
     groupId,
   );
   const extras = await db.getFirstAsync<{ records: number; fines: number; insurance: number; externalLoans: number }>(
@@ -2517,35 +2527,44 @@ export async function getHistoricalFinancialSummary(
       COALESCE(SUM(CASE WHEN entry_type = 'external_loan' THEN amount ELSE 0 END), 0) AS externalLoans
      FROM historical_extra_entries WHERE group_id = ? AND is_deleted = 0`, groupId,
   );
-  // Records confirmed through the Historical Ledger Migration approval flow.
-  // Fines and insurance are already in historical_extra_entries, so only
-  // savings, loans issued and repayments are added here.
-  const migrated = await db.getFirstAsync<{
-    records: number; savings: number; loanDisbursements: number; loanRepayments: number;
-  }>(
-    `SELECT COUNT(*) AS records,
-       COALESCE(SUM(CASE WHEN d.category = 'savings' THEN d.amount ELSE 0 END), 0) AS savings,
-       COALESCE(SUM(CASE WHEN d.category = 'loan_issued' THEN d.amount ELSE 0 END), 0) AS loanDisbursements,
-       COALESCE(SUM(CASE WHEN d.category = 'loan_repayment' THEN d.amount ELSE 0 END), 0) AS loanRepayments
-     FROM historical_migration_approvals a
-     JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
-     LEFT JOIN financial_transactions ft ON ft.id = a.posted_transaction_id
-     WHERE a.group_id = ?
-       AND d.category IN ('savings', 'loan_issued', 'loan_repayment')
-       AND (a.posted_transaction_id IS NULL OR ft.reversed = 0)`,
+
+  // Confirmed migration records: LATEST IMPORT PER MEMBER AND CATEGORY only,
+  // exactly like "Check All Records - Latest Intake Only". A member imported
+  // twice is therefore counted once, never summed across imports.
+  const migrated = await db.getAllAsync<{ category: string; records: number; total: number }>(
+    `WITH approved AS (
+       SELECT d.member_id, d.category, d.import_id, d.amount
+       FROM historical_migration_approvals a
+       JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+       LEFT JOIN financial_transactions ft ON ft.id = a.posted_transaction_id
+       WHERE a.group_id = ?
+         AND d.member_id IS NOT NULL
+         AND d.category IN ('savings', 'loan_issued', 'loan_repayment')
+         AND (a.posted_transaction_id IS NULL OR ft.reversed = 0)
+     ), latest AS (
+       SELECT member_id, category, MAX(import_id) AS import_id
+       FROM approved GROUP BY member_id, category
+     )
+     SELECT ap.category AS category, COUNT(*) AS records, COALESCE(SUM(ap.amount), 0) AS total
+     FROM approved ap
+     JOIN latest l ON l.member_id = ap.member_id AND l.category = ap.category AND l.import_id = ap.import_id
+     GROUP BY ap.category`,
     groupId,
   );
+  const migratedBy = (category: string) => migrated.find((m) => m.category === category);
+
   return {
-    records: Number(row?.records ?? 0) + Number(extras?.records ?? 0) + Number(migrated?.records ?? 0),
-    savings: Number(row?.savings ?? 0) + Number(migrated?.savings ?? 0),
-    loanDisbursements: Number(row?.loanDisbursements ?? 0) + Number(migrated?.loanDisbursements ?? 0),
-    loanRepayments: Number(row?.loanRepayments ?? 0) + Number(migrated?.loanRepayments ?? 0),
+    records: Number(row?.records ?? 0) + Number(extras?.records ?? 0)
+      + migrated.reduce((sum, m) => sum + Number(m.records || 0), 0),
+    savings: Number(row?.savings ?? 0) + Number(migratedBy('savings')?.total ?? 0),
+    loanDisbursements: Number(row?.loanDisbursements ?? 0) + Number(migratedBy('loan_issued')?.total ?? 0),
+    loanRepayments: Number(row?.loanRepayments ?? 0) + Number(migratedBy('loan_repayment')?.total ?? 0),
     recordedHistoricalInterest: Number(row?.recordedHistoricalInterest ?? 0),
     fines: Number(extras?.fines ?? 0),
     insurance: Number(extras?.insurance ?? 0),
     externalLoans: Number(extras?.externalLoans ?? 0),
   };
-  }
+}
 
 export async function canManageHistoricalEntries(groupId: number, memberId: number): Promise<boolean> {
   try { await requireHistoricalChairperson(groupId, memberId); return true; } catch { return false; }
@@ -2613,6 +2632,16 @@ export async function getHistoricalLoanBalanceEntries(
      FROM historical_member_loan_balances h
      JOIN members m ON m.id = h.member_id
      WHERE h.group_id = ? AND h.is_deleted = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a1
+         JOIN historical_migration_drafts d1 ON d1.id = a1.draft_id
+         JOIN historical_migration_approvals a2 ON a2.group_id = a1.group_id AND a2.posted_loan_balance_id IS NOT NULL
+         JOIN historical_migration_drafts d2 ON d2.id = a2.draft_id
+         WHERE a1.posted_loan_balance_id = h.id
+           AND d2.member_id = d1.member_id
+           AND d2.category = 'previous_loan_balance'
+           AND d2.import_id > d1.import_id
+       )
      ORDER BY h.transaction_date DESC, h.id DESC
      LIMIT ?`,
     groupId, safeLimit,
@@ -12511,6 +12540,18 @@ export async function approveHistoricalMigrationImport(input: {
         'SELECT id FROM historical_migration_approvals WHERE draft_id = ? LIMIT 1', draft.id,
       );
       if (priorApproval) throw new Error(`Draft #${draft.id} has already been approved and cannot be posted again.`);
+      if (draft.member_id != null && ['savings','loan_issued','loan_repayment','previous_loan_balance','fine','insurance'].includes(draft.category)) {
+        const otherImportApproval = await db.getFirstAsync<{ id: number }>(
+          `SELECT a.id
+           FROM historical_migration_approvals a
+           JOIN historical_migration_drafts pd ON pd.id = a.draft_id
+           WHERE a.group_id = ? AND pd.member_id = ? AND pd.category = ? AND pd.import_id <> ? LIMIT 1`,
+          groupId, draft.member_id, draft.category, importId,
+        );
+        if (otherImportApproval) {
+          throw new Error(`Draft #${draft.id}: this member already has an approved ${String(draft.category).replace(/_/g, ' ')} record from an earlier import. Correct the existing record instead of importing it again.`);
+        }
+      }
 
       if (memberRequired.has(draft.category)) {
         if (!draft.member_id) throw new Error(`Draft #${draft.id} requires a member.`);
@@ -12627,10 +12668,10 @@ export async function approveHistoricalMigrationImport(input: {
           // The member passbook records loan issued as a positive amount in the existing app convention.
           const passbookAmount = draft.category === 'loan_issued' ? amount : signedAmount;
           const passbookType = draft.category === 'fine'
-  ? 'fine'
-  : (draft.category === 'group_income' || draft.category === 'group_expense')
-    ? 'historical_group_transaction'
-    : transactionType;
+            ? 'fine'
+            : (draft.category === 'group_income' || draft.category === 'group_expense')
+              ? 'historical_group_transaction'
+              : transactionType;
           await addPassbookEntry(db, groupId, member.id, null, transactionId, passbookType, passbookAmount, reason, ledgerDate);
         }
         result.posted_transactions += 1;
