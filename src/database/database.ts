@@ -2733,7 +2733,7 @@ export async function recordHistoricalExtraEntry(groupId: number, input: Histori
   await db.withTransactionAsync(async () => {
     await ensureFinancialAccountsForGroup(db, groupId);
     const accountType: FinancialAccountType = input.entry_type === 'fine' ? 'fines' : input.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
-    const transactionType = input.entry_type === 'fine' ? 'fine' : input.entry_type === 'insurance' ? 'insurance_contribution' : 'external_loan_received';
+    const transactionType = input.entry_type === 'fine' ? 'fine_payment' : input.entry_type === 'insurance' ? 'insurance_contribution' : 'external_loan_received';
     const transaction = await db.runAsync(
       `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
       groupId, accountType, amount, input.entry_type === 'fine_payment' ? `Historical fine: ${input.fine_reason || 'other'}` : input.entry_type === 'insurance' ? 'Historical insurance contribution' : `External group loan from ${normalizeText(input.lender_name)}`,
@@ -12581,7 +12581,7 @@ export async function approveHistoricalMigrationImport(input: {
           case 'loan_issued': accountType = 'loan_fund'; transactionType = 'loan_issued'; signedAmount = -amount; break;
           case 'loan_repayment': accountType = 'loan_repayment'; transactionType = 'loan_repayment'; break;
           case 'insurance': accountType = 'insurance_fund'; transactionType = 'insurance_contribution'; break;
-          case 'fine': accountType = 'fine_payment'; transactionType = 'fine'; break;
+          case 'fine': accountType = 'fines'; transactionType = 'fine_payment'; break;
           case 'group_income': accountType = 'external_fund'; transactionType = 'external_fund'; break;
           case 'group_expense': accountType = 'expenditure_fund'; transactionType = 'expenditure'; signedAmount = -amount; break;
           default: throw new Error(`Unsupported financial category on draft #${draft.id}.`);
