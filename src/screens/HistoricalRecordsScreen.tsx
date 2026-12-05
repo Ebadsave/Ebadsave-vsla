@@ -180,11 +180,13 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
 
   // A historical balance is an outstanding asset snapshot, never a new cash outflow.
   const totalIncome = summary.savings + summary.fines;
-  const totalLoansOut = summary.loanDisbursements;
-  const outstandingLoanAssets = summary.loanBalances;
+  const totalLoansOut = summary.loanDisbursements; // Current Loan: money members still owe
+  const outstandingLoanAssets = summary.loanBalances; // Previous Loan
   const totalCashInBox = totalIncome + summary.externalLoans - totalLoansOut;
   const insuranceFund = summary.insurance;
-  const totalGroupAssets = totalCashInBox + outstandingLoanAssets + insuranceFund;
+  const totalPaid = Math.max(0, outstandingLoanAssets - totalLoansOut); // Paid = Previous Loan - Current Loan
+  // Group assets (estimate) = idle cash kept in the box + current loan owed by members.
+  const totalGroupAssets = totalCashInBox + totalLoansOut;
   const savingsAmount = amountValue(shareCount) * amountValue(shareValue);
 
   const filteredRecords = useMemo(() => {
@@ -345,12 +347,13 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         <View style={styles.totalLine}><Text style={styles.totalLabel}>🪙 Savings</Text><Text style={styles.totalValue}>{money(summary.savings)}</Text></View>
         <View style={styles.totalLine}><Text style={styles.totalLabel}>⚠️ Fines</Text><Text style={styles.totalValue}>{money(summary.fines)}</Text></View>
         <View style={styles.totalLine}><Text style={styles.totalLabel}>🏦 External Loans (IN)</Text><Text style={styles.totalValue}>{money(summary.externalLoans)}</Text></View>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#b91c1c'}]}>💸 Loans Issued (OUT)</Text><Text style={[styles.totalValue,{color:'#b91c1c'}]}>- {money(summary.loanDisbursements)}</Text></View>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#9a3412'}]}>🤲 Previous Outstanding Loan Balances (ASSETS)</Text><Text style={[styles.totalValue,{color:'#9a3412'}]}>{money(outstandingLoanAssets)}</Text></View>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#b91c1c'}]}>💸 Current Loan (OUT)</Text><Text style={[styles.totalValue,{color:'#b91c1c'}]}>- {money(summary.loanDisbursements)}</Text></View>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#9a3412'}]}>🤲 Previous Loan (ASSETS)</Text><Text style={[styles.totalValue,{color:'#9a3412'}]}>{money(outstandingLoanAssets)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>✅ Paid (Previous Loan − Current Loan)</Text><Text style={styles.totalValue}>{money(totalPaid)}</Text></View>
         <View style={styles.totalDivider}/>
         <Text style={styles.cashBoxLabel}>NET HISTORICAL CASH MOVEMENT (Loan Fund)</Text>
         <Text style={styles.cashBoxValue}>{money(totalCashInBox)}</Text>
-        <Text style={styles.help}>Formula: Savings + Fines + External Loans - Actual Loans Issued. Historical snapshots are not subtracted again.</Text>
+        <Text style={styles.help}>Formula: Savings + Fines + External Loans - Current Loan. Historical snapshots are not subtracted again.</Text>
         <View style={styles.totalDivider}/>
         <Text style={[styles.cashBoxLabel,{color:'#14532d'}]}>CASH IN BOX (ESTIMATE)</Text>
         <Text style={[styles.cashBoxValue,{color:'#166534'}]}>{money(totalCashInBox)}</Text>
@@ -359,8 +362,8 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#1d4ed8'}]}>🛡️ Insurance Fund (SEPARATE Social Fund)</Text><Text style={[styles.totalValue,{color:'#1d4ed8'}]}>{money(insuranceFund)}</Text></View>
         <Text style={styles.help}>Insurance is NOT added to loan fund. Kept separate for welfare.</Text>
         <View style={styles.totalDivider}/>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{fontWeight:'900'}]}>TOTAL GROUP ASSETS (ESTIMATE)</Text><Text style={[styles.totalValue,{fontWeight:'900'}]}>{money(totalGroupAssets)}</Text></View>
-        <Text style={styles.help}>Estimated cash + recorded outstanding loan snapshots + insurance. Avoid treating this as audited accounts.</Text>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{fontWeight:'900',color:'#b91c1c'}]}>TOTAL GROUP ASSETS (ESTIMATE)</Text><Text style={[styles.totalValue,{fontWeight:'900'}]}>{money(totalGroupAssets)}</Text></View>
+        <Text style={[styles.help,{color:'#b91c1c'}]}>Estimate = Cash in box (physical cash kept idle in the box, earning no profit) + Current Loan (money members still owe). Not audited accounts.</Text>
       </View>
 
       <Text style={styles.sectionTitle}>{editing ? '✏️ Edit entry' : '➕ Add historical entry'}</Text>
