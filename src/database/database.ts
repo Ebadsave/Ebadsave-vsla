@@ -2517,17 +2517,35 @@ export async function getHistoricalFinancialSummary(
       COALESCE(SUM(CASE WHEN entry_type = 'external_loan' THEN amount ELSE 0 END), 0) AS externalLoans
      FROM historical_extra_entries WHERE group_id = ? AND is_deleted = 0`, groupId,
   );
+  // Records confirmed through the Historical Ledger Migration approval flow.
+  // Fines and insurance are already in historical_extra_entries, so only
+  // savings, loans issued and repayments are added here.
+  const migrated = await db.getFirstAsync<{
+    records: number; savings: number; loanDisbursements: number; loanRepayments: number;
+  }>(
+    `SELECT COUNT(*) AS records,
+       COALESCE(SUM(CASE WHEN d.category = 'savings' THEN d.amount ELSE 0 END), 0) AS savings,
+       COALESCE(SUM(CASE WHEN d.category = 'loan_issued' THEN d.amount ELSE 0 END), 0) AS loanDisbursements,
+       COALESCE(SUM(CASE WHEN d.category = 'loan_repayment' THEN d.amount ELSE 0 END), 0) AS loanRepayments
+     FROM historical_migration_approvals a
+     JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+     LEFT JOIN financial_transactions ft ON ft.id = a.posted_transaction_id
+     WHERE a.group_id = ?
+       AND d.category IN ('savings', 'loan_issued', 'loan_repayment')
+       AND (a.posted_transaction_id IS NULL OR ft.reversed = 0)`,
+    groupId,
+  );
   return {
-    records: Number(row?.records ?? 0) + Number(extras?.records ?? 0),
-    savings: Number(row?.savings ?? 0),
-    loanDisbursements: Number(row?.loanDisbursements ?? 0),
-    loanRepayments: Number(row?.loanRepayments ?? 0),
+    records: Number(row?.records ?? 0) + Number(extras?.records ?? 0) + Number(migrated?.records ?? 0),
+    savings: Number(row?.savings ?? 0) + Number(migrated?.savings ?? 0),
+    loanDisbursements: Number(row?.loanDisbursements ?? 0) + Number(migrated?.loanDisbursements ?? 0),
+    loanRepayments: Number(row?.loanRepayments ?? 0) + Number(migrated?.loanRepayments ?? 0),
     recordedHistoricalInterest: Number(row?.recordedHistoricalInterest ?? 0),
     fines: Number(extras?.fines ?? 0),
     insurance: Number(extras?.insurance ?? 0),
     externalLoans: Number(extras?.externalLoans ?? 0),
   };
-}
+  }
 
 export async function canManageHistoricalEntries(groupId: number, memberId: number): Promise<boolean> {
   try { await requireHistoricalChairperson(groupId, memberId); return true; } catch { return false; }
