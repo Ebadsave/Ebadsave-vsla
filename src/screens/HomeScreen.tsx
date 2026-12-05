@@ -1,8 +1,3 @@
-useFocusEffect(
-  React.useCallback(() => {
-    loadHome(groupId);
-  }, [groupId])
-);
 import React, { useCallback, useState } from 'react';
 import {
   Alert,
