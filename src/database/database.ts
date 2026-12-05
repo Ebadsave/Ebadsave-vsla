@@ -2199,7 +2199,13 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'historical_transaction_imports', 'is_deleted', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_at', 'TEXT');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_by_member_id', 'INTEGER');
-
+  await db.runAsync(
+    `UPDATE financial_transactions SET transaction_type = 'fine_payment'
+     WHERE account_type = 'fines' AND transaction_type = 'fine'
+       AND id IN (SELECT transaction_id FROM historical_extra_entries
+                  WHERE entry_type = 'fine' AND transaction_id IS NOT NULL)`,
+  );
+  
   await ensureFinancialAccountsForAllGroups(db);
 
   const groups =
@@ -2730,7 +2736,7 @@ export async function recordHistoricalExtraEntry(groupId: number, input: Histori
     const transactionType = input.entry_type === 'fine' ? 'fine' : input.entry_type === 'insurance' ? 'insurance_contribution' : 'external_loan_received';
     const transaction = await db.runAsync(
       `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
-      groupId, accountType, amount, input.entry_type === 'fine' ? `Historical fine: ${input.fine_reason || 'other'}` : input.entry_type === 'insurance' ? 'Historical insurance contribution' : `External group loan from ${normalizeText(input.lender_name)}`,
+      groupId, accountType, amount, input.entry_type === 'fine_payment' ? `Historical fine: ${input.fine_reason || 'other'}` : input.entry_type === 'insurance' ? 'Historical insurance contribution' : `External group loan from ${normalizeText(input.lender_name)}`,
       input.member_id ?? null, transactionType, `${date}T12:00:00.000Z`,
     );
     await db.runAsync('UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?', amount, timestamp, groupId, accountType);
@@ -12575,7 +12581,7 @@ export async function approveHistoricalMigrationImport(input: {
           case 'loan_issued': accountType = 'loan_fund'; transactionType = 'loan_issued'; signedAmount = -amount; break;
           case 'loan_repayment': accountType = 'loan_repayment'; transactionType = 'loan_repayment'; break;
           case 'insurance': accountType = 'insurance_fund'; transactionType = 'insurance_contribution'; break;
-          case 'fine': accountType = 'fines'; transactionType = 'fine'; break;
+          case 'fine': accountType = 'fine_payment'; transactionType = 'fine'; break;
           case 'group_income': accountType = 'external_fund'; transactionType = 'external_fund'; break;
           case 'group_expense': accountType = 'expenditure_fund'; transactionType = 'expenditure'; signedAmount = -amount; break;
           default: throw new Error(`Unsupported financial category on draft #${draft.id}.`);
@@ -12602,7 +12608,11 @@ export async function approveHistoricalMigrationImport(input: {
         if (member) {
           // The member passbook records loan issued as a positive amount in the existing app convention.
           const passbookAmount = draft.category === 'loan_issued' ? amount : signedAmount;
-          const passbookType = draft.category === 'group_income' || draft.category === 'group_expense' ? 'historical_group_transaction' : transactionType;
+          const passbookType = draft.category === 'fine'
+  ? 'fine'
+  : (draft.category === 'group_income' || draft.category === 'group_expense')
+    ? 'historical_group_transaction'
+    : transactionType;
           await addPassbookEntry(db, groupId, member.id, null, transactionId, passbookType, passbookAmount, reason, ledgerDate);
         }
         result.posted_transactions += 1;
