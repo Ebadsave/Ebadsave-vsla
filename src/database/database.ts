@@ -2489,81 +2489,154 @@ export type HistoricalFinancialSummary = {
   fines: number;
   insurance: number;
   externalLoans: number;
+  /** Previous Loan total, taken from the checklist (latest intake only). */
+  loanBalances?: number;
 };
+
+export type HistoricalChecklistTotals = {
+  members: number; records: number; savings: number; previousLoan: number;
+  currentLoan: number; paid: number; fines: number; insurance: number;
+};
+
+/**
+ * The totals of "Check All Records - Latest Intake Only". This is the single
+ * source of truth for Imported History: the same members, the same drafts and
+ * the same "latest import per member and category" rule as the checklist.
+ */
+export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
+  const members = await getMembersByGroupId(groupId);
+  const imports = await getHistoricalMigrationImports(groupId);
+  let drafts: HistoricalMigrationDraft[] = [];
+  for (const imp of imports) {
+    drafts = drafts.concat(await getHistoricalMigrationDrafts(imp.id, groupId));
+  }
+  const toAmount = (v: unknown) => {
+    const n = Number(String(v === null || v === undefined ? 0 : v).replace(/,/g, ''));
+    return Number.isNaN(n) ? 0 : n;
+  };
+  const importIdOf = (d: any) => Number(d.import_id || d.importId || 0);
+  const latestAmount = (memberId: number, category: string) => {
+    const list = drafts.filter((d: any) => d.member_id === memberId && d.category === category);
+    if (list.length === 0) return 0;
+    let latestImportId = 0;
+    for (const d of list) { const id = importIdOf(d); if (id > latestImportId) latestImportId = id; }
+    let total = 0;
+    for (const d of list) { if (importIdOf(d) === latestImportId) total += toAmount((d as any).amount); }
+    return total;
+  };
+  let savings = 0; let previousLoan = 0; let currentLoan = 0; let fines = 0; let insurance = 0;
+  for (const m of members) {
+    savings += latestAmount(m.id, 'savings');
+    previousLoan += latestAmount(m.id, 'previous_loan_balance');
+    currentLoan += latestAmount(m.id, 'loan_issued');
+    fines += latestAmount(m.id, 'fine');
+    insurance += latestAmount(m.id, 'insurance');
+  }
+  const paid = Math.max(0, previousLoan - currentLoan);
+  return { members: members.length, records: drafts.length, savings, previousLoan, currentLoan, paid, fines, insurance };
+}
 
 export async function getHistoricalFinancialSummary(
   groupId: number,
 ): Promise<HistoricalFinancialSummary> {
   const db = await getDatabase();
-
-  // Legacy rows are counted only for members that have NO confirmed record of
-  // the same kind in the new migration flow, so nothing is counted twice.
-  const row = await db.getFirstAsync<{
-    records: number;
-    savings: number;
-    loanDisbursements: number;
-    loanRepayments: number;
-    recordedHistoricalInterest: number;
-  }>(
-    `SELECT COUNT(*) AS records,
-       COALESCE(SUM(CASE WHEN h.historical_type = 'savings' THEN h.amount ELSE 0 END), 0) AS savings,
-       COALESCE(SUM(CASE WHEN h.historical_type = 'loan_disbursement' THEN h.amount ELSE 0 END), 0) AS loanDisbursements,
-       COALESCE(SUM(CASE WHEN h.historical_type = 'loan_repayment' THEN h.amount ELSE 0 END), 0) AS loanRepayments,
-       COALESCE(SUM(CASE WHEN h.historical_type = 'loan_disbursement' THEN h.historical_interest ELSE 0 END), 0) AS recordedHistoricalInterest
-     FROM historical_transaction_imports h
-     WHERE h.group_id = ? AND COALESCE(h.is_deleted, 0) = 0
-       AND NOT EXISTS (
-         SELECT 1 FROM historical_migration_approvals a
-         JOIN historical_migration_drafts d ON d.id = a.draft_id
-         WHERE a.group_id = h.group_id AND d.member_id = h.member_id
-           AND d.category = CASE h.historical_type WHEN 'loan_disbursement' THEN 'loan_issued' ELSE h.historical_type END
-       )`,
-    groupId,
-  );
-  const extras = await db.getFirstAsync<{ records: number; fines: number; insurance: number; externalLoans: number }>(
-    `SELECT COUNT(*) AS records,
-      COALESCE(SUM(CASE WHEN entry_type = 'fine' THEN amount ELSE 0 END), 0) AS fines,
-      COALESCE(SUM(CASE WHEN entry_type = 'insurance' THEN amount ELSE 0 END), 0) AS insurance,
-      COALESCE(SUM(CASE WHEN entry_type = 'external_loan' THEN amount ELSE 0 END), 0) AS externalLoans
+  const checklist = await getHistoricalChecklistTotals(groupId);
+  const extras = await db.getFirstAsync<{ externalLoans: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN entry_type = 'external_loan' THEN amount ELSE 0 END), 0) AS externalLoans
      FROM historical_extra_entries WHERE group_id = ? AND is_deleted = 0`, groupId,
   );
-
-  // Confirmed migration records: LATEST IMPORT PER MEMBER AND CATEGORY only,
-  // exactly like "Check All Records - Latest Intake Only". A member imported
-  // twice is therefore counted once, never summed across imports.
-  const migrated = await db.getAllAsync<{ category: string; records: number; total: number }>(
-    `WITH approved AS (
-       SELECT d.member_id, d.category, d.import_id, d.amount
-       FROM historical_migration_approvals a
-       JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
-       LEFT JOIN financial_transactions ft ON ft.id = a.posted_transaction_id
-       WHERE a.group_id = ?
-         AND d.member_id IS NOT NULL
-         AND d.category IN ('savings', 'loan_issued', 'loan_repayment')
-         AND (a.posted_transaction_id IS NULL OR ft.reversed = 0)
-     ), latest AS (
-       SELECT member_id, category, MAX(import_id) AS import_id
-       FROM approved GROUP BY member_id, category
-     )
-     SELECT ap.category AS category, COUNT(*) AS records, COALESCE(SUM(ap.amount), 0) AS total
-     FROM approved ap
-     JOIN latest l ON l.member_id = ap.member_id AND l.category = ap.category AND l.import_id = ap.import_id
-     GROUP BY ap.category`,
-    groupId,
-  );
-  const migratedBy = (category: string) => migrated.find((m) => m.category === category);
-
   return {
-    records: Number(row?.records ?? 0) + Number(extras?.records ?? 0)
-      + migrated.reduce((sum, m) => sum + Number(m.records || 0), 0),
-    savings: Number(row?.savings ?? 0) + Number(migratedBy('savings')?.total ?? 0),
-    loanDisbursements: Number(row?.loanDisbursements ?? 0) + Number(migratedBy('loan_issued')?.total ?? 0),
-    loanRepayments: Number(row?.loanRepayments ?? 0) + Number(migratedBy('loan_repayment')?.total ?? 0),
-    recordedHistoricalInterest: Number(row?.recordedHistoricalInterest ?? 0),
-    fines: Number(extras?.fines ?? 0),
-    insurance: Number(extras?.insurance ?? 0),
+    records: checklist.records,
+    savings: checklist.savings,
+    loanDisbursements: checklist.currentLoan,
+    loanRepayments: 0,
+    recordedHistoricalInterest: 0,
+    fines: checklist.fines,
+    insurance: checklist.insurance,
     externalLoans: Number(extras?.externalLoans ?? 0),
+    loanBalances: checklist.previousLoan,
   };
+}
+
+export type HistoricalOutsideChecklist = {
+  legacy: Array<{ id: number; transaction_id: number; member_id: number; member_name: string; historical_type: string; amount: number; transaction_date: string }>;
+  extras: Array<{ id: number; member_name: string; entry_type: string; amount: number; transaction_date: string }>;
+  snapshots: Array<{ id: number; member_name: string; balance: number; transaction_date: string }>;
+};
+
+/** Entries that are in the books but are NOT part of the checklist (manual or old-system entries). */
+export async function getHistoricalOutsideChecklist(groupId: number): Promise<HistoricalOutsideChecklist> {
+  const db = await getDatabase();
+  const legacy = await db.getAllAsync<HistoricalOutsideChecklist['legacy'][number]>(
+    `SELECT h.id, h.transaction_id, h.member_id, COALESCE(m.full_name, '') AS member_name,
+            h.historical_type, h.amount, h.transaction_date
+     FROM historical_transaction_imports h
+     LEFT JOIN members m ON m.id = h.member_id
+     WHERE h.group_id = ? AND COALESCE(h.is_deleted, 0) = 0
+     ORDER BY h.transaction_date, h.id`, groupId,
+  );
+  const extras = await db.getAllAsync<HistoricalOutsideChecklist['extras'][number]>(
+    `SELECT e.id, COALESCE(m.full_name, '') AS member_name, e.entry_type, e.amount, e.transaction_date
+     FROM historical_extra_entries e
+     LEFT JOIN members m ON m.id = e.member_id
+     WHERE e.group_id = ? AND e.is_deleted = 0 AND e.entry_type IN ('fine', 'insurance')
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         WHERE a.group_id = e.group_id AND a.posted_transaction_id = e.transaction_id)
+     ORDER BY e.transaction_date, e.id`, groupId,
+  );
+  const snapshots = await db.getAllAsync<HistoricalOutsideChecklist['snapshots'][number]>(
+    `SELECT h.id, COALESCE(m.full_name, '') AS member_name, h.balance, h.transaction_date
+     FROM historical_member_loan_balances h
+     LEFT JOIN members m ON m.id = h.member_id
+     WHERE h.group_id = ? AND h.is_deleted = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         WHERE a.group_id = h.group_id AND a.posted_loan_balance_id = h.id)
+     ORDER BY h.transaction_date, h.id`, groupId,
+  );
+  return { legacy, extras, snapshots };
+}
+
+/**
+ * Removes (marks deleted and reverses in the ledger, nothing is erased) every
+ * entry that is not in the checklist, so the books follow Check All Records.
+ * Safe to run again: already removed entries are skipped.
+ */
+export async function removeHistoricalEntriesOutsideChecklist(
+  groupId: number, chairpersonMemberId: number,
+): Promise<{ legacy: number; extras: number; snapshots: number }> {
+  await requireHistoricalChairperson(groupId, chairpersonMemberId);
+  const outside = await getHistoricalOutsideChecklist(groupId);
+  const db = await getDatabase();
+  let legacyCount = 0; let extraCount = 0; let snapshotCount = 0;
+
+  for (const row of outside.legacy) {
+    const timestamp = now();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        `UPDATE historical_transaction_imports SET is_deleted = 1, edited_at = ?, edited_by_member_id = ?
+         WHERE id = ? AND group_id = ? AND COALESCE(is_deleted, 0) = 0`,
+        timestamp, chairpersonMemberId, row.id, groupId,
+      );
+      await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ? AND group_id = ?', row.transaction_id, groupId);
+      await db.runAsync(
+        'UPDATE member_passbook_records SET amount = 0, description = ? WHERE transaction_id = ? AND group_id = ?',
+        `REMOVED on ${timestamp.slice(0, 10)}: not in Check All Records`, row.transaction_id, groupId,
+      );
+      await rebuildHistoricalPassbookBalance(db, groupId, Number(row.member_id));
+    });
+    legacyCount += 1;
+  }
+  for (const row of outside.extras) {
+    await softDeleteHistoricalEntry(groupId, 'extra', row.id, chairpersonMemberId);
+    extraCount += 1;
+  }
+  for (const row of outside.snapshots) {
+    await softDeleteHistoricalLoanBalanceEntry(groupId, row.id, chairpersonMemberId);
+    snapshotCount += 1;
+  }
+  return { legacy: legacyCount, extras: extraCount, snapshots: snapshotCount };
 }
 
 export async function canManageHistoricalEntries(groupId: number, memberId: number): Promise<boolean> {
