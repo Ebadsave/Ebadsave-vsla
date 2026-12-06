@@ -20,7 +20,7 @@ import {
   listCloudGroupBackups,
   signInCloudflareBackupAdmin,
   uploadGroupDatabaseBackupToCloud,
-} from '../database/backup';
+} from './backup';
 import { getCloudflareSessionGroupId } from '../services/cloudflareApi';
 
 function fourDigitGroupNumber(
