@@ -17,13 +17,11 @@ import { getAllGroups, type GroupRecord } from '../database/database';
 import {
   formatFileSize,
   saveAutomaticCloudBackupPassphrase,
-} from '../database/backup';
-import { getCloudflareSessionGroupId } from '../services/cloudflareApi';
-import {
   listCloudGroupBackups,
   signInCloudflareBackupAdmin,
   uploadGroupDatabaseBackupToCloud,
-} from '../database/'backup';
+} from '../database/backup';
+import { getCloudflareSessionGroupId } from '../services/cloudflareApi';
 
 function fourDigitGroupNumber(
   value: string | number | null | undefined,
