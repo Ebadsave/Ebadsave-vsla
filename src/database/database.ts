@@ -1921,6 +1921,30 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_due_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'book_entry_date', 'TEXT');
 
+  // Fast "latest intake per member and category" lookups for Check All Records / Home.
+  // Other incomes, box counts and expenditures that are NOT in the old book are entered
+  // by hand here (never calculated from savings or loans).
+  await db.execAsync(`
+    CREATE INDEX IF NOT EXISTS idx_hist_drafts_latest
+      ON historical_migration_drafts(group_id, member_id, category, import_id);
+
+    CREATE TABLE IF NOT EXISTS manual_fund_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      category TEXT NOT NULL CHECK (category IN ('other_income','cash_in_box_count','used_box','expenditure')),
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      created_by_member_id INTEGER,
+      meeting_id INTEGER,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (group_id) REFERENCES groups(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_manual_fund_entries_group
+      ON manual_fund_entries(group_id, category, is_deleted, id);
+  `);
+
   /* ==========================================================
      EXISTING DATABASE MIGRATIONS
      ========================================================== */
@@ -2504,36 +2528,139 @@ export type HistoricalChecklistTotals = {
  * the same "latest import per member and category" rule as the checklist.
  */
 export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
-  const members = await getMembersByGroupId(groupId);
-  const imports = await getHistoricalMigrationImports(groupId);
-  let drafts: HistoricalMigrationDraft[] = [];
-  for (const imp of imports) {
-    drafts = drafts.concat(await getHistoricalMigrationDrafts(imp.id, groupId));
-  }
-  const toAmount = (v: unknown) => {
-    const n = Number(String(v === null || v === undefined ? 0 : v).replace(/,/g, ''));
-    return Number.isNaN(n) ? 0 : n;
-  };
-  const importIdOf = (d: any) => Number(d.import_id || d.importId || 0);
-  const latestAmount = (memberId: number, category: string) => {
-    const list = drafts.filter((d: any) => d.member_id === memberId && d.category === category);
-    if (list.length === 0) return 0;
-    let latestImportId = 0;
-    for (const d of list) { const id = importIdOf(d); if (id > latestImportId) latestImportId = id; }
-    let total = 0;
-    for (const d of list) { if (importIdOf(d) === latestImportId) total += toAmount((d as any).amount); }
-    return total;
-  };
-  let savings = 0; let previousLoan = 0; let currentLoan = 0; let fines = 0; let insurance = 0;
-  for (const m of members) {
-    savings += latestAmount(m.id, 'savings');
-    previousLoan += latestAmount(m.id, 'previous_loan_balance');
-    currentLoan += latestAmount(m.id, 'loan_issued');
-    fines += latestAmount(m.id, 'fine');
-    insurance += latestAmount(m.id, 'insurance');
-  }
+  const db = await getDatabase();
+
+  // ONE query: for every active member and category, take only the drafts of that
+  // member's LATEST import (same rule as before), then add them up per category.
+  const rows = await db.getAllAsync<{ category: string; total: number }>(
+    `WITH latest AS (
+       SELECT member_id, category, MAX(import_id) AS import_id
+       FROM historical_migration_drafts
+       WHERE group_id = ? AND member_id IS NOT NULL
+         AND category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
+       GROUP BY member_id, category
+     )
+     SELECT d.category AS category, COALESCE(SUM(d.amount), 0) AS total
+     FROM historical_migration_drafts d
+     JOIN latest l
+       ON l.member_id = d.member_id AND l.category = d.category AND l.import_id = d.import_id
+     JOIN members m
+       ON m.id = d.member_id AND m.group_id = ? AND m.status = 'active'
+     WHERE d.group_id = ?
+     GROUP BY d.category`,
+    groupId, groupId, groupId,
+  );
+  const memberRow = await db.getFirstAsync<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM members WHERE group_id = ? AND status = 'active'`, groupId,
+  );
+  const recordRow = await db.getFirstAsync<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM historical_migration_drafts WHERE group_id = ?`, groupId,
+  );
+
+  const by: Record<string, number> = {};
+  for (const r of rows) by[r.category] = Number(r.total) || 0;
+  const savings = by.savings ?? 0;
+  const previousLoan = by.previous_loan_balance ?? 0;
+  const currentLoan = by.loan_issued ?? 0;
+  const fines = by.fine ?? 0;
+  const insurance = by.insurance ?? 0;
+  // Total Paid is always CALCULATED: Previous Loan minus Current Loan.
   const paid = Math.max(0, previousLoan - currentLoan);
-  return { members: members.length, records: drafts.length, savings, previousLoan, currentLoan, paid, fines, insurance };
+  return {
+    members: Number(memberRow?.c) || 0,
+    records: Number(recordRow?.c) || 0,
+    savings, previousLoan, currentLoan, paid, fines, insurance,
+  };
+}
+
+/** Name used in the project brief. Same function, same numbers, everywhere. */
+export const getHistoricalGroupTotals = getHistoricalChecklistTotals;
+
+/* ============================================================
+   MANUAL FUND ENTRIES (other incomes / box count / expenditure)
+   ============================================================ */
+
+export type ManualFundCategory = 'other_income' | 'cash_in_box_count' | 'used_box' | 'expenditure';
+
+export type ManualFundEntry = {
+  id: number; group_id: number; title: string; amount: number;
+  category: ManualFundCategory; note: string; created_at: string;
+  created_by_member_id: number | null; meeting_id: number | null; is_deleted: number;
+};
+
+export async function addManualFundEntry(input: {
+  group_id: number; title: string; amount: number; category: ManualFundCategory;
+  note?: string; created_by_member_id?: number | null; meeting_id?: number | null;
+}): Promise<number> {
+  const amount = Number(input.amount);
+  const title = String(input.title ?? '').trim();
+  if (!title) throw new Error('Enter a title for this entry.');
+  if (!Number.isFinite(amount) || amount < 0) throw new Error('Enter a valid amount.');
+  const db = await getDatabase();
+  const res = await db.runAsync(
+    `INSERT INTO manual_fund_entries (group_id, title, amount, category, note, created_at, created_by_member_id, meeting_id, is_deleted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+    input.group_id, title, amount, input.category, String(input.note ?? '').trim(), now(),
+    input.created_by_member_id ?? null, input.meeting_id ?? null,
+  );
+  return Number(res.lastInsertRowId);
+}
+
+export async function getManualFundEntries(groupId: number): Promise<ManualFundEntry[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<ManualFundEntry>(
+    `SELECT * FROM manual_fund_entries WHERE group_id = ? AND is_deleted = 0 ORDER BY id DESC`, groupId,
+  );
+}
+
+export async function deleteManualFundEntry(groupId: number, id: number): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(`UPDATE manual_fund_entries SET is_deleted = 1 WHERE id = ? AND group_id = ?`, id, groupId);
+}
+
+export type FundBreakdown = {
+  loanFundPending: boolean;       // true until a box cash count has been entered
+  cashInBox: number | null;       // latest cash_in_box_count (a new count REPLACES the old one)
+  otherIncome: number;
+  expenditure: number;
+  usedBox: number;                // shown for information, NOT part of the formula
+  loanFund: number | null;        // (cashInBox + otherIncome) - expenditure, null while pending
+  currentLoan: number;
+  insuranceFund: number;
+  finesFund: number;
+  fundBalance: number | null;     // null while pending
+};
+
+export async function getFundBreakdown(
+  groupId: number,
+  hist: HistoricalChecklistTotals,
+): Promise<FundBreakdown> {
+  const db = await getDatabase();
+  const sums = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT category, COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category IN ('other_income','expenditure','used_box')
+     GROUP BY category`, groupId,
+  );
+  const latestCount = await db.getFirstAsync<{ amount: number }>(
+    `SELECT amount FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category = 'cash_in_box_count'
+     ORDER BY id DESC LIMIT 1`, groupId,
+  );
+  const by: Record<string, number> = {};
+  for (const r of sums) by[r.category] = Number(r.total) || 0;
+  const otherIncome = by.other_income ?? 0;
+  const expenditure = by.expenditure ?? 0;
+  const usedBox = by.used_box ?? 0;
+  const cashInBox = latestCount ? Number(latestCount.amount) || 0 : null;
+  const pending = cashInBox === null;
+  const loanFund = pending ? null : cashInBox + otherIncome - expenditure;
+  // Expenditure is already deducted inside Loan Fund, so it is NOT subtracted again here.
+  const fundBalance = loanFund === null ? null : loanFund + hist.currentLoan + hist.insurance + hist.fines;
+  return {
+    loanFundPending: pending, cashInBox, otherIncome, expenditure, usedBox, loanFund,
+    currentLoan: hist.currentLoan, insuranceFund: hist.insurance, finesFund: hist.fines, fundBalance,
+  };
 }
 
 export async function getHistoricalFinancialSummary(
@@ -5862,6 +5989,13 @@ export type HomeDashboardSummary = FinancialSummary & {
   currency: string;
   openMeetingId: number | null;
   lastClosedMeetingId: number | null;
+  // Old-book (historical) figures, from the same function Check All Records uses.
+  historical: HistoricalChecklistTotals;
+  totalPaid: number;
+  // true = Home is showing the confirmed old-book totals (no meeting has sat yet).
+  baselineMode: boolean;
+  loanFundPending: boolean;
+  fundBreakdown: FundBreakdown | null;
 };
 
 export async function getHomeDashboardSummary(
@@ -5896,7 +6030,19 @@ export async function getHomeDashboardSummary(
   const outstandingFines = Math.max(0, Number(fineTotals?.assessed ?? 0) - Number(fineTotals?.paid ?? 0));
   const open = await getOpenMeeting(groupId);
   const closed = await getLastConcludedMeeting(groupId);
-  return {
+
+  // Old-book totals come from the SAME function as Check All Records.
+  const historical = await getHistoricalChecklistTotals(groupId);
+  const approvedRow = await db.getFirstAsync<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM historical_migration_approvals WHERE group_id = ?', groupId,
+  );
+  const meetingRow = await db.getFirstAsync<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?', groupId,
+  );
+  // Until the first meeting sits, Home must agree with the confirmed old book.
+  const baselineMode = Number(approvedRow?.c) > 0 && Number(meetingRow?.c) === 0;
+
+  const base = {
     ...financial,
     // Fund Balance is the cash currently available in the box plus the
     // outstanding amount members still owe. Expenditure is reported separately.
@@ -5907,6 +6053,27 @@ export async function getHomeDashboardSummary(
     currency: group.currency || 'UGX',
     openMeetingId: open?.id ?? null,
     lastClosedMeetingId: closed?.id ?? null,
+    historical,
+    totalPaid: historical.paid,
+    baselineMode: false,
+    loanFundPending: false,
+    fundBreakdown: null as FundBreakdown | null,
+  };
+  if (!baselineMode) return base;
+
+  const breakdown = await getFundBreakdown(groupId, historical);
+  return {
+    ...base,
+    savings: historical.savings,
+    loansOut: historical.currentLoan,
+    insuranceFund: historical.insurance,
+    fines: historical.fines,
+    expenditureFund: -breakdown.expenditure,
+    loanFund: breakdown.loanFund ?? 0,
+    fundBalance: breakdown.fundBalance ?? 0,
+    baselineMode: true,
+    loanFundPending: breakdown.loanFundPending,
+    fundBreakdown: breakdown,
   };
 }
 
