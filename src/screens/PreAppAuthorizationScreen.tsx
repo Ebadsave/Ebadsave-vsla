@@ -68,7 +68,7 @@ function getAuthText() {
   const language = typeof i18n.language === 'string' ? i18n.language : 'en';
   const code = language.split('-')[0] as keyof typeof AUTH_TEXT;
   return AUTH_TEXT[code] ?? AUTH_TEXT.en;
-    }
+}
 
 export default function PreAppAuthorizationScreen({ navigation }: Props) {
   const [groups, setGroups] = useState<GroupRecord[]>([]);
@@ -84,7 +84,6 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [recoveryCredential, setRecoveryCredential] = useState('');
-  const [serverVerifying, setServerVerifying] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -188,7 +187,7 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
     const authorizedGroupId = selectedGroup.id;
     setWorking(true);
     try {
-      // 1. Local SQLite check (keeps offline UX)
+      // 1. Local SQLite check - this is the ONLY check now. No Back4App, no server.
       const nextProgress = await authorizeMemberForAppAccess(
         sessionId,
         selectedMember.id,
@@ -203,89 +202,32 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
       setSelectedMember(null);
 
       if (nextProgress.authorized) {
-        const credential = recoveryCredential.trim();
-
-        // Existing-phone flow: all three members have already been verified
-        // against this phone's registered SQLite records. A cloud recovery
-        // credential is only needed when the user explicitly runs the
-        // cloud restore/recovery verification flow on a replacement phone.
-        if (!credential) {
-          try {
-            await AsyncStorage.setItem(
-              '@ebadsave/activeGroupId',
-              String(authorizedGroupId),
-            );
-            // Do not leave a stale server-verification result from a prior group.
-            await AsyncStorage.removeItem('@ebadsave/serverVerified');
-          } catch (storageError) {
-            console.warn(
-              'Could not persist the authorized group selection:',
-              storageError,
-            );
-          }
-
-          Alert.alert(
-            getAuthText().authSuccess,
-            `${getAuthText().authSuccessMessage}\n\nThis phone already has the registered group data, so the group recovery credential was not required.`,
-            [{
-              text: getAuthText().continue,
-              onPress: () => navigation.reset({ index: 0, routes: [{ name: 'Home' }] }),
-            }],
-            { cancelable: false },
-          );
-          return;
-        }
-
-        // If a credential is supplied, use the existing server verification path.
-        setServerVerifying(true);
+        // SQLite is the source of truth. All 3 members already verified
+        // against this phone's SQLite records. Recovery credential is
+        // ignored - it is not sent to any server.
         try {
-          const serverResult = await runBack4AppCloudFunction<{
-            verified?: boolean;
-            verifiedMembers: Array<{ fullName?: string }>;
-          }>('verifyThreeMembersAndRestore', {
-            groupNumber: selectedGroup.group_number,
-            recoveryCredential: credential,
-            authorizations: nextDetails.map((d) => ({
-              memberNumber: d.memberNumber,
-              passcode: d.passcode,
-            })),
-          });
-
-          if (!serverResult?.verified) {
-            throw new Error('Server did not verify identities');
-          }
-
-          try {
-            await AsyncStorage.setItem('@ebadsave/activeGroupId', String(authorizedGroupId));
-            await AsyncStorage.setItem('@ebadsave/serverVerified', JSON.stringify(serverResult.verifiedMembers));
-          } catch (storageError) {
-            console.warn('Could not persist the authorized group selection:', storageError);
-          }
-
-          Alert.alert(
-            getAuthText().authSuccess,
-            `${getAuthText().authSuccessMessage}\n\nServer verified: ${serverResult.verifiedMembers.map((m: any) => m.fullName).join(', ')}`,
-            [{
-              text: getAuthText().continue,
-              onPress: () => navigation.reset({ index: 0, routes: [{ name: 'Home' }] }),
-            }],
-            { cancelable: false },
+          await AsyncStorage.setItem(
+            '@ebadsave/activeGroupId',
+            String(authorizedGroupId),
           );
-          return;
-        } catch (serverError: any) {
-          // Keep the server-verified path strict when a recovery credential was supplied.
-          Alert.alert(
-            getAuthText().serverFailed,
-            getErrorMessage(serverError) + '\n\nServer verification failed. Please check the recovery credential and your connection, then try again.',
+          await AsyncStorage.removeItem('@ebadsave/serverVerified');
+        } catch (storageError) {
+          console.warn(
+            'Could not persist the authorized group selection:',
+            storageError,
           );
-          setAuthorizedMemberIds([]);
-          setAuthorizedDetails([]);
-          setStepIndex(0);
-          setProgress({ sessionId, groupId: selectedGroup.id, executiveCount: 0, ordinaryCount: 0, totalCount: 0, authorized: false });
-          return;
-        } finally {
-          setServerVerifying(false);
         }
+
+        Alert.alert(
+          getAuthText().authSuccess,
+          `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. No server verification needed.`,
+          [{
+            text: getAuthText().continue,
+            onPress: () => navigation.reset({ index: 0, routes: [{ name: 'Home' }] }),
+          }],
+          { cancelable: false },
+        );
+        return;
       }
 
       setStepIndex((previous) => previous + 1);
@@ -445,21 +387,19 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
             <Text style={styles.successText}>{getAuthText().allAuthorized}</Text>
           )}
 
-          {/* Always-visible Next action: validates the selected member and PIN,
-              then advances to the next authorization step. */}
           {currentStep && (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Next: verify selected member passcode"
               onPress={() => void submitPasscode()}
-              disabled={working || serverVerifying}
+              disabled={working}
               style={({ pressed }) => [
                 styles.primaryButton,
-                (working || serverVerifying) && styles.disabledButton,
+                working && styles.disabledButton,
                 pressed && !working && styles.pressed,
               ]}
             >
-              {working || serverVerifying ? (
+              {working ? (
                 <ActivityIndicator color="#fff" />
               ) : (
                 <Text style={styles.primaryButtonText}>
@@ -477,7 +417,6 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error) {
-    // Parse errors have message in error.message
     return error.message;
   }
   if (typeof error === 'object' && error !== null && 'message' in error) {
