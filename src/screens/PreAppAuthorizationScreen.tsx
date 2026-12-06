@@ -187,7 +187,7 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
     const authorizedGroupId = selectedGroup.id;
     setWorking(true);
     try {
-      // 1. Local SQLite check - this is the ONLY check now. No Back4App, no server.
+      // 1. SQLite check - the ONLY authority for passcodes. No Back4App.
       const nextProgress = await authorizeMemberForAppAccess(
         sessionId,
         selectedMember.id,
@@ -202,15 +202,28 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
       setSelectedMember(null);
 
       if (nextProgress.authorized) {
-        // SQLite is the source of truth. All 3 members already verified
-        // against this phone's SQLite records. Recovery credential is
-        // ignored - it is not sent to any server.
+        // 2. Cloudflare recovery credential - RESTORED, but NOT sent to Back4App.
+        // Your Cloudflare backup lives in BackupRestore / CloudBackupScreen.
+        // Here we SAVE the credential so that Cloudflare restore can use it
+        // to decrypt the backup on a replacement phone.
+        // We do NOT call any server to verify it here, because your
+        // Cloudflare worker has no verifyThreeMembers endpoint - the
+        // backup itself is the verification when you restore it.
+        const credential = recoveryCredential.trim();
         try {
           await AsyncStorage.setItem(
             '@ebadsave/activeGroupId',
             String(authorizedGroupId),
           );
           await AsyncStorage.removeItem('@ebadsave/serverVerified');
+          if (credential) {
+            await AsyncStorage.setItem(
+              '@ebadsave/cloudflareRecoveryCredential',
+              credential,
+            );
+          } else {
+            await AsyncStorage.removeItem('@ebadsave/cloudflareRecoveryCredential');
+          }
         } catch (storageError) {
           console.warn(
             'Could not persist the authorized group selection:',
@@ -220,7 +233,9 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
 
         Alert.alert(
           getAuthText().authSuccess,
-          `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. No server verification needed.`,
+          credential
+            ? `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. Your Cloudflare recovery credential has been saved for cloud restore on a replacement phone.`
+            : `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. No Cloudflare recovery credential was needed on this phone.`,
           [{
             text: getAuthText().continue,
             onPress: () => navigation.reset({ index: 0, routes: [{ name: 'Home' }] }),
