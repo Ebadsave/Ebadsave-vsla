@@ -2,7 +2,6 @@
  * Google Drive backup and restore service for Ebadsave VSLA.
  *
  * This module is intentionally separate from src/database/backup.ts and
- * src/screens/backup.ts. It does not import, call, or modify Back4App code.
  * OAuth access tokens must be obtained by the app's Google sign-in flow and
  * passed to these functions; never hard-code client secrets or access tokens.
  *
