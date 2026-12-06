@@ -23,7 +23,7 @@ import {
   listCloudGroupBackups,
   signInCloudflareBackupAdmin,
   uploadGroupDatabaseBackupToCloud,
-} from './backup';
+} from './database/backup'backup';
 
 function fourDigitGroupNumber(
   value: string | number | null | undefined,
