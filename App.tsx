@@ -32,6 +32,7 @@ import ExistingGroupOnboardingScreen from './src/screens/ExistingGroupOnboarding
 import HistoricalRecordsScreen from './src/screens/HistoricalRecordsScreen';
 import HistoricalMigrationScreen from './src/screens/HistoricalMigrationScreen';
 import HistoricalMigrationReviewScreen from './src/screens/HistoricalMigrationReviewScreen';
+import ManualFundEntriesScreen from './src/screens/ManualFundEntriesScreen';
 import ShareOutCalculationScreen from './src/screens/ShareOutCalculationScreen';
 import MemberPassbookLoginScreen from './src/screens/MemberPassbookLoginScreen';
 import MemberPassbookScreen from './src/screens/MemberPassbookScreen';
@@ -49,6 +50,7 @@ export type RootStackParamList = {
   HistoricalRecords: { groupId: number; executiveMemberId: number };
   HistoricalMigration: { groupId: number; executiveMemberId: number };
   HistoricalMigrationReview: { groupId: number; executiveMemberId: number };
+  ManualFundEntries: { groupId: number; executiveMemberId?: number; meetingId?: number };
   ShareOutCalculation: { groupId: number; executiveMemberId: number };
   PreAppAuthorization: undefined;
   Home: undefined;
@@ -346,6 +348,7 @@ export default function App() {
         <Stack.Screen name="HistoricalRecords" component={HistoricalRecordsScreen} />
         <Stack.Screen name="HistoricalMigration" component={HistoricalMigrationScreen} />
         <Stack.Screen name="HistoricalMigrationReview" component={HistoricalMigrationReviewScreen} />
+        <Stack.Screen name="ManualFundEntries" component={ManualFundEntriesScreen} />
         <Stack.Screen name="ShareOutCalculation" component={ShareOutCalculationScreen} />
         <Stack.Screen
           name="PreAppAuthorization"
