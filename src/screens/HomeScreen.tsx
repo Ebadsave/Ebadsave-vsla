@@ -18,6 +18,7 @@ import {
   getLastConcludedMeeting,
   getMembersByGroupId,
   getOpenMeeting,
+  type FundBreakdown,
   type GroupRecord,
   type MemberRecord,
 } from '../database/database';
@@ -47,6 +48,11 @@ type Dashboard = {
   currency: string;
   openMeetingId: number | null;
   lastClosedMeetingId: number | null;
+  totalPaid: number;
+  baselineMode: boolean;
+  loanFundPending: boolean;
+  historical: { members: number; records: number } | null;
+  fundBreakdown: FundBreakdown | null;
 };
 
 const emptyDashboard: Dashboard = {
@@ -65,6 +71,11 @@ const emptyDashboard: Dashboard = {
   currency: '',
   openMeetingId: null,
   lastClosedMeetingId: null,
+  totalPaid: 0,
+  baselineMode: false,
+  loanFundPending: false,
+  historical: null,
+  fundBreakdown: null,
 };
 
 const money = (currency: string, value: number) => {
@@ -153,6 +164,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
       setAdminMemberId(admin?.id ?? null);
 
+      // Until the first meeting sits, the summary uses the SAME historical
+      // totals function as Check All Records (latest intake only), so the two
+      // screens always agree.
       const summary = await getHomeDashboardSummary(group.id);
 
       // summary.members is the database count for this group ID:
@@ -369,7 +383,10 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     },
     {
       title: 'Loan Fund (Cash in Box)',
-      value: money(dashboard.currency, dashboard.loanFund),
+      // PENDING until the first meeting confirms the box count.
+      value: dashboard.loanFundPending
+        ? 'PENDING'
+        : money(dashboard.currency, dashboard.loanFund),
       icon: 'C',
       action: () => navigateWithGroup('FinancialTransactions'),
     },
@@ -380,6 +397,12 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       action: () => navigateWithGroup('Loans'),
     },
     {
+      title: 'Total Paid',
+      value: money(dashboard.currency, dashboard.totalPaid),
+      icon: 'P',
+      action: () => navigateWithGroup('HistoricalMigrationReview'),
+    },
+    {
       title: 'Members',
       value: String(dashboard.members),
       icon: 'M',
@@ -387,7 +410,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     },
     {
       title: 'Fund Balance',
-      value: money(dashboard.currency, dashboard.fundBalance),
+      value: dashboard.loanFundPending
+        ? 'PENDING'
+        : money(dashboard.currency, dashboard.fundBalance),
       icon: 'F',
       action: () => navigateWithGroup('FinancialTransactions'),
     },
@@ -613,9 +638,38 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
                 : 'Home totals are linked to the database.'}
             </Text>
 
-            <Text style={styles.statusText}>
-              Loan fund: {money(dashboard.currency, dashboard.loanFund)}
-            </Text>
+            {dashboard.fundBreakdown ? (
+              <>
+                <Text style={styles.statusText}>
+                  Loan Fund: {dashboard.loanFundPending
+                    ? 'PENDING (waiting for the first meeting box count)'
+                    : money(dashboard.currency, dashboard.loanFund)}
+                </Text>
+                <Text style={styles.statusText}>
+                  + Total Current Loan: {money(dashboard.currency, dashboard.fundBreakdown.currentLoan)}
+                </Text>
+                <Text style={styles.statusText}>
+                  + Insurance Fund: {money(dashboard.currency, dashboard.fundBreakdown.insuranceFund)}
+                </Text>
+                <Text style={styles.statusText}>
+                  + Fines Fund: {money(dashboard.currency, dashboard.fundBreakdown.finesFund)}
+                </Text>
+                <Text style={styles.statusText}>
+                  = Fund Balance: {dashboard.loanFundPending
+                    ? 'PENDING'
+                    : money(dashboard.currency, dashboard.fundBalance)}
+                </Text>
+                <TouchableOpacity onPress={() => navigateWithGroup('ManualFundEntries')}>
+                  <Text style={[styles.statusText, { color: '#166534', fontWeight: '700' }]}>
+                    Enter Other Funds Manually ›
+                  </Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <Text style={styles.statusText}>
+                Loan fund: {money(dashboard.currency, dashboard.loanFund)}
+              </Text>
+            )}
 
             <Text style={styles.statusText}>
               Insurance: {money(dashboard.currency, dashboard.insuranceFund)}
@@ -624,6 +678,13 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
             <Text style={styles.statusText}>
               Fines: {money(dashboard.currency, dashboard.fines)}
             </Text>
+
+            {dashboard.baselineMode ? (
+              <Text style={[styles.statusText, { color: '#94a3b8', fontSize: 10 }]}>
+                Source: SQLite historical_migration_drafts, Latest Intake Only,
+                Members counted: {dashboard.members}
+              </Text>
+            ) : null}
           </View>
         </View>
 
