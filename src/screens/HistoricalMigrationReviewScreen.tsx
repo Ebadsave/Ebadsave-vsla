@@ -1,12 +1,12 @@
 import { cur } from '../utils/currency';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   KeyboardAvoidingView,
   Platform,
   SafeAreaView,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -23,6 +23,9 @@ import {
   verifyHistoricalChairpersonPin,
   type HistoricalMigrationDraft,
 } from '../database/database';
+// ONE source for the group totals: the same function Home uses.
+import { getHistoricalGroupTotals, type HistoricalChecklistTotals } from '../database/historicalTotals';
+import { ACTIVE_GROUP_STORAGE_KEY } from './HomeScreen';
 
 type Props = {
   route: {
@@ -35,7 +38,7 @@ type Props = {
   navigation: {
     goBack: () => void;
     navigate: (screen: string, params: any) => void;
-    reset: (state: { index: number; routes: Array<{ name: string }> }) => void;
+    reset: (state: { index: number; routes: Array<{ name: string; params?: any }> }) => void;
   };
 };
 
@@ -46,6 +49,13 @@ type Member = {
   role?: string | null;
   assigned_roles?: string | null;
 };
+
+type MemberSummary = {
+  savings: number; prev: number; curr: number; fines: number; insurance: number;
+  paid: number; loanDueDate: string; overdue: boolean; count: number; failed: number;
+};
+
+const LOAD_TIMEOUT_MS = 10000;
 
 const formatDDMMYYYY = (iso: string) => {
   if (!iso || iso.length < 10) return iso;
@@ -79,14 +89,50 @@ const getImportId = (d: any) => {
   return 0;
 };
 
-const getAmountValue = (d: any) => toAmount(d.amount);
-
 // Every historical record carries a # tag (its draft id). Records that failed
 // validation or posting are flagged so they can be found, corrected and reported.
 const tagOf = (d: any) => '#' + d.id;
 const isFailed = (d: any) =>
   d.status === 'needs_correction' ||
   !!(d.validation_error && String(d.validation_error).trim());
+
+const CATEGORY_FIELD: Record<string, 'savings' | 'prev' | 'curr' | 'fines' | 'insurance'> = {
+  savings: 'savings',
+  previous_loan_balance: 'prev',
+  loan_issued: 'curr',
+  fine: 'fines',
+  insurance: 'insurance',
+};
+
+/**
+ * One pass over the drafts of ONE member. Same rule as the SQL totals:
+ * for each category only the drafts of that member's LATEST import are added up.
+ */
+function summariseMember(list: any[]): MemberSummary {
+  const latestImport: Record<string, number> = {};
+  for (const d of list) {
+    if (!CATEGORY_FIELD[d.category]) continue;
+    const id = getImportId(d);
+    if (id > (latestImport[d.category] ?? 0)) latestImport[d.category] = id;
+  }
+  const out: MemberSummary = {
+    savings: 0, prev: 0, curr: 0, fines: 0, insurance: 0, paid: 0,
+    loanDueDate: '', overdue: false, count: list.length, failed: 0,
+  };
+  for (const d of list) {
+    const field = CATEGORY_FIELD[d.category];
+    if (field && getImportId(d) === latestImport[d.category]) out[field] += toAmount(d.amount);
+    if (d.category === 'previous_loan_balance' && d.loan_due_date) out.loanDueDate = d.loan_due_date;
+    if (isFailed(d)) out.failed += 1;
+  }
+  out.paid = Math.max(0, out.prev - out.curr);
+  out.overdue = isOverdue(out.loanDueDate, out.curr);
+  return out;
+}
+
+const EMPTY_TOTALS: HistoricalChecklistTotals = {
+  members: 0, records: 0, savings: 0, previousLoan: 0, currentLoan: 0, paid: 0, fines: 0, insurance: 0,
+};
 
 export default function HistoricalMigrationReviewScreen({
   route,
@@ -95,8 +141,10 @@ export default function HistoricalMigrationReviewScreen({
   const { groupId, executiveMemberId, bookName } = route.params;
 
   const [loading, setLoading] = useState(true);
+  const [slowLoad, setSlowLoad] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
   const [drafts, setDrafts] = useState<HistoricalMigrationDraft[]>([]);
+  const [totals, setTotals] = useState<HistoricalChecklistTotals>(EMPTY_TOTALS);
   const [showPin, setShowPin] = useState(false);
   const [pinVisible, setPinVisible] = useState(false);
   const [pin, setPin] = useState('');
@@ -108,26 +156,35 @@ export default function HistoricalMigrationReviewScreen({
     imported: number;
     failed: Array<{ hash: number; reason: string }>;
   } | null>(null);
+  const loadToken = useRef(0);
 
   const CONFIRM_KEY = 'hm_confirm_' + groupId;
   const TRUST_MINUTES = 2;
 
   const load = useCallback(async () => {
+    const token = ++loadToken.current;
     setLoading(true);
+    setSlowLoad(false);
+    // Never leave the person on an endless spinner: after 10 seconds offer Retry.
+    const timer = setTimeout(() => {
+      if (token === loadToken.current) setSlowLoad(true);
+    }, LOAD_TIMEOUT_MS);
     try {
-      const loadedMembers: any = await getMembersByGroupId(groupId);
-      const loadedImports: any = await getHistoricalMigrationImports(groupId);
-      // Resolve the actual Chairperson from this group's active members here.
-      // Do not treat the executiveMemberId passed by Home as the Chairperson.
+      // Everything that does not depend on another result is fetched together.
+      const [loadedMembers, loadedImports, groupTotals] = await Promise.all([
+        getMembersByGroupId(groupId),
+        getHistoricalMigrationImports(groupId),
+        getHistoricalGroupTotals(groupId), // ONE SQL query, latest intake only
+      ]);
+      const draftLists = await Promise.all(
+        (loadedImports as any[]).map((imp) => getHistoricalMigrationDrafts(imp.id, groupId)),
+      );
+      const allDrafts = ([] as HistoricalMigrationDraft[]).concat(...draftLists);
       const sorted = (loadedMembers as Member[]).slice().sort((a, b) => a.full_name.localeCompare(b.full_name));
+      if (token !== loadToken.current) return;
       setMembers(sorted);
-      let allDrafts: HistoricalMigrationDraft[] = [];
-      for (let i = 0; i < loadedImports.length; i++) {
-        const imp = loadedImports[i];
-        const d = await getHistoricalMigrationDrafts(imp.id, groupId);
-        allDrafts = allDrafts.concat(d);
-      }
       setDrafts(allDrafts);
+      setTotals(groupTotals);
       const saved = await AsyncStorage.getItem(CONFIRM_KEY);
       if (saved) {
         const until = new Date(saved);
@@ -143,7 +200,11 @@ export default function HistoricalMigrationReviewScreen({
     } catch (e: any) {
       Alert.alert('Could not load', e && e.message ? e.message : 'Try again.');
     } finally {
-      setLoading(false);
+      clearTimeout(timer);
+      if (token === loadToken.current) {
+        setLoading(false);
+        setSlowLoad(false);
+      }
     }
   }, [groupId, CONFIRM_KEY]);
 
@@ -165,71 +226,60 @@ export default function HistoricalMigrationReviewScreen({
     return () => clearTimeout(timer);
   }, [confirmedUntil, CONFIRM_KEY]);
 
-  const getLatestAmount = (memberId: number, category: string) => {
-    const list = drafts.filter((d: any) => d.member_id === memberId && d.category === category);
-    if (list.length === 0) return 0;
-    let latestImportId = 0;
-    for (let i = 0; i < list.length; i++) {
-      const id = getImportId(list[i]);
-      if (id > latestImportId) latestImportId = id;
+  // Group the drafts by member ONCE, then summarise each member ONCE.
+  const draftsByMember = useMemo(() => {
+    const map = new Map<number, any[]>();
+    for (const d of drafts as any[]) {
+      const key = Number(d.member_id);
+      const list = map.get(key);
+      if (list) list.push(d); else map.set(key, [d]);
     }
-    let total = 0;
-    for (let i = 0; i < list.length; i++) {
-      if (getImportId(list[i]) === latestImportId) total += getAmountValue(list[i]);
-    }
-    return total;
-  };
+    return map;
+  }, [drafts]);
 
-  const getMemberSummary = (memberId: number) => {
-    const list: any = drafts.filter((d: any) => d.member_id === memberId);
-    const savings = getLatestAmount(memberId, 'savings');
-    const prev = getLatestAmount(memberId, 'previous_loan_balance');
-    const curr = getLatestAmount(memberId, 'loan_issued');
-    const fines = getLatestAmount(memberId, 'fine');
-    const insurance = getLatestAmount(memberId, 'insurance');
-    let paid = prev - curr;
-    if (paid < 0) paid = 0;
-    let loanDueDate = '';
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].category === 'previous_loan_balance' && list[i].loan_due_date) {
-        loanDueDate = list[i].loan_due_date;
-      }
-    }
-    const overdue = isOverdue(loanDueDate, curr);
-    const failed = list.filter((d: any) => isFailed(d)).length;
-    return { savings, prev, curr, fines, insurance, paid, loanDueDate, overdue, count: list.length, failed };
-  };
+  const summaries = useMemo(() => {
+    const map = new Map<number, MemberSummary>();
+    for (const m of members) map.set(Number(m.id), summariseMember(draftsByMember.get(Number(m.id)) ?? []));
+    return map;
+  }, [members, draftsByMember]);
+
+  // Safety net: the per-member cards must add up to the SQL group totals.
+  const cardsAddUp = useMemo(() => {
+    let s = 0; let p = 0; let c = 0;
+    summaries.forEach((v) => { s += v.savings; p += v.prev; c += v.curr; });
+    return s === totals.savings && p === totals.previousLoan && c === totals.currentLoan;
+  }, [summaries, totals]);
 
   const memberOf = (memberId: any) => members.find((m) => Number(m.id) === Number(memberId));
 
-  let totalSavings = 0;
-  let totalPrev = 0;
-  let totalCurr = 0;
-  let totalFines = 0;
-  let totalInsurance = 0;
-  for (let i = 0; i < members.length; i++) {
-    totalSavings += getLatestAmount(members[i].id, 'savings');
-    totalPrev += getLatestAmount(members[i].id, 'previous_loan_balance');
-    totalCurr += getLatestAmount(members[i].id, 'loan_issued');
-    totalFines += getLatestAmount(members[i].id, 'fine');
-    totalInsurance += getLatestAmount(members[i].id, 'insurance');
-  }
-  let totalPaid = totalPrev - totalCurr;
-  if (totalPaid < 0) totalPaid = 0;
-
-  const pendingCount = drafts.filter(
-    (d: any) => d.status !== 'approved' && d.status !== 'rejected'
-  ).length;
+  const pendingCount = useMemo(
+    () => drafts.filter((d: any) => d.status !== 'approved' && d.status !== 'rejected').length,
+    [drafts],
+  );
 
   // Records that failed validation or posting: not yet on the books, need correction.
-  const failedDrafts = drafts
-    .filter((d: any) => d.status !== 'approved' && d.status !== 'rejected' && isFailed(d))
-    .slice()
-    .sort((a: any, b: any) => Number(a.id) - Number(b.id));
+  const failedDrafts = useMemo(
+    () => drafts
+      .filter((d: any) => d.status !== 'approved' && d.status !== 'rejected' && isFailed(d))
+      .slice()
+      .sort((a: any, b: any) => Number(a.id) - Number(b.id)),
+    [drafts],
+  );
+
+  // Home must show the same totals: remember the group, then start Home fresh.
+  const goHome = async () => {
+    try {
+      await AsyncStorage.setItem(ACTIVE_GROUP_STORAGE_KEY, String(groupId));
+    } catch {
+      // Home falls back to the first active group.
+    }
+    navigation.reset({ index: 0, routes: [{ name: 'Home', params: { groupId } }] });
+  };
 
   const onConfirmPress = () => {
     if (pendingCount === 0) {
-      Alert.alert('Nothing to confirm', 'All records are already on the group books.');
+      // Everything is already on the books: nothing to approve, go straight to Home.
+      void goHome();
       return;
     }
     setPendingAction('confirm');
@@ -317,10 +367,11 @@ export default function HistoricalMigrationReviewScreen({
       setConfirmationLedger({ imported: importedCount, failed: failedRecords });
       await load();
 
-      // Everything is on the books: go straight to Home so the totals show.
-      // If any record failed, stay here so the # tagged records can be corrected.
+      // The Chairperson PIN confirmation IS the approval step (there is no separate
+      // approval screen in this app). Everything is on the books: reset to Home so
+      // it reads the same totals. If any record failed, stay so the # records can be fixed.
       if (failedRecords.length === 0) {
-        navigation.navigate('Home', { groupId });
+        await goHome();
       }
     } catch (e: any) {
       Alert.alert('Failed', e?.message || String(e));
@@ -333,194 +384,259 @@ export default function HistoricalMigrationReviewScreen({
     return (
       <SafeAreaView style={styles.center}>
         <ActivityIndicator size="large" color="#16a34a" />
-        <Text style={styles.help}>Loading summary...</Text>
+        <Text style={styles.help}>Loading {members.length > 0 ? members.length : ''} members...</Text>
+        {slowLoad && (
+          <>
+            <Text style={styles.help}>Still loading? Tap Retry.</Text>
+            <TouchableOpacity style={styles.retryButton} onPress={() => { void load(); }}>
+              <Text style={styles.retryText}>Retry</Text>
+            </TouchableOpacity>
+          </>
+        )}
       </SafeAreaView>
     );
   }
 
-  return (
-    <SafeAreaView style={styles.safe}>
-      <KeyboardAvoidingView style={styles.keyboardArea} behavior={Platform.OS === 'ios' ? 'padding' : 'height'} keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}>
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'} showsVerticalScrollIndicator={true}>
-          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.back}>
-            <Text style={styles.backText}>‹ Back</Text>
-          </TouchableOpacity>
-          <View style={styles.header}>
-            <Text style={styles.kicker}>EBADSAVE VSLA</Text>
-            <Text style={styles.title}>Check All Records</Text>
-            <Text style={styles.sub}>{bookName || 'Old Book'} - Summary of all members</Text>
-          </View>
-          {confirmedUntil ? (
-            <View style={styles.confirmedBox}>
-              <Text style={styles.confirmedText}>CONFIRMED - Trust rests until {formatTime(confirmedUntil)}</Text>
-              <Text style={styles.help}>Trust lasts 2 minutes. New or edited records still need the Chairperson PIN.</Text>
-            </View>
-          ) : (
-            <View style={styles.notice}>
-              <Text style={styles.noticeText}>Not confirmed yet. Check all members, then Confirm with Chairperson PIN.</Text>
-            </View>
-          )}
-          {failedDrafts.length > 0 && (
-            <View style={styles.failBox}>
-              <Text style={styles.failTitle}># Records to correct ({failedDrafts.length})</Text>
-              <Text style={styles.failHelp}>
-                These records are not on the books yet. Quote the # tag when reporting an error, correct the record, then confirm again.
-              </Text>
-              {failedDrafts.map((d: any) => {
-                const fm = memberOf(d.member_id);
-                return (
-                  <View key={d.id} style={styles.failRow}>
-                    <Text style={styles.failTag}>{tagOf(d)}</Text>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.failName}>
-                        {fm ? fm.full_name : 'Group record'}{fm ? ' · ' + fm.member_number : ''}
-                      </Text>
-                      <Text style={styles.failMeta}>
-                        {String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}
-                      </Text>
-                      <Text style={styles.recordError}>
-                        {d.validation_error ? String(d.validation_error) : 'Needs correction.'}
-                      </Text>
-                    </View>
-                  </View>
-                );
-              })}
-              <TouchableOpacity
-                onPress={onEditPress}
-                style={styles.failButton}
-              >
-                <Text style={styles.primaryText}>CORRECT # RECORDS (CHAIRPERSON PIN)</Text>
-              </TouchableOpacity>
-            </View>
-          )}
-          <View style={styles.summaryCard}>
-            <Text style={styles.summaryTitle}>Group Totals - Latest Intake Only</Text>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Members</Text><Text style={styles.rowValue}>{members.length}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Savings</Text><Text style={styles.rowValue}>{cur()} {totalSavings.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Previous Loan</Text><Text style={styles.rowValue}>{cur()} {totalPrev.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Current Loan</Text><Text style={styles.rowValue}>{cur()} {totalCurr.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Paid</Text><Text style={styles.rowValue}>{cur()} {totalPaid.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Fines</Text><Text style={styles.rowValue}>{cur()} {totalFines.toLocaleString()}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Insurance</Text><Text style={styles.rowValue}>{cur()} {totalInsurance.toLocaleString()}</Text></View>
-          </View>
-          {confirmationLedger && (
-            <View style={styles.ledgerCard}>
-              <Text style={styles.ledgerTitle}>Historical Import Ledger</Text>
-              <View style={styles.detailRow}>
-                <Text style={styles.rowLabel}>Records imported successfully</Text>
-                <Text style={styles.rowValue}>{confirmationLedger.imported}</Text>
-              </View>
-              <View style={styles.detailRow}>
-                <Text style={styles.rowLabel}>Records failed</Text>
-                <Text style={styles.rowValue}>{confirmationLedger.failed.length}</Text>
-              </View>
-              {confirmationLedger.failed.map((item) => {
-                const fd: any = drafts.find((d: any) => Number(d.id) === Number(item.hash));
-                const fm = fd ? memberOf(fd.member_id) : undefined;
-                return (
-                  <View key={item.hash} style={styles.recordLine}>
-                    <Text style={styles.recordHashFailed}>#{item.hash} — FAILED</Text>
-                    {fd ? (
-                      <Text style={styles.recordText}>
-                        {fm ? fm.full_name + ' · ' : ''}{String(fd.category).replace(/_/g, ' ')} · {cur()} {toAmount(fd.amount).toLocaleString()}
-                      </Text>
-                    ) : null}
-                    <Text style={styles.recordError}>{item.reason}</Text>
-                  </View>
-                );
-              })}
-              {confirmationLedger.failed.length === 0 && (
-                <Text style={styles.help}>All eligible records were imported successfully.</Text>
-              )}
-            </View>
-          )}
-          {members.map((m) => {
-            const s = getMemberSummary(m.id);
-            const open = expandedMembers[m.id] ?? s.failed > 0;
+  const maxBar = Math.max(totals.savings, totals.previousLoan, totals.currentLoan, totals.paid, 1);
+  const bar = (label: string, value: number, color: string) => (
+    <View style={styles.barRow} key={label}>
+      <Text style={styles.barLabel}>{label}</Text>
+      <View style={styles.barTrack}>
+        <View style={[styles.barFill, { width: `${Math.max(2, (value / maxBar) * 100)}%`, backgroundColor: color }]} />
+      </View>
+      <Text style={styles.barValue}>{value.toLocaleString()}</Text>
+    </View>
+  );
+  const loanDelta = totals.previousLoan - totals.currentLoan;
+  const graphCaption =
+    loanDelta > 0
+      ? `Graph: Previous Loan ${totals.previousLoan.toLocaleString()} -> Current Loan ${totals.currentLoan.toLocaleString()} = Decreasing by ${loanDelta.toLocaleString()} (Paid)`
+      : loanDelta < 0
+        ? `Graph: Previous Loan ${totals.previousLoan.toLocaleString()} -> Current Loan ${totals.currentLoan.toLocaleString()} = Increasing by ${Math.abs(loanDelta).toLocaleString()}`
+        : `Graph: Previous Loan ${totals.previousLoan.toLocaleString()} -> Current Loan ${totals.currentLoan.toLocaleString()} = No change`;
+
+  const header = (
+    <View>
+      <TouchableOpacity onPress={() => navigation.goBack()} style={styles.back}>
+        <Text style={styles.backText}>‹ Back</Text>
+      </TouchableOpacity>
+      <View style={styles.header}>
+        <Text style={styles.kicker}>EBADSAVE VSLA</Text>
+        <Text style={styles.title}>Check All Records</Text>
+        <Text style={styles.sub}>{bookName || 'Old Book'} - Summary of all members</Text>
+      </View>
+      {confirmedUntil ? (
+        <View style={styles.confirmedBox}>
+          <Text style={styles.confirmedText}>CONFIRMED - Trust rests until {formatTime(confirmedUntil)}</Text>
+          <Text style={styles.help}>Trust lasts {TRUST_MINUTES} minutes. New or edited records still need the Chairperson PIN.</Text>
+        </View>
+      ) : (
+        <View style={styles.notice}>
+          <Text style={styles.noticeText}>Not confirmed yet. Check all members, then Confirm with Chairperson PIN.</Text>
+        </View>
+      )}
+      {failedDrafts.length > 0 && (
+        <View style={styles.failBox}>
+          <Text style={styles.failTitle}># Records to correct ({failedDrafts.length})</Text>
+          <Text style={styles.failHelp}>
+            These records are not on the books yet. Quote the # tag when reporting an error, correct the record, then confirm again.
+          </Text>
+          {failedDrafts.map((d: any) => {
+            const fm = memberOf(d.member_id);
             return (
-              <View key={m.id} style={[styles.draftCard, s.overdue && styles.overdueCard, s.failed > 0 && styles.failedCard]}>
-                <TouchableOpacity
-                  activeOpacity={0.75}
-                  onPress={() => setExpandedMembers((current) => ({ ...current, [m.id]: !(current[m.id] ?? s.failed > 0) }))}
-                >
-                  <View style={styles.detailRow}>
-                    <Text style={styles.groupTitle}>{m.full_name}</Text>
-                    <Text style={styles.smallText}>{open ? 'Hide records ▲' : 'View records ▼'}</Text>
-                    {s.overdue && <Text style={styles.overdueText}>OVERDUE</Text>}
-                  </View>
-                  <Text style={styles.groupCode}>{m.member_number} - {s.count} records</Text>
-                  {s.failed > 0 && (
-                    <Text style={styles.memberFailBadge}># {s.failed} record(s) to correct</Text>
-                  )}
-                </TouchableOpacity>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>{cur()} {s.savings.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>{cur()} {s.prev.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{cur()} {s.curr.toLocaleString()}</Text></View>
-                {s.loanDueDate !== '' && (
-                  <View style={styles.detailRow}><Text style={styles.rowLabel}>Loan Due Date</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{formatDDMMYYYY(s.loanDueDate)}</Text></View>
-                )}
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Amount Paid</Text><Text style={styles.rowValue}>{cur()} {s.paid.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>{cur()} {s.fines.toLocaleString()}</Text></View>
-                <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>{cur()} {s.insurance.toLocaleString()}</Text></View>
-                {open && (
-                  <View style={styles.memberRecords}>
-                    <Text style={styles.recordsTitle}>Entered records for {m.full_name}</Text>
-                    {drafts
-                      .filter((d) => Number(d.member_id) === Number(m.id))
-                      .slice()
-                      .sort((a, b) => Number(a.id) - Number(b.id))
-                      .map((d) => {
-                        const bad = isFailed(d);
-                        return (
-                          <View key={d.id} style={[styles.recordLine, bad && styles.recordLineFailed]}>
-                            <View style={styles.tagRow}>
-                              <Text style={bad ? styles.recordHashFailed : styles.recordHash}>{tagOf(d)}</Text>
-                              {bad && <Text style={styles.failedPill}>FAILED</Text>}
-                            </View>
-                            <Text style={styles.recordText}>{String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}</Text>
-                            <Text style={styles.recordStatus}>Status: {d.status}</Text>
-                            {!!d.validation_error && (
-                              <Text style={styles.recordError}>Error {tagOf(d)}: {d.validation_error}</Text>
-                            )}
-                          </View>
-                        );
-                      })}
-                    {drafts.filter((d) => Number(d.member_id) === Number(m.id)).length === 0 && (
-                      <Text style={styles.help}>No historical records have been entered for this member.</Text>
-                    )}
-                  </View>
-                )}
-                <View style={styles.row}>
-                  <TouchableOpacity onPress={onEditPress} style={styles.smallButton}>
-                    <Text style={styles.smallText}>Edit</Text>
-                  </TouchableOpacity>
+              <View key={d.id} style={styles.failRow}>
+                <Text style={styles.failTag}>{tagOf(d)}</Text>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.failName}>
+                    {fm ? fm.full_name : 'Group record'}{fm ? ' · ' + fm.member_number : ''}
+                  </Text>
+                  <Text style={styles.failMeta}>
+                    {String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}
+                  </Text>
+                  <Text style={styles.recordError}>
+                    {d.validation_error ? String(d.validation_error) : 'Needs correction.'}
+                  </Text>
                 </View>
               </View>
             );
           })}
-          {!showPin ? (
-            <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: pendingCount === 0 ? '#94a3b8' : '#16a34a' }]}>
-              <Text style={styles.primaryText}>{pendingCount === 0 ? 'ALL RECORDS CONFIRMED' : 'CONFIRM ' + pendingCount + ' RECORD(S)'}</Text>
-            </TouchableOpacity>
-          ) : (
-            <View style={styles.pinCard}>
-              <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Chairperson PIN required to edit' : 'Chairperson PIN required to confirm'}</Text>
-              <Text style={styles.label}>Chairperson PIN (6–12 digits)</Text>
-              <View style={styles.pinInputRow}>
-                <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Chairperson PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
-                <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
-                  <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
-                </TouchableOpacity>
+          <TouchableOpacity onPress={onEditPress} style={styles.failButton}>
+            <Text style={styles.primaryText}>CORRECT # RECORDS (CHAIRPERSON PIN)</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+      <View style={styles.summaryCard}>
+        <Text style={styles.summaryTitle}>Group Totals - Latest Intake Only</Text>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Members</Text><Text style={styles.rowValue}>{totals.members}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Savings</Text><Text style={styles.rowValue}>{cur()} {totals.savings.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Previous Loan</Text><Text style={styles.rowValue}>{cur()} {totals.previousLoan.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Current Loan</Text><Text style={styles.rowValue}>{cur()} {totals.currentLoan.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Paid</Text><Text style={styles.rowValue}>{cur()} {totals.paid.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Fines</Text><Text style={styles.rowValue}>{cur()} {totals.fines.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Total Insurance</Text><Text style={styles.rowValue}>{cur()} {totals.insurance.toLocaleString()}</Text></View>
+      </View>
+      <View style={styles.graphCard}>
+        <Text style={styles.graphTitle}>Increasing or decreasing?</Text>
+        {bar('Savings', totals.savings, '#16a34a')}
+        {bar('Previous Loan', totals.previousLoan, '#2563eb')}
+        {bar('Current Loan', totals.currentLoan, '#f59e0b')}
+        {bar('Paid', totals.paid, '#0d9488')}
+        <Text style={styles.graphCaption}>{graphCaption}</Text>
+      </View>
+      <TouchableOpacity
+        style={styles.manualButton}
+        onPress={() => navigation.navigate('ManualFundEntries', { groupId, executiveMemberId })}
+      >
+        <Text style={styles.manualButtonText}>ENTER OTHER FUNDS MANUALLY</Text>
+      </TouchableOpacity>
+      {confirmationLedger && (
+        <View style={styles.ledgerCard}>
+          <Text style={styles.ledgerTitle}>Historical Import Ledger</Text>
+          <View style={styles.detailRow}>
+            <Text style={styles.rowLabel}>Records imported successfully</Text>
+            <Text style={styles.rowValue}>{confirmationLedger.imported}</Text>
+          </View>
+          <View style={styles.detailRow}>
+            <Text style={styles.rowLabel}>Records failed</Text>
+            <Text style={styles.rowValue}>{confirmationLedger.failed.length}</Text>
+          </View>
+          {confirmationLedger.failed.map((item) => {
+            const fd: any = drafts.find((d: any) => Number(d.id) === Number(item.hash));
+            const fm = fd ? memberOf(fd.member_id) : undefined;
+            return (
+              <View key={item.hash} style={styles.recordLine}>
+                <Text style={styles.recordHashFailed}>#{item.hash} — FAILED</Text>
+                {fd ? (
+                  <Text style={styles.recordText}>
+                    {fm ? fm.full_name + ' · ' : ''}{String(fd.category).replace(/_/g, ' ')} · {cur()} {toAmount(fd.amount).toLocaleString()}
+                  </Text>
+                ) : null}
+                <Text style={styles.recordError}>{item.reason}</Text>
               </View>
-              <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
-                {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{pendingAction === 'edit' ? 'UNLOCK EDITING' : 'CONFIRM WITH PIN'}</Text>}
-              </TouchableOpacity>
-              <TouchableOpacity disabled={verifying} onPress={() => { setShowPin(false); setPin(''); setPinVisible(false); }} style={styles.secondary}>
-                <Text style={styles.secondaryText}>Cancel</Text>
-              </TouchableOpacity>
-            </View>
+            );
+          })}
+          {confirmationLedger.failed.length === 0 && (
+            <Text style={styles.help}>All eligible records were imported successfully.</Text>
           )}
-        </ScrollView>
+        </View>
+      )}
+    </View>
+  );
+
+  const footer = (
+    <View>
+      {!showPin ? (
+        <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: pendingCount === 0 ? '#94a3b8' : '#16a34a' }]}>
+          <Text style={styles.primaryText}>{pendingCount === 0 ? 'ALL RECORDS CONFIRMED' : 'CONFIRM ' + pendingCount + ' RECORD(S)'}</Text>
+        </TouchableOpacity>
+      ) : (
+        <View style={styles.pinCard}>
+          <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Chairperson PIN required to edit' : 'Chairperson PIN required to confirm'}</Text>
+          <Text style={styles.label}>Chairperson PIN (6–12 digits)</Text>
+          <View style={styles.pinInputRow}>
+            <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Chairperson PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
+            <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
+              <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
+            </TouchableOpacity>
+          </View>
+          <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
+            {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{pendingAction === 'edit' ? 'UNLOCK EDITING' : 'CONFIRM WITH PIN'}</Text>}
+          </TouchableOpacity>
+          <TouchableOpacity disabled={verifying} onPress={() => { setShowPin(false); setPin(''); setPinVisible(false); }} style={styles.secondary}>
+            <Text style={styles.secondaryText}>Cancel</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+      <Text style={styles.sourceFooter}>
+        Source: SQLite historical_migration_drafts, Latest Intake Only, Members counted: {totals.members}
+        {cardsAddUp ? '' : ' | WARNING: member cards do not add up to the totals'}
+      </Text>
+    </View>
+  );
+
+  const renderMember = ({ item: m }: { item: Member }) => {
+    const s = summaries.get(Number(m.id)) as MemberSummary;
+    const open = expandedMembers[m.id] ?? s.failed > 0;
+    const memberDrafts = open
+      ? (draftsByMember.get(Number(m.id)) ?? []).slice().sort((a: any, b: any) => Number(a.id) - Number(b.id))
+      : [];
+    return (
+      <View style={[styles.draftCard, s.overdue && styles.overdueCard, s.failed > 0 && styles.failedCard]}>
+        <TouchableOpacity
+          activeOpacity={0.75}
+          onPress={() => setExpandedMembers((current) => ({ ...current, [m.id]: !(current[m.id] ?? s.failed > 0) }))}
+        >
+          <View style={styles.detailRow}>
+            <Text style={styles.groupTitle}>{m.full_name}</Text>
+            <Text style={styles.smallText}>{open ? 'Hide records ▲' : 'View records ▼'}</Text>
+            {s.overdue && <Text style={styles.overdueText}>OVERDUE</Text>}
+          </View>
+          <Text style={styles.groupCode}>{m.member_number} - {s.count} records</Text>
+          {s.failed > 0 && (
+            <Text style={styles.memberFailBadge}># {s.failed} record(s) to correct</Text>
+          )}
+        </TouchableOpacity>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>{cur()} {s.savings.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>{cur()} {s.prev.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{cur()} {s.curr.toLocaleString()}</Text></View>
+        {s.loanDueDate !== '' && (
+          <View style={styles.detailRow}><Text style={styles.rowLabel}>Loan Due Date</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{formatDDMMYYYY(s.loanDueDate)}</Text></View>
+        )}
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Amount Paid</Text><Text style={styles.rowValue}>{cur()} {s.paid.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>{cur()} {s.fines.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>{cur()} {s.insurance.toLocaleString()}</Text></View>
+        {open && (
+          <View style={styles.memberRecords}>
+            <Text style={styles.recordsTitle}>Entered records for {m.full_name}</Text>
+            {memberDrafts.map((d: any) => {
+              const bad = isFailed(d);
+              return (
+                <View key={d.id} style={[styles.recordLine, bad && styles.recordLineFailed]}>
+                  <View style={styles.tagRow}>
+                    <Text style={bad ? styles.recordHashFailed : styles.recordHash}>{tagOf(d)}</Text>
+                    {bad && <Text style={styles.failedPill}>FAILED</Text>}
+                  </View>
+                  <Text style={styles.recordText}>{String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}</Text>
+                  <Text style={styles.recordStatus}>Status: {d.status}</Text>
+                  {!!d.validation_error && (
+                    <Text style={styles.recordError}>Error {tagOf(d)}: {d.validation_error}</Text>
+                  )}
+                </View>
+              );
+            })}
+            {memberDrafts.length === 0 && (
+              <Text style={styles.help}>No historical records have been entered for this member.</Text>
+            )}
+          </View>
+        )}
+        <View style={styles.row}>
+          <TouchableOpacity onPress={onEditPress} style={styles.smallButton}>
+            <Text style={styles.smallText}>Edit</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  };
+
+  return (
+    <SafeAreaView style={styles.safe}>
+      <KeyboardAvoidingView style={styles.keyboardArea} behavior={Platform.OS === 'ios' ? 'padding' : 'height'} keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}>
+        <FlatList
+          data={members}
+          keyExtractor={(m) => String(m.id)}
+          renderItem={renderMember}
+          extraData={{ expandedMembers, summaries, draftsByMember }}
+          ListHeaderComponent={header}
+          ListFooterComponent={footer}
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+          showsVerticalScrollIndicator={true}
+          initialNumToRender={20}
+          maxToRenderPerBatch={20}
+          windowSize={10}
+          removeClippedSubviews={true}
+        />
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -529,8 +645,7 @@ export default function HistoricalMigrationReviewScreen({
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#f3f6f4' },
   keyboardArea: { flex: 1 },
-  scroll: { flex: 1 },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   content: { flexGrow: 1, padding: 13, paddingBottom: 110 },
   back: { paddingVertical: 10 },
   backText: { color: '#166534', fontWeight: '500', fontSize: 13 },
@@ -591,4 +706,17 @@ const styles = StyleSheet.create({
   eyeButton: { paddingHorizontal: 12, paddingVertical: 13, borderLeftWidth: 1, borderLeftColor: '#e2e8f0' },
   eyeText: { fontSize: 12, fontWeight: '700', color: '#166534' },
   disabled: { opacity: 0.55 },
+  graphCard: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dbe4dc', borderRadius: 10, padding: 13, marginTop: 12 },
+  graphTitle: { fontSize: 13, fontWeight: '700', color: '#14532d', marginBottom: 8 },
+  barRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
+  barLabel: { width: 96, fontSize: 11, fontWeight: '600', color: '#334155' },
+  barTrack: { flex: 1, height: 14, backgroundColor: '#e2e8f0', borderRadius: 7, overflow: 'hidden' },
+  barFill: { height: 14, borderRadius: 7 },
+  barValue: { width: 92, fontSize: 11, fontWeight: '600', color: '#111827', textAlign: 'right' },
+  graphCaption: { fontSize: 12, fontWeight: '700', color: '#166534', marginTop: 12, lineHeight: 18 },
+  sourceFooter: { fontSize: 10, color: '#94a3b8', textAlign: 'center', marginTop: 14 },
+  retryButton: { marginTop: 14, backgroundColor: '#16a34a', borderRadius: 10, paddingHorizontal: 22, paddingVertical: 12 },
+  retryText: { color: '#fff', fontWeight: '700', fontSize: 14 },
+  manualButton: { minHeight: 46, backgroundColor: '#fff', borderWidth: 1.5, borderColor: '#16a34a', borderRadius: 10, alignItems: 'center', justifyContent: 'center', marginTop: 12, paddingHorizontal: 12, paddingVertical: 10 },
+  manualButtonText: { color: '#166534', fontSize: 13, fontWeight: '700', textAlign: 'center' },
 });
