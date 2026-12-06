@@ -1,4 +1,3 @@
-
 import React, { useCallback, useState } from 'react';
 import {
   Alert,
@@ -126,12 +125,6 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
       const members = await getMembersByGroupId(group.id);
 
-      // Count active members directly from the selected group's member records.
-      const activeMemberCount = members.filter(
-        (member: MemberRecord) =>
-          member.status?.toLowerCase() === 'active',
-      ).length;
-
       const executive = members.find(
         (member: MemberRecord) =>
           member.status?.toLowerCase() === 'active' &&
@@ -162,12 +155,10 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
       const summary = await getHomeDashboardSummary(group.id);
 
-      // Preserve all database financial totals while using the actual
-      // active member count from getMembersByGroupId().
-      setDashboard({
-        ...summary,
-        members: activeMemberCount,
-      });
+      // summary.members is the database count for this group ID:
+      // COUNT(*) FROM members WHERE group_id = ? AND status = 'active'.
+      // It is used as-is so Home and the other totals share one query path.
+      setDashboard(summary);
 
       const last = summary.lastClosedMeetingId
         ? await getLastConcludedMeeting(group.id)
@@ -648,10 +639,19 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
           <TouchableOpacity
             style={styles.actionButton}
+            onPress={() => navigateWithGroup('HistoricalMigration')}
+          >
+            <Text style={styles.actionButtonText}>
+              Historical Ledger Migration
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.actionButton}
             onPress={() => navigateWithGroup('HistoricalRecords')}
           >
             <Text style={styles.actionButtonText}>
-              Enter Historical Passbook Records
+              Review Historical Records
             </Text>
           </TouchableOpacity>
 
