@@ -1,6 +1,7 @@
 import { cur } from '../utils/currency';
 import React, { useCallback, useMemo, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import ImportToBooksCard from '../components/ImportToBooksCard';
 import {
   ActivityIndicator, Alert, Image, KeyboardAvoidingView, Modal, Platform,
   SafeAreaView, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
