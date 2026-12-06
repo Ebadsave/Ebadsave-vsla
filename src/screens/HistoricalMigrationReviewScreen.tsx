@@ -81,6 +81,13 @@ const getImportId = (d: any) => {
 
 const getAmountValue = (d: any) => toAmount(d.amount);
 
+// Every historical record carries a # tag (its draft id). Records that failed
+// validation or posting are flagged so they can be found, corrected and reported.
+const tagOf = (d: any) => '#' + d.id;
+const isFailed = (d: any) =>
+  d.status === 'needs_correction' ||
+  !!(d.validation_error && String(d.validation_error).trim());
+
 export default function HistoricalMigrationReviewScreen({
   route,
   navigation,
@@ -189,8 +196,11 @@ export default function HistoricalMigrationReviewScreen({
       }
     }
     const overdue = isOverdue(loanDueDate, curr);
-    return { savings, prev, curr, fines, insurance, paid, loanDueDate, overdue, count: list.length };
+    const failed = list.filter((d: any) => isFailed(d)).length;
+    return { savings, prev, curr, fines, insurance, paid, loanDueDate, overdue, count: list.length, failed };
   };
+
+  const memberOf = (memberId: any) => members.find((m) => Number(m.id) === Number(memberId));
 
   let totalSavings = 0;
   let totalPrev = 0;
@@ -210,6 +220,12 @@ export default function HistoricalMigrationReviewScreen({
   const pendingCount = drafts.filter(
     (d: any) => d.status !== 'approved' && d.status !== 'rejected'
   ).length;
+
+  // Records that failed validation or posting: not yet on the books, need correction.
+  const failedDrafts = drafts
+    .filter((d: any) => d.status !== 'approved' && d.status !== 'rejected' && isFailed(d))
+    .slice()
+    .sort((a: any, b: any) => Number(a.id) - Number(b.id));
 
   const onConfirmPress = () => {
     if (pendingCount === 0) {
@@ -300,6 +316,12 @@ export default function HistoricalMigrationReviewScreen({
       const failedRecords = confirmationResult?.success === true ? confirmationResult.failed_records : [];
       setConfirmationLedger({ imported: importedCount, failed: failedRecords });
       await load();
+
+      // Everything is on the books: go straight to Home so the totals show.
+      // If any record failed, stay here so the # tagged records can be corrected.
+      if (failedRecords.length === 0) {
+        navigation.navigate('Home', { groupId });
+      }
     } catch (e: any) {
       Alert.alert('Failed', e?.message || String(e));
     } finally {
@@ -338,6 +360,39 @@ export default function HistoricalMigrationReviewScreen({
               <Text style={styles.noticeText}>Not confirmed yet. Check all members, then Confirm with Chairperson PIN.</Text>
             </View>
           )}
+          {failedDrafts.length > 0 && (
+            <View style={styles.failBox}>
+              <Text style={styles.failTitle}># Records to correct ({failedDrafts.length})</Text>
+              <Text style={styles.failHelp}>
+                These records are not on the books yet. Quote the # tag when reporting an error, correct the record, then confirm again.
+              </Text>
+              {failedDrafts.map((d: any) => {
+                const fm = memberOf(d.member_id);
+                return (
+                  <View key={d.id} style={styles.failRow}>
+                    <Text style={styles.failTag}>{tagOf(d)}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.failName}>
+                        {fm ? fm.full_name : 'Group record'}{fm ? ' · ' + fm.member_number : ''}
+                      </Text>
+                      <Text style={styles.failMeta}>
+                        {String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}
+                      </Text>
+                      <Text style={styles.recordError}>
+                        {d.validation_error ? String(d.validation_error) : 'Needs correction.'}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
+              <TouchableOpacity
+                onPress={onEditPress}
+                style={styles.failButton}
+              >
+                <Text style={styles.primaryText}>CORRECT # RECORDS (CHAIRPERSON PIN)</Text>
+              </TouchableOpacity>
+            </View>
+          )}
           <View style={styles.summaryCard}>
             <Text style={styles.summaryTitle}>Group Totals - Latest Intake Only</Text>
             <View style={styles.detailRow}><Text style={styles.rowLabel}>Members</Text><Text style={styles.rowValue}>{members.length}</Text></View>
@@ -359,12 +414,21 @@ export default function HistoricalMigrationReviewScreen({
                 <Text style={styles.rowLabel}>Records failed</Text>
                 <Text style={styles.rowValue}>{confirmationLedger.failed.length}</Text>
               </View>
-              {confirmationLedger.failed.map((item) => (
-                <View key={item.hash} style={styles.recordLine}>
-                  <Text style={styles.recordHash}>HASH {item.hash} — FAILED</Text>
-                  <Text style={styles.recordError}>{item.reason}</Text>
-                </View>
-              ))}
+              {confirmationLedger.failed.map((item) => {
+                const fd: any = drafts.find((d: any) => Number(d.id) === Number(item.hash));
+                const fm = fd ? memberOf(fd.member_id) : undefined;
+                return (
+                  <View key={item.hash} style={styles.recordLine}>
+                    <Text style={styles.recordHashFailed}>#{item.hash} — FAILED</Text>
+                    {fd ? (
+                      <Text style={styles.recordText}>
+                        {fm ? fm.full_name + ' · ' : ''}{String(fd.category).replace(/_/g, ' ')} · {cur()} {toAmount(fd.amount).toLocaleString()}
+                      </Text>
+                    ) : null}
+                    <Text style={styles.recordError}>{item.reason}</Text>
+                  </View>
+                );
+              })}
               {confirmationLedger.failed.length === 0 && (
                 <Text style={styles.help}>All eligible records were imported successfully.</Text>
               )}
@@ -372,18 +436,22 @@ export default function HistoricalMigrationReviewScreen({
           )}
           {members.map((m) => {
             const s = getMemberSummary(m.id);
+            const open = expandedMembers[m.id] ?? s.failed > 0;
             return (
-              <View key={m.id} style={[styles.draftCard, s.overdue && styles.overdueCard]}>
+              <View key={m.id} style={[styles.draftCard, s.overdue && styles.overdueCard, s.failed > 0 && styles.failedCard]}>
                 <TouchableOpacity
                   activeOpacity={0.75}
-                  onPress={() => setExpandedMembers((current) => ({ ...current, [m.id]: !current[m.id] }))}
+                  onPress={() => setExpandedMembers((current) => ({ ...current, [m.id]: !(current[m.id] ?? s.failed > 0) }))}
                 >
                   <View style={styles.detailRow}>
                     <Text style={styles.groupTitle}>{m.full_name}</Text>
-                    <Text style={styles.smallText}>{expandedMembers[m.id] ? 'Hide records ▲' : 'View records ▼'}</Text>
+                    <Text style={styles.smallText}>{open ? 'Hide records ▲' : 'View records ▼'}</Text>
                     {s.overdue && <Text style={styles.overdueText}>OVERDUE</Text>}
                   </View>
                   <Text style={styles.groupCode}>{m.member_number} - {s.count} records</Text>
+                  {s.failed > 0 && (
+                    <Text style={styles.memberFailBadge}># {s.failed} record(s) to correct</Text>
+                  )}
                 </TouchableOpacity>
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>{cur()} {s.savings.toLocaleString()}</Text></View>
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>{cur()} {s.prev.toLocaleString()}</Text></View>
@@ -394,23 +462,29 @@ export default function HistoricalMigrationReviewScreen({
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Amount Paid</Text><Text style={styles.rowValue}>{cur()} {s.paid.toLocaleString()}</Text></View>
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Fines</Text><Text style={styles.rowValue}>{cur()} {s.fines.toLocaleString()}</Text></View>
                 <View style={styles.detailRow}><Text style={styles.rowLabel}>Insurance</Text><Text style={styles.rowValue}>{cur()} {s.insurance.toLocaleString()}</Text></View>
-                {expandedMembers[m.id] && (
+                {open && (
                   <View style={styles.memberRecords}>
                     <Text style={styles.recordsTitle}>Entered records for {m.full_name}</Text>
                     {drafts
                       .filter((d) => Number(d.member_id) === Number(m.id))
                       .slice()
                       .sort((a, b) => Number(a.id) - Number(b.id))
-                      .map((d) => (
-                        <View key={d.id} style={styles.recordLine}>
-                          <Text style={styles.recordHash}>HASH {d.id}</Text>
-                          <Text style={styles.recordText}>{String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}</Text>
-                          <Text style={styles.recordStatus}>Status: {d.status}</Text>
-                          {!!d.validation_error && (
-                            <Text style={styles.recordError}>Error: {d.validation_error}</Text>
-                          )}
-                        </View>
-                      ))}
+                      .map((d) => {
+                        const bad = isFailed(d);
+                        return (
+                          <View key={d.id} style={[styles.recordLine, bad && styles.recordLineFailed]}>
+                            <View style={styles.tagRow}>
+                              <Text style={bad ? styles.recordHashFailed : styles.recordHash}>{tagOf(d)}</Text>
+                              {bad && <Text style={styles.failedPill}>FAILED</Text>}
+                            </View>
+                            <Text style={styles.recordText}>{String(d.category).replace(/_/g, ' ')} · {formatDDMMYYYY(d.transaction_date)} · {cur()} {toAmount(d.amount).toLocaleString()}</Text>
+                            <Text style={styles.recordStatus}>Status: {d.status}</Text>
+                            {!!d.validation_error && (
+                              <Text style={styles.recordError}>Error {tagOf(d)}: {d.validation_error}</Text>
+                            )}
+                          </View>
+                        );
+                      })}
                     {drafts.filter((d) => Number(d.member_id) === Number(m.id)).length === 0 && (
                       <Text style={styles.help}>No historical records have been entered for this member.</Text>
                     )}
@@ -473,13 +547,27 @@ const styles = StyleSheet.create({
   summaryCard: { backgroundColor: '#eff6ff', borderWidth: 1, borderColor: '#93c5fd', borderRadius: 10, padding: 13, marginTop: 14 },
   summaryTitle: { fontSize: 13, fontWeight: '700', color: '#1e3a8a', marginBottom: 5 },
   draftCard: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dbe4dc', borderRadius: 10, padding: 13, marginTop: 10 },
+  failedCard: { borderColor: '#dc2626', borderWidth: 2 },
+  memberFailBadge: { alignSelf: 'flex-start', marginTop: 6, backgroundColor: '#dc2626', color: '#fff', fontSize: 11, fontWeight: '800', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, overflow: 'hidden' },
   memberRecords: { marginTop: 12, padding: 10, backgroundColor: '#f8fafc', borderRadius: 8, borderWidth: 1, borderColor: '#e2e8f0' },
   recordsTitle: { fontSize: 12, fontWeight: '700', color: '#334155', marginBottom: 6 },
   recordLine: { paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: '#e2e8f0' },
+  recordLineFailed: { backgroundColor: '#fef2f2', paddingHorizontal: 6, borderRadius: 6 },
+  tagRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   recordHash: { fontSize: 12, fontWeight: '800', color: '#1d4ed8' },
+  recordHashFailed: { fontSize: 12, fontWeight: '900', color: '#b91c1c' },
+  failedPill: { backgroundColor: '#dc2626', color: '#fff', fontSize: 10, fontWeight: '900', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, overflow: 'hidden' },
   recordText: { fontSize: 12, color: '#334155', marginTop: 3 },
   recordStatus: { fontSize: 11, color: '#64748b', marginTop: 2 },
-  recordError: { fontSize: 11, color: '#b91c1c', marginTop: 3 },
+  recordError: { fontSize: 11, color: '#b91c1c', marginTop: 3, lineHeight: 16 },
+  failBox: { backgroundColor: '#fef2f2', borderWidth: 2, borderColor: '#dc2626', borderRadius: 12, padding: 13, marginBottom: 12 },
+  failTitle: { fontSize: 15, fontWeight: '900', color: '#b91c1c' },
+  failHelp: { fontSize: 12, color: '#7f1d1d', lineHeight: 18, marginTop: 4, marginBottom: 4 },
+  failRow: { flexDirection: 'row', gap: 8, paddingVertical: 8, borderTopWidth: 1, borderTopColor: '#fecaca' },
+  failTag: { minWidth: 52, height: 26, lineHeight: 26, textAlign: 'center', backgroundColor: '#dc2626', color: '#fff', fontSize: 12, fontWeight: '900', borderRadius: 6, overflow: 'hidden', paddingHorizontal: 6 },
+  failName: { fontSize: 13, fontWeight: '800', color: '#111827' },
+  failMeta: { fontSize: 11, color: '#64748b', marginTop: 2 },
+  failButton: { minHeight: 46, backgroundColor: '#b91c1c', borderRadius: 10, alignItems: 'center', justifyContent: 'center', marginTop: 10, paddingHorizontal: 12, paddingVertical: 10 },
   ledgerCard: { backgroundColor: '#fff7ed', borderWidth: 1, borderColor: '#fdba74', borderRadius: 10, padding: 13, marginTop: 12 },
   ledgerTitle: { fontSize: 14, fontWeight: '800', color: '#9a3412', marginBottom: 6 },
   overdueCard: { borderColor: '#dc2626', borderWidth: 1, backgroundColor: '#fef2f2' },

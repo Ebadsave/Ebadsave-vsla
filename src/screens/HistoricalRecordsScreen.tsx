@@ -54,6 +54,10 @@ const typeFromStandard = (r: HistoricalFinancialTransactionRecord): EntryType =>
   r.historical_type === 'savings' ? 'savings' :
   r.historical_type === 'loan_disbursement' ? 'loan_disbursement' : 'loan_balance';
 const labelFor = (type: EntryType) => labels[type].title;
+// Every record carries a # tag so an error can be reported and the record found again.
+// #H = standard historical entry, #E = fine / insurance / external loan, #B = previous-loan balance.
+const tagFor = (e: Pick<Entry, 'kind' | 'id'>) =>
+  `#${e.kind === 'standard' ? 'H' : e.kind === 'extra' ? 'E' : 'B'}${e.id}`;
 
 export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   const { groupId, executiveMemberId } = route.params;
@@ -105,9 +109,9 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     try {
       const outside = await getHistoricalOutsideChecklist(groupId);
       const lines: string[] = [
-        ...outside.legacy.map(r => `${r.historical_type === 'savings' ? 'Savings' : r.historical_type === 'loan_disbursement' ? 'Loan Issued' : 'Repayment'} · ${r.member_name || 'Member'} · ${money(r.amount)}`),
-        ...outside.extras.map(r => `${r.entry_type === 'fine' ? 'Fine' : 'Insurance'} · ${r.member_name || 'Member'} · ${money(r.amount)}`),
-        ...outside.snapshots.map(r => `Previous Loan · ${r.member_name || 'Member'} · ${money(r.balance)}`),
+        ...outside.legacy.map(r => `#H${r.id} · ${r.historical_type === 'savings' ? 'Savings' : r.historical_type === 'loan_disbursement' ? 'Loan Issued' : 'Repayment'} · ${r.member_name || 'Member'} · ${money(r.amount)}`),
+        ...outside.extras.map(r => `#E${r.id} · ${r.entry_type === 'fine' ? 'Fine' : 'Insurance'} · ${r.member_name || 'Member'} · ${money(r.amount)}`),
+        ...outside.snapshots.map(r => `#B${r.id} · Previous Loan · ${r.member_name || 'Member'} · ${money(r.balance)}`),
       ];
       if (lines.length === 0) { Alert.alert('Already matches', 'Nothing was found outside Check All Records.'); return; }
       setCleanupLines(lines);
@@ -244,7 +248,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   const filteredRecords = useMemo(() => {
     const q = recordSearch.trim().toLocaleLowerCase();
     if (!q) return records;
-    return records.filter(r => [r.member_name, r.member_number, r.lender_name, r.source_reference, r.source_notes, labelFor(r.type), displayDate(r.date), String(r.amount)]
+    return records.filter(r => [tagFor(r), r.member_name, r.member_number, r.lender_name, r.source_reference, r.source_notes, labelFor(r.type), displayDate(r.date), String(r.amount)]
       .some(v => String(v || '').toLocaleLowerCase().includes(q)));
   }, [records, recordSearch]);
 
@@ -266,6 +270,20 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
 
   const save = async () => {
     if (historicalLocked) { Alert.alert('Historical setup locked', 'The second meeting has been closed. New historical entries are no longer allowed.'); return; }
+    // Direct savings / loan-issued saving is switched off in the database layer.
+    // New entries of these types are made in Historical Ledger Migration and
+    // imported to the books with Chairperson approval.
+    if (!editing && (type === 'savings' || type === 'loan_disbursement')) {
+      Alert.alert(
+        'Use Historical Ledger Migration',
+        `${labelFor(type)} is now entered in Historical Ledger Migration, then imported to the books with Chairperson approval.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Open Migration', onPress: () => navigation.navigate('HistoricalMigration', { groupId, executiveMemberId }) },
+        ],
+      );
+      return;
+    }
     if (type !== 'external_loan' && !selectedMemberId) { Alert.alert('Choose a member', 'Tap a member photo first.'); return; }
     const iso = toIsoDate(date);
     if (!iso) { Alert.alert('Date is not correct', 'Enter date as DD-MM-YYYY, for example 17-04-2025.'); return; }
@@ -332,7 +350,8 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
       resetForm();
       await loadData();
     } catch (e) {
-      Alert.alert('Could not save', e instanceof Error ? e.message : 'Please check the entry.');
+      const failedTag = editing ? ` [${tagFor(editing)} FAILED]` : '';
+      Alert.alert(`Could not save${failedTag}`, e instanceof Error ? e.message : 'Please check the entry.');
     } finally { setSaving(false); }
   };
 
@@ -377,8 +396,9 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
       setDeleteTarget(null);
       await loadData();
     } catch (e) {
+      const failedTag = deleteTarget ? ` [${tagFor(deleteTarget)} FAILED]` : '';
       setDeleteTarget(null);
-      Alert.alert('Could not delete', e instanceof Error ? e.message : 'Please try again.');
+      Alert.alert(`Could not delete${failedTag}`, e instanceof Error ? e.message : 'Please try again.');
     }
   };
 
@@ -393,6 +413,8 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         <Text style={{color:'#fff',fontSize:15,fontWeight:'900'}}>📚 Open Historical Ledger Migration</Text>
         <Text style={{color:'#dcfce7',fontSize:12,marginTop:4}}>Register evidence • prepare drafts • submit for verification</Text>
       </TouchableOpacity>
+
+      <ImportToBooksCard groupId={groupId} executiveMemberId={executiveMemberId} navigation={navigation} />
 
       <Text style={styles.sectionTitle}>📊 Imported history totals</Text>
       <View style={styles.summaryCard}>
@@ -423,7 +445,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         <Text style={{color:'#991b1b',fontSize:11,marginTop:4,textAlign:'center'}}>Removes every entry that is not in Check All Records. Chairperson PIN required.</Text>
       </TouchableOpacity>}
 
-      <Text style={styles.sectionTitle}>{editing ? '✏️ Edit entry' : '➕ Add historical entry'}</Text>
+      <Text style={styles.sectionTitle}>{editing ? `✏️ Edit entry ${tagFor(editing)}` : '➕ Add historical entry'}</Text>
       <View style={styles.formCard}>
         <View style={styles.typeGrid}>
           {(['savings','loan_balance','fine','insurance','external_loan'] as EntryType[]).map(t =>
@@ -434,6 +456,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
             </TouchableOpacity>
           )}
         </View>
+        {type === 'savings' && !editing && <View style={styles.balanceBox}><Text style={styles.balanceLabel}>🪙 SAVINGS ARE ENTERED IN HISTORICAL LEDGER MIGRATION</Text><Text style={styles.help}>Tap Save Entry to open Historical Ledger Migration. After review, use Import to Books above (Chairperson approval) and the totals will appear on Home.</Text></View>}
         {type !== 'external_loan' && <>
           <Text style={styles.label}>👤 Member — tap photo</Text>
           <TouchableOpacity style={styles.memberSelect} onPress={() => setMemberPickerVisible(true)} activeOpacity={0.85}>
@@ -485,16 +508,17 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         <Text style={styles.label}>📅 Date (DD-MM-YYYY)</Text><TextInput value={date} onChangeText={setDate} style={styles.input} placeholder="DD-MM-YYYY" keyboardType="numbers-and-punctuation"/>
         <Text style={styles.label}>Notes (optional)</Text><TextInput value={notes} onChangeText={setNotes} style={[styles.input,styles.notes]} placeholder="Optional note" multiline/>
         <TouchableOpacity onPress={save} disabled={saving||historicalLocked} style={[styles.saveButton,{backgroundColor:labels[type].color},saving&&styles.disabled]}>
-          <Text style={styles.saveIcon}>{saving?'⏳':'💾'}</Text><Text style={styles.saveText}>{saving?'Saving…':editing?'Save Changes':'Save Entry'}</Text>
+          <Text style={styles.saveIcon}>{saving?'⏳':'💾'}</Text><Text style={styles.saveText}>{saving?'Saving…':editing?'Save Changes':(type==='savings'||type==='loan_disbursement')?'Open Historical Migration':'Save Entry'}</Text>
         </TouchableOpacity>
         {editing && <TouchableOpacity onPress={resetForm} style={styles.cancelEdit}><Text style={styles.cancelEditText}>Cancel edit</Text></TouchableOpacity>}
       </View>
 
       <View style={styles.recentHeader}><Text style={styles.sectionTitle}>📚 Recent imported entries</Text><TouchableOpacity onPress={() => void loadData()} style={styles.refresh}><Text style={styles.refreshText}>↻ Refresh</Text></TouchableOpacity></View>
-      <TextInput value={recordSearch} onChangeText={setRecordSearch} style={styles.input} placeholder="🔎 Search name, member number, type, date, reference…" returnKeyType="search"/>
-      {!filteredRecords.length ? <View style={styles.empty}><Text style={styles.emptyTitle}>{records.length?'No matching records':'No entries yet'}</Text><Text style={styles.help}>{records.length?'Try another name, number, type, date, or reference.':'Start entering records from the physical passbooks.'}</Text></View> :
+      <TextInput value={recordSearch} onChangeText={setRecordSearch} style={styles.input} placeholder="🔎 Search # tag, name, member number, type, date, reference…" returnKeyType="search"/>
+      {!filteredRecords.length ? <View style={styles.empty}><Text style={styles.emptyTitle}>{records.length?'No matching records':'No entries yet'}</Text><Text style={styles.help}>{records.length?'Try another # tag, name, number, type, date, or reference.':'Start entering records from the physical passbooks.'}</Text></View> :
         filteredRecords.map(r => <View key={`${r.kind}-${r.id}`} style={styles.entryCard}>
           <View style={styles.entryTop}><View style={[styles.entryTypePill,{backgroundColor:labels[r.type].bg}]}><Text style={{fontSize:17}}>{labels[r.type].icon}</Text><Text style={[styles.entryTypeText,{color:labels[r.type].color}]}>{labelFor(r.type)}</Text></View><Text style={styles.entryAmount}>{money(r.amount)}</Text></View>
+          <Text style={styles.entryTag}>{tagFor(r)}</Text>
           <Text style={styles.entryMember}>{r.member_name||r.lender_name||'Group liability'} {r.member_number?`· ${r.member_number}`:''}</Text>
           <Text style={styles.entryMeta}>{r.kind==='snapshot'?'Report date':'Date'}: {displayDate(r.date)}</Text>
           {r.type==='fine' && <Text style={styles.entryMeta}>Reason: {r.fine_reason||'Other'}</Text>}
@@ -561,7 +585,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   <Modal visible={!!deleteTarget} transparent animationType="fade" onRequestClose={() => setDeleteTarget(null)}>
     <View style={styles.modalShade}><View style={styles.deleteModal}>
       <Text style={styles.deleteModalIcon}>🗑️</Text><Text style={styles.modalTitle}>Delete this?</Text>
-      <Text style={styles.deleteQuestion}>Delete this? {money(deleteTarget?.amount||0)} {deleteTarget?labelFor(deleteTarget.type):'entry'} for {deleteTarget?.member_name||deleteTarget?.lender_name||'the group'}?</Text>
+      <Text style={styles.deleteQuestion}>Delete {deleteTarget?tagFor(deleteTarget):''}? {money(deleteTarget?.amount||0)} {deleteTarget?labelFor(deleteTarget.type):'entry'} for {deleteTarget?.member_name||deleteTarget?.lender_name||'the group'}?</Text>
       <Text style={styles.help}>The record will be marked deleted, not erased. Group totals will be recalculated.</Text>
       <View style={styles.confirmRow}>
         <TouchableOpacity onPress={() => setDeleteTarget(null)} style={styles.noButtonLarge}><Text style={styles.noTextLarge}>NO</Text></TouchableOpacity>
@@ -579,7 +603,7 @@ const styles = StyleSheet.create({
   formCard:{backgroundColor:'#fff',borderRadius:16,padding:14,borderWidth:1,borderColor:'#e2e8f0',marginBottom:20},typeGrid:{flexDirection:'row',flexWrap:'wrap',gap:8},typeButton:{width:'31.5%',minHeight:92,borderWidth:2,borderRadius:13,alignItems:'center',justifyContent:'center',padding:7},typeIcon:{fontSize:27},typeText:{fontSize:12,fontWeight:'900',textAlign:'center',marginTop:5},label:{color:'#334155',fontSize:13,fontWeight:'800',marginTop:14,marginBottom:6},input:{minHeight:48,borderRadius:10,borderWidth:1,borderColor:'#cbd5e1',backgroundColor:'#fff',paddingHorizontal:12,color:'#111827',fontSize:16},notes:{minHeight:65,textAlignVertical:'top',paddingTop:10},memberSelect:{flexDirection:'row',alignItems:'center',gap:11,borderWidth:2,borderColor:'#94a3b8',borderRadius:13,padding:10,marginTop:2},selectedPhoto:{width:58,height:58,borderRadius:29},selectedPhotoPlaceholder:{width:58,height:58,borderRadius:29,backgroundColor:'#e2e8f0',alignItems:'center',justifyContent:'center'},photoEmoji:{fontSize:27},memberName:{fontSize:15,fontWeight:'900',color:'#111827'},memberNumber:{fontSize:12,color:'#64748b',marginTop:3},pickArrow:{fontSize:24,color:'#166534',fontWeight:'900'},calculated:{marginTop:10,padding:12,borderRadius:11,backgroundColor:'#f0fdf4',borderColor:'#86efac',borderWidth:1},calculatedLabel:{fontSize:11,fontWeight:'900',color:'#166534'},calculatedValue:{fontSize:22,fontWeight:'900',color:'#14532d',marginTop:3},balanceBox:{marginTop:12,padding:12,borderRadius:12,backgroundColor:'#fff7ed',borderColor:'#fdba74',borderWidth:1},balanceLabel:{fontSize:12,fontWeight:'900',color:'#9a3412'},balanceValue:{fontSize:22,fontWeight:'900',color:'#9a3412',marginTop:4},
   loanComparison:{marginTop:12,padding:13,borderRadius:12,backgroundColor:'#eff6ff',borderWidth:1,borderColor:'#93c5fd'},loanComparisonTitle:{color:'#1e40af',fontSize:13,fontWeight:'900',marginBottom:8},loanComparisonLine:{color:'#1e293b',fontSize:13,fontWeight:'800',marginTop:6},loanComparisonDate:{color:'#64748b',fontSize:11,marginTop:3,lineHeight:16},loanComparisonAmount:{color:'#166534',fontSize:22,fontWeight:'900',marginTop:5},negativeAmount:{color:'#dc2626'},
   reasonRow:{flexDirection:'row',gap:8},reasonButton:{flex:1,borderWidth:1,borderColor:'#fecaca',borderRadius:11,paddingVertical:12,alignItems:'center',backgroundColor:'#fff'},reasonButtonActive:{backgroundColor:'#fee2e2',borderWidth:2,borderColor:'#b91c1c'},reasonIcon:{fontSize:24},reasonText:{fontSize:13,fontWeight:'900',color:'#991b1b',marginTop:4},saveButton:{minHeight:55,borderRadius:13,alignItems:'center',justifyContent:'center',flexDirection:'row',gap:9,marginTop:20},saveIcon:{fontSize:23},saveText:{color:'#fff',fontSize:17,fontWeight:'900'},disabled:{opacity:.6},cancelEdit:{marginTop:9,alignItems:'center',padding:12},cancelEditText:{color:'#475569',fontWeight:'800'},
-  recentHeader:{flexDirection:'row',alignItems:'center',justifyContent:'space-between'},refresh:{padding:9,backgroundColor:'#dcfce7',borderRadius:9},refreshText:{color:'#166534',fontWeight:'900'},entryCard:{backgroundColor:'#fff',borderRadius:14,borderWidth:1,borderColor:'#e2e8f0',padding:13,marginBottom:9},entryTop:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:8},entryTypePill:{flexDirection:'row',alignItems:'center',gap:6,paddingVertical:6,paddingHorizontal:8,borderRadius:9,flexShrink:1},entryTypeText:{fontWeight:'900',fontSize:12},entryAmount:{fontSize:16,fontWeight:'900',color:'#111827'},entryMember:{fontSize:14,fontWeight:'900',color:'#1f2937',marginTop:9},entryMeta:{fontSize:12,color:'#64748b',marginTop:4,lineHeight:17},audit:{fontSize:11,color:'#1d4ed8',fontWeight:'800',marginTop:5},actions:{flexDirection:'row',gap:10,marginTop:12},editButton:{flex:1,backgroundColor:'#dbeafe',borderRadius:10,minHeight:43,alignItems:'center',justifyContent:'center',flexDirection:'row',gap:6},deleteButton:{flex:1,backgroundColor:'#fee2e2',borderRadius:10,minHeight:43,alignItems:'center',justifyContent:'center',flexDirection:'row',gap:6},actionIcon:{fontSize:18},editText:{color:'#1d4ed8',fontWeight:'900'},deleteText:{color:'#b91c1c',fontWeight:'900'},empty:{backgroundColor:'#fff',padding:15,borderRadius:12},emptyTitle:{fontWeight:'900',color:'#334155'},help:{fontSize:12,color:'#64748b',lineHeight:17,marginTop:6},backButton:{minHeight:48,borderWidth:1,borderColor:'#cbd5e1',borderRadius:12,alignItems:'center',justifyContent:'center',marginTop:12},backText:{fontSize:14,fontWeight:'900',color:'#334155'},
+  recentHeader:{flexDirection:'row',alignItems:'center',justifyContent:'space-between'},refresh:{padding:9,backgroundColor:'#dcfce7',borderRadius:9},refreshText:{color:'#166534',fontWeight:'900'},entryCard:{backgroundColor:'#fff',borderRadius:14,borderWidth:1,borderColor:'#e2e8f0',padding:13,marginBottom:9},entryTop:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:8},entryTypePill:{flexDirection:'row',alignItems:'center',gap:6,paddingVertical:6,paddingHorizontal:8,borderRadius:9,flexShrink:1},entryTypeText:{fontWeight:'900',fontSize:12},entryAmount:{fontSize:16,fontWeight:'900',color:'#111827'},entryTag:{alignSelf:'flex-start',marginTop:8,backgroundColor:'#dbeafe',color:'#1d4ed8',fontSize:12,fontWeight:'900',paddingHorizontal:8,paddingVertical:3,borderRadius:6,overflow:'hidden'},entryMember:{fontSize:14,fontWeight:'900',color:'#1f2937',marginTop:9},entryMeta:{fontSize:12,color:'#64748b',marginTop:4,lineHeight:17},audit:{fontSize:11,color:'#1d4ed8',fontWeight:'800',marginTop:5},actions:{flexDirection:'row',gap:10,marginTop:12},editButton:{flex:1,backgroundColor:'#dbeafe',borderRadius:10,minHeight:43,alignItems:'center',justifyContent:'center',flexDirection:'row',gap:6},deleteButton:{flex:1,backgroundColor:'#fee2e2',borderRadius:10,minHeight:43,alignItems:'center',justifyContent:'center',flexDirection:'row',gap:6},actionIcon:{fontSize:18},editText:{color:'#1d4ed8',fontWeight:'900'},deleteText:{color:'#b91c1c',fontWeight:'900'},empty:{backgroundColor:'#fff',padding:15,borderRadius:12},emptyTitle:{fontWeight:'900',color:'#334155'},help:{fontSize:12,color:'#64748b',lineHeight:17,marginTop:6},backButton:{minHeight:48,borderWidth:1,borderColor:'#cbd5e1',borderRadius:12,alignItems:'center',justifyContent:'center',marginTop:12},backText:{fontSize:14,fontWeight:'900',color:'#334155'},
   lockedNotice:{backgroundColor:'#fee2e2',borderColor:'#ef4444',borderWidth:1,borderRadius:10,padding:12,marginBottom:12},lockedTitle:{color:'#991b1b',fontWeight:'900'},lockedText:{color:'#991b1b',marginTop:4},
   modalShade:{flex:1,backgroundColor:'rgba(15,23,42,.6)',justifyContent:'center',padding:14},memberTabs:{flexDirection:'row',gap:8,marginTop:12,marginBottom:4},memberTab:{flex:1,minHeight:42,borderRadius:10,borderWidth:1,borderColor:'#cbd5e1',alignItems:'center',justifyContent:'center',backgroundColor:'#f8fafc'},memberTabActive:{backgroundColor:'#166534',borderColor:'#166534'},memberTabText:{fontSize:13,fontWeight:'900',color:'#334155'},memberTabTextActive:{color:'#fff'},memberModal:{maxHeight:'88%',backgroundColor:'#fff',borderRadius:18,padding:15},modalTitle:{fontSize:21,fontWeight:'900',color:'#111827',textAlign:'center',marginBottom:7},photoGrid:{flexDirection:'row',flexWrap:'wrap',justifyContent:'space-between',marginTop:12},photoTile:{width:'31.5%',alignItems:'center',padding:7,marginBottom:9,borderWidth:1,borderColor:'#e2e8f0',borderRadius:12,backgroundColor:'#fff'},photoTileActive:{borderWidth:2,borderColor:'#16a34a',backgroundColor:'#f0fdf4'},memberPhoto:{width:66,height:66,borderRadius:33},memberPhotoEmpty:{width:66,height:66,borderRadius:33,backgroundColor:'#e2e8f0',alignItems:'center',justifyContent:'center'},photoName:{fontSize:11,fontWeight:'900',color:'#111827',textAlign:'center',marginTop:6},photoNumber:{fontSize:10,color:'#64748b',marginTop:3},noButton:{minHeight:46,backgroundColor:'#e2e8f0',borderRadius:11,alignItems:'center',justifyContent:'center',marginTop:12},noText:{fontSize:15,fontWeight:'900',color:'#334155'},deleteModal:{backgroundColor:'#fff',borderRadius:20,padding:20,alignItems:'center'},deleteModalIcon:{fontSize:45,marginBottom:6},deleteQuestion:{fontSize:17,fontWeight:'800',textAlign:'center',color:'#334155',lineHeight:24,marginTop:8},confirmRow:{flexDirection:'row',gap:12,width:'100%',marginTop:18},noButtonLarge:{flex:1,minHeight:58,backgroundColor:'#e2e8f0',borderRadius:12,alignItems:'center',justifyContent:'center'},noTextLarge:{fontSize:17,fontWeight:'900',color:'#334155'},yesButtonLarge:{flex:1,minHeight:58,backgroundColor:'#b91c1c',borderRadius:12,alignItems:'center',justifyContent:'center'},yesTextLarge:{fontSize:16,fontWeight:'900',color:'#fff'},
 });
