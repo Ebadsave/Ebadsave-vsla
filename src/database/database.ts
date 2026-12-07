@@ -2710,22 +2710,28 @@ export async function deleteManualFundEntry(groupId: number, id: number): Promis
 export type FundBreakdown = {
   loanFundPending: boolean;       // true until a box cash count has been entered
   cashInBox: number | null;       // latest cash_in_box_count (a new count REPLACES the old one)
-  otherIncome: number;
-  expenditure: number;
+  income: number;                 // manual other income + confirmed old-book "other money received"
+  externalLoan: number;           // external loans received (old book / entered)
+  expenditure: number;            // manual expenditure + confirmed old-book "money spent"
   usedBox: number;                // shown for information, NOT part of the formula
-  loanFund: number | null;        // (cashInBox + otherIncome) - expenditure, null while pending
+  loanFund: number | null;        // = cash counted in the box. Expenditure is NOT taken off it.
   currentLoan: number;
-  insuranceFund: number;
   finesFund: number;
+  insuranceFund: number;          // kept SEPARATE: it is not part of Fund Balance
   fundBalance: number | null;     // null while pending
 };
 
+/**
+ * Fund Balance = Cash in Box + Current Loan + External Loan + Income + Fines - Expenditure
+ * Insurance stays separate (shown on its own, never added in).
+ * It is PENDING until the cash in the box has been counted.
+ */
 export async function getFundBreakdown(
   groupId: number,
   hist: HistoricalAmounts,
 ): Promise<FundBreakdown> {
   const db = await getDatabase();
-  const sums = await db.getAllAsync<{ category: string; total: number }>(
+  const manual = await db.getAllAsync<{ category: string; total: number }>(
     `SELECT category, COALESCE(SUM(amount), 0) AS total
      FROM manual_fund_entries
      WHERE group_id = ? AND is_deleted = 0 AND category IN ('other_income','expenditure','used_box')
@@ -2736,19 +2742,33 @@ export async function getFundBreakdown(
      WHERE group_id = ? AND is_deleted = 0 AND category = 'cash_in_box_count'
      ORDER BY id DESC LIMIT 1`, groupId,
   );
+  // Old-book "Other money received" / "Money spent" that have been CONFIRMED.
+  const recorded = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT category, COALESCE(SUM(amount), 0) AS total
+     FROM historical_migration_drafts
+     WHERE group_id = ? AND status = 'approved' AND category IN ('group_income','group_expense')
+     GROUP BY category`, groupId,
+  );
+  const external = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM historical_extra_entries
+     WHERE group_id = ? AND entry_type = 'external_loan' AND is_deleted = 0`, groupId,
+  );
   const by: Record<string, number> = {};
-  for (const r of sums) by[r.category] = Number(r.total) || 0;
-  const otherIncome = by.other_income ?? 0;
-  const expenditure = by.expenditure ?? 0;
+  for (const r of manual) by[r.category] = Number(r.total) || 0;
+  for (const r of recorded) by[r.category] = Number(r.total) || 0;
+  const income = (by.other_income ?? 0) + (by.group_income ?? 0);
+  const expenditure = (by.expenditure ?? 0) + (by.group_expense ?? 0);
+  const externalLoan = Number(external?.total) || 0;
   const usedBox = by.used_box ?? 0;
   const cashInBox = latestCount ? Number(latestCount.amount) || 0 : null;
   const pending = cashInBox === null;
-  const loanFund = pending ? null : cashInBox + otherIncome - expenditure;
-  // Expenditure is already deducted inside Loan Fund, so it is NOT subtracted again here.
-  const fundBalance = loanFund === null ? null : loanFund + hist.currentLoan + hist.insurance + hist.fines;
+  const fundBalance = cashInBox === null
+    ? null
+    : cashInBox + hist.currentLoan + externalLoan + income + hist.fines - expenditure;
   return {
-    loanFundPending: pending, cashInBox, otherIncome, expenditure, usedBox, loanFund,
-    currentLoan: hist.currentLoan, insuranceFund: hist.insurance, finesFund: hist.fines, fundBalance,
+    loanFundPending: pending, cashInBox, income, externalLoan, expenditure, usedBox,
+    loanFund: cashInBox, currentLoan: hist.currentLoan, finesFund: hist.fines,
+    insuranceFund: hist.insurance, fundBalance,
   };
 }
 
@@ -3798,7 +3818,7 @@ const BACKUP_TABLES = [
   'member_auth_attempts', 'member_transaction_signatures', 'app_access_sessions',
   'app_access_authorizers', 'meeting_attendance', 'meeting_closures',
   'financial_accounts', 'financial_collections', 'financial_collection_items',
-  'financial_transactions', 'historical_transaction_imports', 'historical_extra_entries', 'historical_member_loan_balances', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'financial_transaction_reversals', 'receipts',
+  'financial_transactions', 'historical_transaction_imports', 'historical_extra_entries', 'historical_member_loan_balances', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'financial_transaction_reversals', 'receipts',
   'notification_queue', 'notification_delivery', 'meeting_audit_records',
   'sync_queue', 'member_passbook_records', 'member_statement_records',
   'loan_interest_charges', 'meeting_loan_interest_charges', 'loan_policy_settings', 'loan_committee_members', 'loan_applications',
@@ -3858,6 +3878,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
+    'manual_fund_entries', 'historical_corrections_log',
   ]);
   const memberTables = new Set([
     'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history',
@@ -3985,7 +4006,7 @@ export async function restoreGroupDatabaseBackup(
     throw new Error('Backup group identity does not match the requested KYA group. No local data was changed.');
   }
 
-  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures']);
+  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log']);
   for (const table of BACKUP_TABLES) {
     if (!Array.isArray(parsed.tables[table])) {
       if (optionalNewTables.has(table)) parsed.tables[table] = [];
@@ -4043,6 +4064,7 @@ export async function restoreGroupDatabaseBackup(
     'member_opening_balances', 'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
+    'manual_fund_entries', 'historical_corrections_log',
   ]);
   const backupMeetingIds = new Set(
     (parsed.tables.group_meetings as Record<string, unknown>[]).map((meeting) => Number(meeting.id)),
@@ -6690,7 +6712,7 @@ export async function getHomeDashboardSummary(
       loanRepayment: 0,
       socialFund: 0,
       fines: historical.fines,
-      externalFund: breakdown.otherIncome,
+      externalFund: breakdown.externalLoan,
       expenditureFund: -breakdown.expenditure,
       insuranceFund: historical.insurance,
       fundBalance: loanFundPending ? 0 : (breakdown.fundBalance ?? 0),
