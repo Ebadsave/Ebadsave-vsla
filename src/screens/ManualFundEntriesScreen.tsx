@@ -15,10 +15,10 @@ type Props = {
 };
 
 const CATEGORIES: Array<{ key: ManualFundCategory; label: string; help: string }> = [
-  { key: 'cash_in_box_count', label: 'Cash counted in box', help: 'Counted at the first meeting. A new count replaces the old one.' },
-  { key: 'other_income', label: 'Other income', help: 'Income that is not in the old book. Adds to Loan Fund.' },
-  { key: 'expenditure', label: 'Expenditure', help: 'Money spent. Deducted from Loan Fund.' },
-  { key: 'used_box', label: 'Used box / other box', help: 'Recorded for information only. Not added to Loan Fund.' },
+  { key: 'cash_in_box_count', label: 'Cash counted in box', help: 'Counted at the first meeting. A new count replaces the old one. This is the Cash in Box.' },
+  { key: 'other_income', label: 'Other income', help: 'Income that is not in the old book. Added to Fund Balance.' },
+  { key: 'expenditure', label: 'Expenditure', help: 'Money spent. Subtracted in Fund Balance (it is not taken off the Cash in Box).' },
+  { key: 'used_box', label: 'Used box / other box', help: 'Recorded for information only. Not part of Fund Balance.' },
 ];
 
 const n = (v: number | null) => (v === null ? 'PENDING' : `${cur()} ${v.toLocaleString()}`);
@@ -83,15 +83,15 @@ export default function ManualFundEntriesScreen({ route, navigation }: Props) {
           {!oldBookConfirmed ? (
             <Text style={s.small}>Old-book records are not all confirmed yet, so loan, insurance and fines below are CONFIRMED amounts only. Home shows PENDING until everything is confirmed.</Text>
           ) : null}
-          <Row l="Cash counted in box" v={n(breakdown.cashInBox)} />
-          <Row l="+ Other income" v={n(breakdown.otherIncome)} />
+          <Row l="Cash in Box (Loan Fund)" v={n(breakdown.cashInBox)} bold />
+          <Row l="+ Current Loan" v={n(breakdown.currentLoan)} />
+          <Row l="+ External Loan" v={n(breakdown.externalLoan)} />
+          <Row l="+ Income" v={n(breakdown.income)} />
+          <Row l="+ Fines" v={n(breakdown.finesFund)} />
           <Row l="- Expenditure" v={n(breakdown.expenditure)} />
-          <Row l="= Loan Fund (Cash in Box)" v={n(breakdown.loanFund)} bold />
-          <Row l="+ Total Current Loan (money out)" v={n(breakdown.currentLoan)} />
-          <Row l="+ Insurance Fund" v={n(breakdown.insuranceFund)} />
-          <Row l="+ Fines Fund" v={n(breakdown.finesFund)} />
           <Row l="= Fund Balance" v={n(breakdown.fundBalance)} bold />
-          <Text style={s.small}>Expenditure is deducted once, inside Loan Fund. Used box (info only): {n(breakdown.usedBox)}</Text>
+          <Row l="Insurance Fund (separate)" v={n(breakdown.insuranceFund)} />
+          <Text style={s.small}>Fund Balance = Cash in Box + Current Loan + External Loan + Income + Fines - Expenditure. Insurance stays separate. Used box (info only): {n(breakdown.usedBox)}</Text>
         </View>
       )}
 

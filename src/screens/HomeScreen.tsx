@@ -651,23 +651,32 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
             {dashboard.fundBreakdown ? (
               <>
                 <Text style={styles.statusText}>
-                  Loan Fund: {dashboard.loanFundPending
+                  Cash in Box (Loan Fund): {dashboard.loanFundPending
                     ? 'PENDING (waiting for the box count at the first meeting)'
                     : money(dashboard.currency, dashboard.loanFund)}
                 </Text>
                 <Text style={styles.statusText}>
-                  + Total Current Loan: {shown(dashboard.fundBreakdown.currentLoan)}
+                  + Current Loan: {shown(dashboard.fundBreakdown.currentLoan)}
                 </Text>
                 <Text style={styles.statusText}>
-                  + Insurance Fund: {shown(dashboard.fundBreakdown.insuranceFund)}
+                  + External Loan: {money(dashboard.currency, dashboard.fundBreakdown.externalLoan)}
                 </Text>
                 <Text style={styles.statusText}>
-                  + Fines Fund: {shown(dashboard.fundBreakdown.finesFund)}
+                  + Income: {money(dashboard.currency, dashboard.fundBreakdown.income)}
+                </Text>
+                <Text style={styles.statusText}>
+                  + Fines: {shown(dashboard.fundBreakdown.finesFund)}
+                </Text>
+                <Text style={styles.statusText}>
+                  - Expenditure: {money(dashboard.currency, dashboard.fundBreakdown.expenditure)}
                 </Text>
                 <Text style={styles.statusText}>
                   = Fund Balance: {dashboard.loanFundPending
                     ? PENDING_LABEL
                     : money(dashboard.currency, dashboard.fundBalance)}
+                </Text>
+                <Text style={styles.statusText}>
+                  Insurance Fund (separate, not in Fund Balance): {shown(dashboard.fundBreakdown.insuranceFund)}
                 </Text>
                 <TouchableOpacity onPress={() => navigateWithGroup('ManualFundEntries')}>
                   <Text style={[styles.statusText, { color: '#166534', fontWeight: '700' }]}>
