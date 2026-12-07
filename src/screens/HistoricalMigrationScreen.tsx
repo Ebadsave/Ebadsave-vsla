@@ -70,7 +70,27 @@ const EMPTY_TOTALS: HistoricalChecklistTotals = {
   confirmedRecords: 0,
   postedRecords: 0,
   allConfirmed: false,
+  historicalPending: false,
   posted: EMPTY_AMOUNTS,
+  totalPaid: 0,
+  externalLoans: 0,
+  cashInBox: null,
+  loanFundPending: true,
+  fundBalance: null,
+  fund: {
+    loanFundPending: true,
+    cashInBox: null,
+    income: 0,
+    externalLoan: 0,
+    expenditure: 0,
+    usedBox: 0,
+    loanFund: null,
+    currentLoan: 0,
+    finesFund: 0,
+    insuranceFund: 0,
+    fundBalance: null,
+  },
+  orphanEntries: 0,
 };
 
 // ONLY 7 BUTTONS
