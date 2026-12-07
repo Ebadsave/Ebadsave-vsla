@@ -967,7 +967,25 @@ async function applyDueNextOfKinBenefits(
    DATABASE INITIALIZATION
    ============================================================ */
 
+let databaseReadyPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+/**
+ * Every query function calls getDatabase(). The schema creation and migrations
+ * below are ~1,300 lines of SQL, and they used to run again on EVERY call, so a
+ * single screen could run them hundreds of times (this is why pages took minutes).
+ * They now run ONCE per app launch; every later call returns the ready database.
+ */
 async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
+  if (!databaseReadyPromise) {
+    databaseReadyPromise = initializeDatabaseSchema().catch((error) => {
+      databaseReadyPromise = null; // allow a retry after a failed start
+      throw error;
+    });
+  }
+  return databaseReadyPromise;
+}
+
+async function initializeDatabaseSchema(): Promise<SQLite.SQLiteDatabase> {
   const db = await dbPromise;
 
   await db.execAsync(`
@@ -1943,7 +1961,47 @@ status TEXT NOT NULL DEFAULT 'active',
     );
     CREATE INDEX IF NOT EXISTS idx_manual_fund_entries_group
       ON manual_fund_entries(group_id, category, is_deleted, id);
+    CREATE INDEX IF NOT EXISTS idx_hist_drafts_group_member
+      ON historical_migration_drafts(group_id, member_id, id);
+    CREATE INDEX IF NOT EXISTS idx_hist_drafts_group_status
+      ON historical_migration_drafts(group_id, status, member_id);
+
+    -- Audit trail of every correction. Never summed into any total.
+    CREATE TABLE IF NOT EXISTS historical_corrections_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      member_number TEXT NOT NULL DEFAULT '',
+      draft_id INTEGER,
+      action TEXT NOT NULL CHECK (action IN ('edit','delete','add')),
+      field_changed TEXT NOT NULL,
+      old_value TEXT NOT NULL DEFAULT '',
+      new_value TEXT NOT NULL DEFAULT '',
+      difference REAL NOT NULL DEFAULT 0,
+      correction_reason TEXT NOT NULL,
+      chairperson_id INTEGER NOT NULL,
+      corrected_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_hist_corrections_group_member
+      ON historical_corrections_log(group_id, member_id, id);
+
+    -- The 2-minute window that starts after a correct Chairperson PIN.
+    CREATE TABLE IF NOT EXISTS historical_correction_trust (
+      group_id INTEGER PRIMARY KEY,
+      chairperson_member_id INTEGER NOT NULL,
+      trusted_until TEXT NOT NULL
+    );
   `);
+
+  // A corrected or voided draft keeps its row (for audit) but is never counted.
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'is_correction', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'replaces_draft_id', 'INTEGER');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'corrected_at', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'corrected_by_chairperson_id', 'INTEGER');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'correction_reason', "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'previous_value', 'REAL');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'voided_at', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'voided_by_chairperson_id', 'INTEGER');
 
   /* ==========================================================
      EXISTING DATABASE MIGRATIONS
@@ -2517,28 +2575,44 @@ export type HistoricalFinancialSummary = {
   loanBalances?: number;
 };
 
-export type HistoricalChecklistTotals = {
-  members: number; records: number; savings: number; previousLoan: number;
-  currentLoan: number; paid: number; fines: number; insurance: number;
+export type HistoricalAmounts = {
+  savings: number; previousLoan: number; currentLoan: number;
+  paid: number; fines: number; insurance: number;
 };
 
 /**
- * The totals of "Check All Records - Latest Intake Only". This is the single
- * source of truth for Imported History: the same members, the same drafts and
- * the same "latest import per member and category" rule as the checklist.
+ * Old-book totals. The top-level amounts are the CONFIRMED figures
+ * (status 'approved'); `posted` also counts entries that are typed in but not yet
+ * confirmed. Voided / deleted / replaced rows (status 'rejected') are never counted.
  */
-export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
-  const db = await getDatabase();
+export type HistoricalChecklistTotals = HistoricalAmounts & {
+  members: number;
+  records: number;          // every counted row (confirmed + posted)
+  confirmedRecords: number;
+  postedRecords: number;    // typed in, NOT yet confirmed
+  allConfirmed: boolean;    // there are records and none is waiting for confirmation
+  posted: HistoricalAmounts;
+};
 
-  // ONE query: for every active member and category, take only the drafts of that
-  // member's LATEST import (same rule as before), then add them up per category.
+type TotalsScope = 'confirmed' | 'posted';
+
+/**
+ * ONE query. For every active member and category it takes only the rows of that
+ * member's LATEST import (inside the chosen scope), then adds them up per category.
+ * Total Paid is always calculated: Previous Loan - Current Loan.
+ */
+async function sumLatestHistoricalDrafts(
+  db: SQLite.SQLiteDatabase, groupId: number, scope: TotalsScope,
+): Promise<HistoricalAmounts> {
+  const inScope = scope === 'confirmed' ? "d.status = 'approved'" : "d.status <> 'rejected'";
   const rows = await db.getAllAsync<{ category: string; total: number }>(
     `WITH latest AS (
-       SELECT member_id, category, MAX(import_id) AS import_id
-       FROM historical_migration_drafts
-       WHERE group_id = ? AND member_id IS NOT NULL
-         AND category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
-       GROUP BY member_id, category
+       SELECT d.member_id AS member_id, d.category AS category, MAX(d.import_id) AS import_id
+       FROM historical_migration_drafts d
+       WHERE d.group_id = ? AND d.member_id IS NOT NULL
+         AND d.category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
+         AND ${inScope}
+       GROUP BY d.member_id, d.category
      )
      SELECT d.category AS category, COALESCE(SUM(d.amount), 0) AS total
      FROM historical_migration_drafts d
@@ -2546,30 +2620,45 @@ export async function getHistoricalChecklistTotals(groupId: number): Promise<His
        ON l.member_id = d.member_id AND l.category = d.category AND l.import_id = d.import_id
      JOIN members m
        ON m.id = d.member_id AND m.group_id = ? AND m.status = 'active'
-     WHERE d.group_id = ?
+     WHERE d.group_id = ? AND ${inScope}
      GROUP BY d.category`,
     groupId, groupId, groupId,
   );
+  const by: Record<string, number> = {};
+  for (const r of rows) by[r.category] = Number(r.total) || 0;
+  const previousLoan = by.previous_loan_balance ?? 0;
+  const currentLoan = by.loan_issued ?? 0;
+  return {
+    savings: by.savings ?? 0,
+    previousLoan,
+    currentLoan,
+    paid: Math.max(0, previousLoan - currentLoan),
+    fines: by.fine ?? 0,
+    insurance: by.insurance ?? 0,
+  };
+}
+
+export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
+  const db = await getDatabase();
+  const confirmed = await sumLatestHistoricalDrafts(db, groupId, 'confirmed');
+  const posted = await sumLatestHistoricalDrafts(db, groupId, 'posted');
   const memberRow = await db.getFirstAsync<{ c: number }>(
     `SELECT COUNT(*) AS c FROM members WHERE group_id = ? AND status = 'active'`, groupId,
   );
-  const recordRow = await db.getFirstAsync<{ c: number }>(
-    `SELECT COUNT(*) AS c FROM historical_migration_drafts WHERE group_id = ?`, groupId,
+  const counts = await db.getFirstAsync<{ confirmed: number; waiting: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) AS confirmed,
+            COALESCE(SUM(CASE WHEN status NOT IN ('approved','rejected') THEN 1 ELSE 0 END), 0) AS waiting
+     FROM historical_migration_drafts WHERE group_id = ?`, groupId,
   );
-
-  const by: Record<string, number> = {};
-  for (const r of rows) by[r.category] = Number(r.total) || 0;
-  const savings = by.savings ?? 0;
-  const previousLoan = by.previous_loan_balance ?? 0;
-  const currentLoan = by.loan_issued ?? 0;
-  const fines = by.fine ?? 0;
-  const insurance = by.insurance ?? 0;
-  // Total Paid is always CALCULATED: Previous Loan minus Current Loan.
-  const paid = Math.max(0, previousLoan - currentLoan);
+  const confirmedRecords = Number(counts?.confirmed) || 0;
+  const postedRecords = Number(counts?.waiting) || 0;
+  const records = confirmedRecords + postedRecords;
   return {
+    ...confirmed,
     members: Number(memberRow?.c) || 0,
-    records: Number(recordRow?.c) || 0,
-    savings, previousLoan, currentLoan, paid, fines, insurance,
+    records, confirmedRecords, postedRecords,
+    allConfirmed: records > 0 && postedRecords === 0,
+    posted,
   };
 }
 
@@ -2633,7 +2722,7 @@ export type FundBreakdown = {
 
 export async function getFundBreakdown(
   groupId: number,
-  hist: HistoricalChecklistTotals,
+  hist: HistoricalAmounts,
 ): Promise<FundBreakdown> {
   const db = await getDatabase();
   const sums = await db.getAllAsync<{ category: string; total: number }>(
@@ -2663,6 +2752,566 @@ export async function getFundBreakdown(
   };
 }
 
+/* ============================================================
+   HISTORICAL CORRECTIONS (Chairperson PIN, 2-minute trust)
+   A wrong entry can be corrected at ANY time, even after it was confirmed.
+   The corrected row is updated in place (or voided and replaced), the posted
+   ledger is adjusted to match, and one audit row is written. Voided rows have
+   status 'rejected' and are never counted in any total.
+   ============================================================ */
+
+export type CorrectionReasonCode = 'typing_error' | 'wrong_member' | 'wrong_amount' | 'double_entry' | 'other';
+
+export const CORRECTION_REASONS: Array<{ code: CorrectionReasonCode; label: string }> = [
+  { code: 'typing_error', label: 'Typing error' },
+  { code: 'wrong_member', label: 'Wrong member' },
+  { code: 'wrong_amount', label: 'Wrong amount' },
+  { code: 'double_entry', label: 'Double entry' },
+  { code: 'other', label: 'Other' },
+];
+
+const CORRECTION_TRUST_MS = 2 * 60 * 1000;
+
+export type HistoricalCorrectionLogRow = {
+  id: number; group_id: number; member_id: number; member_number: string;
+  draft_id: number | null; action: 'edit' | 'delete' | 'add'; field_changed: string;
+  old_value: string; new_value: string; difference: number; correction_reason: string;
+  chairperson_id: number; corrected_at: string;
+};
+
+export type HistoricalUnlockResult =
+  | { success: true; trusted_until: string }
+  | Extract<HistoricalChairpersonPinResult, { success: false }>;
+
+/** Starts (or restarts) the 2-minute window for the Chairperson who just proved the PIN. */
+export async function grantHistoricalCorrectionTrust(groupId: number, chairpersonMemberId: number): Promise<string> {
+  const db = await getDatabase();
+  const until = new Date(Date.now() + CORRECTION_TRUST_MS).toISOString();
+  await db.runAsync(
+    `INSERT INTO historical_correction_trust (group_id, chairperson_member_id, trusted_until)
+     VALUES (?, ?, ?)
+     ON CONFLICT(group_id) DO UPDATE SET
+       chairperson_member_id = excluded.chairperson_member_id,
+       trusted_until = excluded.trusted_until`,
+    groupId, chairpersonMemberId, until,
+  );
+  return until;
+}
+
+/** Reuses the existing Chairperson PIN check. A wrong PIN changes nothing. */
+export async function unlockHistoricalCorrections(
+  groupId: number, chairpersonMemberId: number, pin: string,
+): Promise<HistoricalUnlockResult> {
+  const auth = await verifyHistoricalChairpersonPin(groupId, chairpersonMemberId, pin);
+  if (auth.success === false) return auth;
+  const trusted_until = await grantHistoricalCorrectionTrust(groupId, chairpersonMemberId);
+  return { success: true, trusted_until };
+}
+
+export async function getHistoricalCorrectionTrust(
+  groupId: number,
+): Promise<{ chairperson_member_id: number; trusted_until: string } | null> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ chairperson_member_id: number; trusted_until: string }>(
+    'SELECT chairperson_member_id, trusted_until FROM historical_correction_trust WHERE group_id = ? LIMIT 1', groupId,
+  );
+  if (!row || new Date(row.trusted_until).getTime() <= Date.now()) return null;
+  return { chairperson_member_id: Number(row.chairperson_member_id), trusted_until: row.trusted_until };
+}
+
+async function requireCorrectionTrust(groupId: number): Promise<number> {
+  const trust = await getHistoricalCorrectionTrust(groupId);
+  if (!trust) throw new Error('Correction Requires Chairperson Approval. Enter the Chairperson PIN first.');
+  return trust.chairperson_member_id;
+}
+
+function buildCorrectionReason(code: CorrectionReasonCode, text: string): string {
+  const entry = CORRECTION_REASONS.find((r) => r.code === code);
+  if (!entry) throw new Error('Select the reason for the correction.');
+  const detail = String(text ?? '').trim();
+  if (!detail) throw new Error('Please explain the correction.');
+  return `${entry.label}: ${detail}`;
+}
+
+type CorrectionDraftRow = HistoricalMigrationDraft & { member_id: number };
+type CorrectionApprovalRow = {
+  id: number; posting_kind: string;
+  posted_transaction_id: number | null; posted_loan_balance_id: number | null;
+};
+
+async function writeCorrectionLog(db: SQLite.SQLiteDatabase, row: {
+  group_id: number; member_id: number; member_number: string; draft_id: number | null;
+  action: 'edit' | 'delete' | 'add'; field_changed: string; old_value: string; new_value: string;
+  difference: number; reason: string; chairperson_id: number; at: string;
+}): Promise<void> {
+  await db.runAsync(
+    `INSERT INTO historical_corrections_log
+       (group_id, member_id, member_number, draft_id, action, field_changed, old_value, new_value,
+        difference, correction_reason, chairperson_id, corrected_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.group_id, row.member_id, row.member_number, row.draft_id, row.action, row.field_changed,
+    row.old_value, row.new_value, row.difference, row.reason, row.chairperson_id, row.at,
+  );
+}
+
+const CATEGORY_LABEL: Record<string, string> = {
+  savings: 'Savings', previous_loan_balance: 'Previous Loan', loan_issued: 'Current Loan',
+  fine: 'Fines', insurance: 'Insurance',
+};
+
+async function getApprovalForDraft(db: SQLite.SQLiteDatabase, draftId: number): Promise<CorrectionApprovalRow | null> {
+  return db.getFirstAsync<CorrectionApprovalRow>(
+    `SELECT id, posting_kind, posted_transaction_id, posted_loan_balance_id
+     FROM historical_migration_approvals WHERE draft_id = ? LIMIT 1`, draftId,
+  );
+}
+
+/** Changes the amount of ONE draft and, if it was confirmed, the ledger posting made from it. */
+async function applyDraftAmountChange(
+  db: SQLite.SQLiteDatabase, groupId: number, draft: CorrectionDraftRow,
+  approval: CorrectionApprovalRow | null, newAmount: number, chairId: number, reason: string, at: string,
+): Promise<void> {
+  const oldAmount = Number(draft.amount);
+  if (approval) {
+    if (approval.posting_kind === 'opening_savings_balance') {
+      await db.runAsync(
+        'UPDATE member_opening_balances SET opening_savings = ? WHERE group_id = ? AND member_id = ?',
+        newAmount, groupId, draft.member_id,
+      );
+    } else if (approval.posting_kind === 'loan_balance_snapshot' && approval.posted_loan_balance_id) {
+      await db.runAsync(
+        `UPDATE historical_member_loan_balances
+         SET balance = ?, loan_issued_plus_interest = ?, edited_at = ?, edited_by_member_id = ?
+         WHERE id = ?`,
+        newAmount, newAmount, at, chairId, approval.posted_loan_balance_id,
+      );
+    } else if (approval.posting_kind === 'financial_transaction' && approval.posted_transaction_id) {
+      const isIssue = draft.category === 'loan_issued';
+      const oldSigned = isIssue ? -oldAmount : oldAmount;
+      const newSigned = isIssue ? -newAmount : newAmount;
+      const tx = await db.getFirstAsync<{ account_type: string }>(
+        'SELECT account_type FROM financial_transactions WHERE id = ?', approval.posted_transaction_id,
+      );
+      await db.runAsync('UPDATE financial_transactions SET amount = ? WHERE id = ?', newSigned, approval.posted_transaction_id);
+      if (tx) {
+        await db.runAsync(
+          'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+          newSigned - oldSigned, at, groupId, tx.account_type,
+        );
+      }
+      const pb = await db.getFirstAsync<{ id: number; amount: number }>(
+        'SELECT id, amount FROM member_passbook_records WHERE transaction_id = ? LIMIT 1', approval.posted_transaction_id,
+      );
+      if (pb) {
+        const pbNew = isIssue ? newAmount : newSigned;
+        await db.runAsync('UPDATE member_passbook_records SET amount = ? WHERE id = ?', pbNew, pb.id);
+        await db.runAsync(
+          'UPDATE member_passbook_records SET balance_after = balance_after + ? WHERE member_id = ? AND id >= ?',
+          pbNew - Number(pb.amount), draft.member_id, pb.id,
+        );
+      }
+      await db.runAsync('UPDATE historical_extra_entries SET amount = ? WHERE transaction_id = ?', newAmount, approval.posted_transaction_id);
+    }
+  }
+  await db.runAsync(
+    `UPDATE historical_migration_drafts
+     SET amount = ?,
+         loan_issued_plus_interest = CASE WHEN category = 'previous_loan_balance' THEN ? ELSE loan_issued_plus_interest END,
+         previous_value = ?, is_correction = 1, corrected_at = ?, corrected_by_chairperson_id = ?,
+         correction_reason = ?, updated_at = ?
+     WHERE id = ? AND group_id = ?`,
+    newAmount, newAmount, oldAmount, at, chairId, reason, at, draft.id, groupId,
+  );
+}
+
+/** Removes ONE draft from every total: ledger posting reversed, row voided (status 'rejected'). */
+async function voidDraft(
+  db: SQLite.SQLiteDatabase, groupId: number, draft: CorrectionDraftRow,
+  approval: CorrectionApprovalRow | null, chairId: number, reason: string, at: string,
+): Promise<void> {
+  const oldAmount = Number(draft.amount);
+  if (approval) {
+    if (approval.posting_kind === 'opening_savings_balance') {
+      await db.runAsync(
+        'UPDATE member_opening_balances SET opening_savings = 0 WHERE group_id = ? AND member_id = ?',
+        groupId, draft.member_id,
+      );
+    } else if (approval.posting_kind === 'loan_balance_snapshot' && approval.posted_loan_balance_id) {
+      await db.runAsync(
+        'UPDATE historical_member_loan_balances SET is_deleted = 1, edited_at = ?, edited_by_member_id = ? WHERE id = ?',
+        at, chairId, approval.posted_loan_balance_id,
+      );
+    } else if (approval.posting_kind === 'financial_transaction' && approval.posted_transaction_id) {
+      const isIssue = draft.category === 'loan_issued';
+      const oldSigned = isIssue ? -oldAmount : oldAmount;
+      const tx = await db.getFirstAsync<{ account_type: string }>(
+        'SELECT account_type FROM financial_transactions WHERE id = ?', approval.posted_transaction_id,
+      );
+      await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ?', approval.posted_transaction_id);
+      if (tx) {
+        await db.runAsync(
+          'UPDATE financial_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+          oldSigned, at, groupId, tx.account_type,
+        );
+      }
+      const pb = await db.getFirstAsync<{ id: number; amount: number }>(
+        'SELECT id, amount FROM member_passbook_records WHERE transaction_id = ? LIMIT 1', approval.posted_transaction_id,
+      );
+      if (pb) {
+        await db.runAsync(
+          'UPDATE member_passbook_records SET balance_after = balance_after - ? WHERE member_id = ? AND id > ?',
+          Number(pb.amount), draft.member_id, pb.id,
+        );
+        await db.runAsync('DELETE FROM member_passbook_records WHERE id = ?', pb.id);
+      }
+      await db.runAsync('UPDATE historical_extra_entries SET is_deleted = 1 WHERE transaction_id = ?', approval.posted_transaction_id);
+    }
+  }
+  await db.runAsync(
+    `UPDATE historical_migration_drafts
+     SET status = 'rejected', validation_error = '', previous_value = ?, voided_at = ?,
+         voided_by_chairperson_id = ?, correction_reason = ?, updated_at = ?
+     WHERE id = ? AND group_id = ?`,
+    oldAmount, at, chairId, reason, at, draft.id, groupId,
+  );
+}
+
+type CorrectableCategory = 'savings' | 'previous_loan_balance' | 'loan_issued' | 'fine' | 'insurance';
+
+/** Writes a NEW confirmed draft (is_correction = 1) and posts it to the ledger like a normal confirmation. */
+async function insertConfirmedCorrection(
+  db: SQLite.SQLiteDatabase, groupId: number,
+  member: { id: number; member_number: string; full_name: string },
+  input: {
+    category: CorrectableCategory; amount: number; import_id: number; transaction_date: string;
+    loan_issued_date?: string | null; loan_due_date?: string | null; loan_balance_date?: string | null;
+    replaces_draft_id?: number | null;
+  },
+  chairId: number, reason: string, at: string,
+): Promise<number> {
+  await ensureFinancialAccountsForGroup(db, groupId);
+  const amount = input.amount;
+  const isPrev = input.category === 'previous_loan_balance';
+  const ins = await db.runAsync(
+    `INSERT INTO historical_migration_drafts
+       (import_id, group_id, member_id, member_name, member_number, category, transaction_date, amount,
+        loan_issued_plus_interest, loan_issued_date, loan_due_date, loan_balance_date, is_opening_balance,
+        description, source_reference, status, created_at, updated_at,
+        is_correction, replaces_draft_id, corrected_at, corrected_by_chairperson_id, correction_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', 'approved', ?, ?, 1, ?, ?, ?, ?)`,
+    input.import_id, groupId, member.id, member.full_name, member.member_number, input.category,
+    input.transaction_date, amount, isPrev ? amount : null, isPrev ? (input.loan_issued_date ?? input.transaction_date) : null,
+    isPrev ? (input.loan_due_date ?? null) : null, isPrev ? (input.loan_balance_date ?? input.transaction_date) : null,
+    `Correction by Chairperson - ${reason}`, at, at,
+    input.replaces_draft_id ?? null, at, chairId, reason,
+  );
+  const draftId = Number(ins.lastInsertRowId);
+  const sourceReference = `HIST-CORR-${groupId}-${input.import_id}-D${draftId}`;
+  const description = `Corrected historical ${input.category.replace(/_/g, ' ')}`;
+  const ledgerReason = `${description} - ${sourceReference}`;
+  const ledgerDate = `${input.transaction_date}T12:00:00.000Z`;
+  let postingKind = 'financial_transaction';
+  let transactionId: number | null = null;
+  let loanBalanceId: number | null = null;
+
+  if (isPrev) {
+    postingKind = 'loan_balance_snapshot';
+    const snapDate = input.loan_balance_date ?? input.transaction_date;
+    const snap = await db.runAsync(
+      `INSERT INTO historical_member_loan_balances
+         (group_id, member_id, balance, loan_issued_plus_interest, loan_issued_date, loan_due_date,
+          book_entry_date, transaction_date, source_reference, source_notes, is_deleted, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      groupId, member.id, amount, amount, input.loan_issued_date ?? input.transaction_date,
+      input.loan_due_date ?? null, input.transaction_date, snapDate, sourceReference.slice(0, 120), ledgerReason, at,
+    );
+    loanBalanceId = Number(snap.lastInsertRowId);
+  } else {
+    let accountType: FinancialAccountType;
+    let transactionType: string;
+    let signed = amount;
+    switch (input.category) {
+      case 'savings': accountType = 'savings'; transactionType = 'savings_contribution'; break;
+      case 'loan_issued': accountType = 'loan_fund'; transactionType = 'loan_issued'; signed = -amount; break;
+      case 'insurance': accountType = 'insurance_fund'; transactionType = 'insurance_contribution'; break;
+      default: accountType = 'fines'; transactionType = 'fine_payment'; break;
+    }
+    const tx = await db.runAsync(
+      `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
+      groupId, accountType, signed, ledgerReason, member.id, transactionType, ledgerDate,
+    );
+    transactionId = Number(tx.lastInsertRowId);
+    await db.runAsync(
+      'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+      signed, at, groupId, accountType,
+    );
+    if (input.category === 'fine' || input.category === 'insurance') {
+      await db.runAsync(
+        `INSERT INTO historical_extra_entries
+           (group_id, member_id, transaction_id, entry_type, amount, transaction_date, fine_reason, lender_name, interest_amount, due_date, source_reference, source_notes, is_deleted, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?, ?, 0, ?)`,
+        groupId, member.id, transactionId, input.category, amount, input.transaction_date,
+        input.category === 'fine' ? 'other' : '', sourceReference, ledgerReason, at,
+      );
+    }
+    const passbookAmount = input.category === 'loan_issued' ? amount : signed;
+    const passbookType = input.category === 'fine' ? 'fine' : transactionType;
+    await addPassbookEntry(db, groupId, member.id, null, transactionId, passbookType, passbookAmount, ledgerReason, ledgerDate);
+  }
+
+  await db.runAsync(
+    `INSERT INTO historical_migration_approvals
+       (group_id, import_id, draft_id, approved_by_member_id, verified_member_id, confirmed_member_number,
+        posting_kind, posted_transaction_id, posted_loan_balance_id, source_reference, approved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    groupId, input.import_id, draftId, chairId, member.id, member.member_number.toUpperCase(),
+    postingKind, transactionId, loanBalanceId, sourceReference, at,
+  );
+  return draftId;
+}
+
+async function loadCorrectionMember(db: SQLite.SQLiteDatabase, groupId: number, memberId: number) {
+  const member = await db.getFirstAsync<{ id: number; member_number: string; full_name: string }>(
+    `SELECT id, member_number, full_name FROM members WHERE id = ? AND group_id = ? LIMIT 1`, memberId, groupId,
+  );
+  if (!member) throw new Error('The member does not belong to this group.');
+  return member;
+}
+
+function todayIsoDate(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export type MemberCorrectionInput = {
+  group_id: number;
+  member_id: number;
+  // Only fields that are present are compared with the current value.
+  savings?: number;
+  previous_loan?: number;
+  current_loan?: number;
+  fines?: number;
+  insurance?: number;
+  loan_due_date?: string; // yyyy-mm-dd
+  reason_code: CorrectionReasonCode;
+  reason_text: string;
+};
+
+export type MemberCorrectionResult = {
+  changes: Array<{ field: string; old_value: number | string; new_value: number | string; difference: number }>;
+};
+
+/**
+ * EDIT: corrects the member's CURRENT (latest, not voided) entries in place.
+ * Never keeps two entries; the old figure is stored in previous_value and the audit log.
+ */
+export async function correctMemberHistoricalRecords(input: MemberCorrectionInput): Promise<MemberCorrectionResult> {
+  const groupId = input.group_id;
+  await assertHistoricalMigrationOpen(groupId);
+  const chairId = await requireCorrectionTrust(groupId);
+  const reason = buildCorrectionReason(input.reason_code, input.reason_text);
+  const db = await getDatabase();
+  const member = await loadCorrectionMember(db, groupId, input.member_id);
+
+  const wanted: Array<{ category: CorrectableCategory; label: string; value: number | undefined }> = [
+    { category: 'savings', label: 'Savings', value: input.savings },
+    { category: 'previous_loan_balance', label: 'Previous Loan', value: input.previous_loan },
+    { category: 'loan_issued', label: 'Current Loan', value: input.current_loan },
+    { category: 'fine', label: 'Fines', value: input.fines },
+    { category: 'insurance', label: 'Insurance', value: input.insurance },
+  ];
+  for (const w of wanted) {
+    if (w.value !== undefined && (!Number.isFinite(w.value) || w.value < 0)) {
+      throw new Error(`Enter a valid amount for ${w.label}.`);
+    }
+  }
+  if (input.loan_due_date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.loan_due_date)) {
+    throw new Error('Enter the due date as a valid date.');
+  }
+
+  const result: MemberCorrectionResult = { changes: [] };
+  const at = now();
+
+  await db.withTransactionAsync(async () => {
+    for (const w of wanted) {
+      if (w.value === undefined) continue;
+      // Current entry = the rows of the member's latest import for this category (voided rows excluded).
+      const rows = await db.getAllAsync<CorrectionDraftRow>(
+        `SELECT * FROM historical_migration_drafts
+         WHERE group_id = ? AND member_id = ? AND category = ? AND status <> 'rejected'
+           AND import_id = (SELECT MAX(import_id) FROM historical_migration_drafts
+                            WHERE group_id = ? AND member_id = ? AND category = ? AND status <> 'rejected')
+         ORDER BY id ASC`,
+        groupId, member.id, w.category, groupId, member.id, w.category,
+      );
+      if (rows.length > 1) {
+        throw new Error(`${member.full_name} has ${rows.length} ${w.label} entries. Use DELETE WRONG ENTRY to remove the wrong one first.`);
+      }
+      const current = rows[0] ?? null;
+      const oldAmount = current ? Number(current.amount) : 0;
+      if (current && oldAmount === w.value) continue;
+      if (!current && w.value === 0) continue;
+
+      if (current) {
+        const approval = await getApprovalForDraft(db, current.id);
+        await applyDraftAmountChange(db, groupId, current, approval, w.value, chairId, reason, at);
+        await writeCorrectionLog(db, {
+          group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: current.id,
+          action: 'edit', field_changed: w.label, old_value: String(oldAmount), new_value: String(w.value),
+          difference: w.value - oldAmount, reason, chairperson_id: chairId, at,
+        });
+      } else {
+        const imp = await db.getFirstAsync<{ id: number }>(
+          'SELECT id FROM historical_migration_imports WHERE group_id = ? ORDER BY id DESC LIMIT 1', groupId,
+        );
+        if (!imp) throw new Error('No historical book exists for this group.');
+        const newId = await insertConfirmedCorrection(db, groupId, member, {
+          category: w.category, amount: w.value, import_id: Number(imp.id), transaction_date: todayIsoDate(),
+        }, chairId, reason, at);
+        await writeCorrectionLog(db, {
+          group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: newId,
+          action: 'add', field_changed: w.label, old_value: '0', new_value: String(w.value),
+          difference: w.value, reason, chairperson_id: chairId, at,
+        });
+      }
+      result.changes.push({ field: w.label, old_value: oldAmount, new_value: w.value, difference: w.value - oldAmount });
+    }
+
+    if (input.loan_due_date !== undefined) {
+      const prev = await db.getFirstAsync<CorrectionDraftRow>(
+        `SELECT * FROM historical_migration_drafts
+         WHERE group_id = ? AND member_id = ? AND category = 'previous_loan_balance' AND status <> 'rejected'
+         ORDER BY import_id DESC, id DESC LIMIT 1`, groupId, member.id,
+      );
+      if (prev && String(prev.loan_due_date ?? '').slice(0, 10) !== input.loan_due_date) {
+        const oldDue = String(prev.loan_due_date ?? '').slice(0, 10);
+        await db.runAsync(
+          `UPDATE historical_migration_drafts SET loan_due_date = ?, is_correction = 1, corrected_at = ?,
+             corrected_by_chairperson_id = ?, correction_reason = ?, updated_at = ? WHERE id = ? AND group_id = ?`,
+          input.loan_due_date, at, chairId, reason, at, prev.id, groupId,
+        );
+        const approval = await getApprovalForDraft(db, prev.id);
+        if (approval?.posted_loan_balance_id) {
+          await db.runAsync(
+            'UPDATE historical_member_loan_balances SET loan_due_date = ?, edited_at = ?, edited_by_member_id = ? WHERE id = ?',
+            input.loan_due_date, at, chairId, approval.posted_loan_balance_id,
+          );
+        }
+        await writeCorrectionLog(db, {
+          group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: prev.id,
+          action: 'edit', field_changed: 'Loan Due Date', old_value: oldDue, new_value: input.loan_due_date,
+          difference: 0, reason, chairperson_id: chairId, at,
+        });
+        result.changes.push({ field: 'Loan Due Date', old_value: oldDue, new_value: input.loan_due_date, difference: 0 });
+      }
+    }
+    if (result.changes.length === 0) throw new Error('Nothing was changed. Enter a different value to correct.');
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', at, groupId);
+  });
+  return result;
+}
+
+export type DeletedHistoricalEntry = {
+  member_id: number; category: string; import_id: number; amount: number;
+  transaction_date: string; loan_due_date: string | null;
+};
+
+/** DELETE WRONG ENTRY: voids one entry completely. It is no longer counted anywhere. */
+export async function deleteWrongHistoricalEntry(input: {
+  group_id: number; draft_id: number; reason_code: CorrectionReasonCode; reason_text: string;
+}): Promise<DeletedHistoricalEntry> {
+  const groupId = input.group_id;
+  await assertHistoricalMigrationOpen(groupId);
+  const chairId = await requireCorrectionTrust(groupId);
+  const reason = buildCorrectionReason(input.reason_code, input.reason_text);
+  const db = await getDatabase();
+  const draft = await db.getFirstAsync<CorrectionDraftRow>(
+    `SELECT * FROM historical_migration_drafts WHERE id = ? AND group_id = ? LIMIT 1`, input.draft_id, groupId,
+  );
+  if (!draft || draft.member_id == null) throw new Error('That entry could not be found.');
+  if (draft.status === 'rejected') throw new Error('That entry was already removed.');
+  const member = await loadCorrectionMember(db, groupId, Number(draft.member_id));
+  const at = now();
+  await db.withTransactionAsync(async () => {
+    const approval = await getApprovalForDraft(db, draft.id);
+    await voidDraft(db, groupId, draft, approval, chairId, reason, at);
+    await writeCorrectionLog(db, {
+      group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: draft.id,
+      action: 'delete', field_changed: CATEGORY_LABEL[draft.category] ?? draft.category,
+      old_value: String(draft.amount), new_value: '0', difference: -Number(draft.amount),
+      reason, chairperson_id: chairId, at,
+    });
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', at, groupId);
+  });
+  return {
+    member_id: member.id, category: draft.category, import_id: Number(draft.import_id),
+    amount: Number(draft.amount), transaction_date: draft.transaction_date, loan_due_date: draft.loan_due_date ?? null,
+  };
+}
+
+/** ENTER CORRECT ENTRY: saves the right value as a confirmed correction (only valid right after a delete). */
+export async function addCorrectedHistoricalEntry(input: {
+  group_id: number; member_id: number; category: CorrectableCategory; amount: number;
+  import_id?: number; transaction_date?: string; loan_due_date?: string | null;
+  reason_code: CorrectionReasonCode; reason_text: string; replaces_draft_id?: number | null;
+}): Promise<number> {
+  const groupId = input.group_id;
+  await assertHistoricalMigrationOpen(groupId);
+  const chairId = await requireCorrectionTrust(groupId);
+  const reason = buildCorrectionReason(input.reason_code, input.reason_text);
+  if (!Number.isFinite(input.amount) || input.amount < 0) throw new Error('Enter a valid amount.');
+  const db = await getDatabase();
+  const member = await loadCorrectionMember(db, groupId, input.member_id);
+  const date = input.transaction_date && /^\d{4}-\d{2}-\d{2}/.test(input.transaction_date)
+    ? input.transaction_date.slice(0, 10) : todayIsoDate();
+  if (date > todayIsoDate()) throw new Error('The date cannot be in the future.');
+  const existing = await db.getFirstAsync<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM historical_migration_drafts
+     WHERE group_id = ? AND member_id = ? AND category = ? AND status <> 'rejected'`,
+    groupId, member.id, input.category,
+  );
+  if (Number(existing?.c) > 0) {
+    throw new Error('This member already has a current entry here. Use EDIT to correct it, or delete the wrong entry first.');
+  }
+  let importId = input.import_id ?? 0;
+  if (!importId) {
+    const imp = await db.getFirstAsync<{ id: number }>(
+      'SELECT id FROM historical_migration_imports WHERE group_id = ? ORDER BY id DESC LIMIT 1', groupId,
+    );
+    importId = Number(imp?.id ?? 0);
+  }
+  if (!importId) throw new Error('No historical book exists for this group.');
+  const at = now();
+  let newId = 0;
+  await db.withTransactionAsync(async () => {
+    newId = await insertConfirmedCorrection(db, groupId, member, {
+      category: input.category, amount: input.amount, import_id: importId, transaction_date: date,
+      loan_due_date: input.loan_due_date ?? null, replaces_draft_id: input.replaces_draft_id ?? null,
+    }, chairId, reason, at);
+    await writeCorrectionLog(db, {
+      group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: newId,
+      action: 'add', field_changed: CATEGORY_LABEL[input.category] ?? input.category, old_value: '0',
+      new_value: String(input.amount), difference: input.amount, reason, chairperson_id: chairId, at,
+    });
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', at, groupId);
+  });
+  return newId;
+}
+
+/** Audit only. This list is never added into any total. */
+export async function getHistoricalCorrectionsLog(groupId: number, memberId?: number): Promise<HistoricalCorrectionLogRow[]> {
+  const db = await getDatabase();
+  if (memberId !== undefined) {
+    return db.getAllAsync<HistoricalCorrectionLogRow>(
+      'SELECT * FROM historical_corrections_log WHERE group_id = ? AND member_id = ? ORDER BY id DESC', groupId, memberId,
+    );
+  }
+  return db.getAllAsync<HistoricalCorrectionLogRow>(
+    'SELECT * FROM historical_corrections_log WHERE group_id = ? ORDER BY id DESC', groupId,
+  );
+}
+
 export async function getHistoricalFinancialSummary(
   groupId: number,
 ): Promise<HistoricalFinancialSummary> {
@@ -2674,14 +3323,14 @@ export async function getHistoricalFinancialSummary(
   );
   return {
     records: checklist.records,
-    savings: checklist.savings,
-    loanDisbursements: checklist.currentLoan,
+    savings: checklist.posted.savings,
+    loanDisbursements: checklist.posted.currentLoan,
     loanRepayments: 0,
     recordedHistoricalInterest: 0,
-    fines: checklist.fines,
-    insurance: checklist.insurance,
+    fines: checklist.posted.fines,
+    insurance: checklist.posted.insurance,
     externalLoans: Number(extras?.externalLoans ?? 0),
-    loanBalances: checklist.previousLoan,
+    loanBalances: checklist.posted.previousLoan,
   };
 }
 
@@ -5992,8 +6641,10 @@ export type HomeDashboardSummary = FinancialSummary & {
   // Old-book (historical) figures, from the same function Check All Records uses.
   historical: HistoricalChecklistTotals;
   totalPaid: number;
-  // true = Home is showing the confirmed old-book totals (no meeting has sat yet).
+  // true = Home shows the old-book totals (no meeting has sat yet).
   baselineMode: boolean;
+  // true = old-book entries exist but are NOT all confirmed: Home shows PENDING.
+  historicalPending: boolean;
   loanFundPending: boolean;
   fundBreakdown: FundBreakdown | null;
 };
@@ -6004,11 +6655,56 @@ export async function getHomeDashboardSummary(
   const db = await getDatabase();
   const group = await getGroupById(groupId);
   if (!group) throw new Error('Group not found.');
-  const financial = await getFinancialSummary(groupId);
   const members = await db.getFirstAsync<{ count: number }>(
     `SELECT COUNT(*) AS count FROM members WHERE group_id = ? AND status = 'active'`,
     groupId,
   );
+  const open = await getOpenMeeting(groupId);
+  const closed = await getLastConcludedMeeting(groupId);
+
+  // Old-book totals come from the SAME function as Check All Records,
+  // and count CONFIRMED records only.
+  const historical = await getHistoricalChecklistTotals(groupId);
+  const meetingRow = await db.getFirstAsync<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?', groupId,
+  );
+  // Until the first meeting sits, Home reads the old book (confirmed) and nothing else.
+  const baselineMode = historical.records > 0 && Number(meetingRow?.c) === 0;
+
+  const common = {
+    members: Number(members?.count) || 0,
+    currency: group.currency || 'UGX',
+    openMeetingId: open?.id ?? null,
+    lastClosedMeetingId: closed?.id ?? null,
+    historical,
+    totalPaid: historical.paid,
+  };
+
+  if (baselineMode) {
+    const historicalPending = !historical.allConfirmed;
+    const breakdown = await getFundBreakdown(groupId, historical);
+    const loanFundPending = historicalPending || breakdown.loanFundPending;
+    return {
+      savings: historical.savings,
+      loanFund: loanFundPending ? 0 : (breakdown.loanFund ?? 0),
+      loanRepayment: 0,
+      socialFund: 0,
+      fines: historical.fines,
+      externalFund: breakdown.otherIncome,
+      expenditureFund: -breakdown.expenditure,
+      insuranceFund: historical.insurance,
+      fundBalance: loanFundPending ? 0 : (breakdown.fundBalance ?? 0),
+      loansOut: historical.currentLoan,
+      outstandingFines: 0,
+      ...common,
+      baselineMode: true,
+      historicalPending,
+      loanFundPending,
+      fundBreakdown: breakdown,
+    };
+  }
+
+  const financial = await getFinancialSummary(groupId);
 
   // Loans Out is the actual outstanding amount owed by members.
   // It is NOT the Loan Fund balance.
@@ -6028,52 +6724,18 @@ export async function getHomeDashboardSummary(
      WHERE group_id = ? AND account_type = 'fines' AND reversed = 0`, groupId,
   );
   const outstandingFines = Math.max(0, Number(fineTotals?.assessed ?? 0) - Number(fineTotals?.paid ?? 0));
-  const open = await getOpenMeeting(groupId);
-  const closed = await getLastConcludedMeeting(groupId);
-
-  // Old-book totals come from the SAME function as Check All Records.
-  const historical = await getHistoricalChecklistTotals(groupId);
-  const approvedRow = await db.getFirstAsync<{ c: number }>(
-    'SELECT COUNT(*) AS c FROM historical_migration_approvals WHERE group_id = ?', groupId,
-  );
-  const meetingRow = await db.getFirstAsync<{ c: number }>(
-    'SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?', groupId,
-  );
-  // Until the first meeting sits, Home must agree with the confirmed old book.
-  const baselineMode = Number(approvedRow?.c) > 0 && Number(meetingRow?.c) === 0;
-
-  const base = {
+  return {
     ...financial,
     // Fund Balance is the cash currently available in the box plus the
     // outstanding amount members still owe. Expenditure is reported separately.
     fundBalance: financial.loanFund + loansOut,
     loansOut,
     outstandingFines,
-    members: Number(members?.count) || 0,
-    currency: group.currency || 'UGX',
-    openMeetingId: open?.id ?? null,
-    lastClosedMeetingId: closed?.id ?? null,
-    historical,
-    totalPaid: historical.paid,
+    ...common,
     baselineMode: false,
+    historicalPending: false,
     loanFundPending: false,
-    fundBreakdown: null as FundBreakdown | null,
-  };
-  if (!baselineMode) return base;
-
-  const breakdown = await getFundBreakdown(groupId, historical);
-  return {
-    ...base,
-    savings: historical.savings,
-    loansOut: historical.currentLoan,
-    insuranceFund: historical.insurance,
-    fines: historical.fines,
-    expenditureFund: -breakdown.expenditure,
-    loanFund: breakdown.loanFund ?? 0,
-    fundBalance: breakdown.fundBalance ?? 0,
-    baselineMode: true,
-    loanFundPending: breakdown.loanFundPending,
-    fundBreakdown: breakdown,
+    fundBreakdown: null,
   };
 }
 
@@ -12472,6 +13134,9 @@ export type HistoricalMigrationDraft = {
   loan_due_date: string | null; loan_balance_date: string | null;
   description: string; source_reference: string; status: string;
   validation_error?: string;
+  is_correction?: number; replaces_draft_id?: number | null; corrected_at?: string | null;
+  corrected_by_chairperson_id?: number | null; correction_reason?: string;
+  previous_value?: number | null; voided_at?: string | null; voided_by_chairperson_id?: number | null;
   created_at: string; updated_at: string;
 };
 
