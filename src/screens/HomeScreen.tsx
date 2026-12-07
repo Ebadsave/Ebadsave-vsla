@@ -50,6 +50,7 @@ type Dashboard = {
   lastClosedMeetingId: number | null;
   totalPaid: number;
   baselineMode: boolean;
+  historicalPending: boolean;
   loanFundPending: boolean;
   historical: { members: number; records: number } | null;
   fundBreakdown: FundBreakdown | null;
@@ -73,6 +74,7 @@ const emptyDashboard: Dashboard = {
   lastClosedMeetingId: null,
   totalPaid: 0,
   baselineMode: false,
+  historicalPending: false,
   loanFundPending: false,
   historical: null,
   fundBreakdown: null,
@@ -82,6 +84,9 @@ const money = (currency: string, value: number) => {
   const amount = Number(value || 0).toLocaleString();
   return currency?.trim() ? `${currency.trim()} ${amount}` : amount;
 };
+
+// Old-book entries that are not confirmed yet are never shown as numbers on Home.
+const PENDING_LABEL = 'PENDING';
 
 export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const routeGroupId = typeof route?.params?.groupId === 'number'
@@ -374,10 +379,15 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     navigation.navigate('CloudHome');
   };
 
+  // Home shows CONFIRMED old-book totals only. Until every record is confirmed: PENDING.
+  const pending = dashboard.historicalPending;
+  const shown = (value: number) =>
+    pending ? PENDING_LABEL : money(dashboard.currency, value);
+
   const cards = [
     {
       title: 'Total Savings',
-      value: money(dashboard.currency, dashboard.savings),
+      value: shown(dashboard.savings),
       icon: 'S',
       action: () => navigateWithGroup('FinancialTransactions'),
     },
@@ -385,20 +395,20 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       title: 'Loan Fund (Cash in Box)',
       // PENDING until the first meeting confirms the box count.
       value: dashboard.loanFundPending
-        ? 'PENDING'
+        ? PENDING_LABEL
         : money(dashboard.currency, dashboard.loanFund),
       icon: 'C',
       action: () => navigateWithGroup('FinancialTransactions'),
     },
     {
       title: 'Loans Out (Unpaid)',
-      value: money(dashboard.currency, dashboard.loansOut),
+      value: shown(dashboard.loansOut),
       icon: 'L',
       action: () => navigateWithGroup('Loans'),
     },
     {
       title: 'Total Paid',
-      value: money(dashboard.currency, dashboard.totalPaid),
+      value: shown(dashboard.totalPaid),
       icon: 'P',
       action: () => navigateWithGroup('HistoricalMigrationReview'),
     },
@@ -411,7 +421,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     {
       title: 'Fund Balance',
       value: dashboard.loanFundPending
-        ? 'PENDING'
+        ? PENDING_LABEL
         : money(dashboard.currency, dashboard.fundBalance),
       icon: 'F',
       action: () => navigateWithGroup('FinancialTransactions'),
@@ -427,13 +437,13 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     },
     {
       title: 'Insurance Fund',
-      value: money(dashboard.currency, dashboard.insuranceFund),
+      value: shown(dashboard.insuranceFund),
       icon: 'I',
       action: () => navigateWithGroup('Insurance'),
     },
     {
       title: 'Fines Fund (Collected)',
-      value: money(dashboard.currency, dashboard.fines),
+      value: shown(dashboard.fines),
       icon: 'N',
       action: () => navigateWithGroup('Fines'),
     },
@@ -642,21 +652,21 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
               <>
                 <Text style={styles.statusText}>
                   Loan Fund: {dashboard.loanFundPending
-                    ? 'PENDING (waiting for the first meeting box count)'
+                    ? 'PENDING (waiting for the box count at the first meeting)'
                     : money(dashboard.currency, dashboard.loanFund)}
                 </Text>
                 <Text style={styles.statusText}>
-                  + Total Current Loan: {money(dashboard.currency, dashboard.fundBreakdown.currentLoan)}
+                  + Total Current Loan: {shown(dashboard.fundBreakdown.currentLoan)}
                 </Text>
                 <Text style={styles.statusText}>
-                  + Insurance Fund: {money(dashboard.currency, dashboard.fundBreakdown.insuranceFund)}
+                  + Insurance Fund: {shown(dashboard.fundBreakdown.insuranceFund)}
                 </Text>
                 <Text style={styles.statusText}>
-                  + Fines Fund: {money(dashboard.currency, dashboard.fundBreakdown.finesFund)}
+                  + Fines Fund: {shown(dashboard.fundBreakdown.finesFund)}
                 </Text>
                 <Text style={styles.statusText}>
                   = Fund Balance: {dashboard.loanFundPending
-                    ? 'PENDING'
+                    ? PENDING_LABEL
                     : money(dashboard.currency, dashboard.fundBalance)}
                 </Text>
                 <TouchableOpacity onPress={() => navigateWithGroup('ManualFundEntries')}>
@@ -672,16 +682,23 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
             )}
 
             <Text style={styles.statusText}>
-              Insurance: {money(dashboard.currency, dashboard.insuranceFund)}
+              Insurance: {shown(dashboard.insuranceFund)}
             </Text>
 
             <Text style={styles.statusText}>
-              Fines: {money(dashboard.currency, dashboard.fines)}
+              Fines: {shown(dashboard.fines)}
             </Text>
+
+            {pending ? (
+              <Text style={[styles.statusText, { color: '#b45309' }]}>
+                Old-book records are not all confirmed yet. Open Historical Ledger
+                Migration &gt; Check All Records and confirm them with the Chairperson PIN.
+              </Text>
+            ) : null}
 
             {dashboard.baselineMode ? (
               <Text style={[styles.statusText, { color: '#94a3b8', fontSize: 10 }]}>
-                Source: SQLite historical_migration_drafts, Latest Intake Only,
+                Source: SQLite historical_migration_drafts, Latest CONFIRMED Intake Only,
                 Members counted: {dashboard.members}
               </Text>
             ) : null}
