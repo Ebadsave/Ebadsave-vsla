@@ -27,6 +27,7 @@ export default function ManualFundEntriesScreen({ route, navigation }: Props) {
   const { groupId, executiveMemberId, meetingId } = route.params;
   const [entries, setEntries] = useState<ManualFundEntry[]>([]);
   const [breakdown, setBreakdown] = useState<FundBreakdown | null>(null);
+  const [oldBookConfirmed, setOldBookConfirmed] = useState(true);
   const [category, setCategory] = useState<ManualFundCategory>('cash_in_box_count');
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
@@ -37,6 +38,7 @@ export default function ManualFundEntriesScreen({ route, navigation }: Props) {
     try {
       const [list, hist] = await Promise.all([getManualFundEntries(groupId), getHistoricalGroupTotals(groupId)]);
       setEntries(list);
+      setOldBookConfirmed(hist.allConfirmed || hist.records === 0);
       setBreakdown(await getFundBreakdown(groupId, hist));
     } catch (e: any) {
       Alert.alert('Could not load', e?.message || 'Try again.');
@@ -77,7 +79,10 @@ export default function ManualFundEntriesScreen({ route, navigation }: Props) {
 
       {breakdown && (
         <View style={s.card}>
-          <Text style={s.cardTitle}>Fund Balance breakdown {breakdown.loanFundPending ? '(PENDING)' : ''}</Text>
+          <Text style={s.cardTitle}>Fund Balance breakdown {breakdown.loanFundPending || !oldBookConfirmed ? '(PENDING)' : ''}</Text>
+          {!oldBookConfirmed ? (
+            <Text style={s.small}>Old-book records are not all confirmed yet, so loan, insurance and fines below are CONFIRMED amounts only. Home shows PENDING until everything is confirmed.</Text>
+          ) : null}
           <Row l="Cash counted in box" v={n(breakdown.cashInBox)} />
           <Row l="+ Other income" v={n(breakdown.otherIncome)} />
           <Row l="- Expenditure" v={n(breakdown.expenditure)} />

@@ -1,8 +1,9 @@
 import { cur } from '../utils/currency';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -26,6 +27,12 @@ import {
   type HistoricalMigrationDraft,
   type HistoricalMigrationCategory,
 } from '../database/database';
+// The Grand Total footer uses the SAME function as Home and Check All Records.
+import {
+  getHistoricalGroupTotals,
+  type HistoricalAmounts,
+  type HistoricalChecklistTotals,
+} from '../database/historicalTotals';
 
 type Props = {
   route: {
@@ -48,6 +55,22 @@ type Member = {
   id: number;
   full_name: string;
   member_number: string;
+};
+
+const LOAD_TIMEOUT_MS = 8000;
+
+const EMPTY_AMOUNTS: HistoricalAmounts = {
+  savings: 0, previousLoan: 0, currentLoan: 0, paid: 0, fines: 0, insurance: 0,
+};
+
+const EMPTY_TOTALS: HistoricalChecklistTotals = {
+  ...EMPTY_AMOUNTS,
+  members: 0,
+  records: 0,
+  confirmedRecords: 0,
+  postedRecords: 0,
+  allConfirmed: false,
+  posted: EMPTY_AMOUNTS,
 };
 
 // ONLY 7 BUTTONS
@@ -156,10 +179,12 @@ export default function HistoricalMigrationScreen({
   } = route.params;
 
   const [loading, setLoading] = useState(true);
+  const [slowLoad, setSlowLoad] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [imports, setImports] = useState<HistoricalMigrationImport[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
+  const [totals, setTotals] = useState<HistoricalChecklistTotals>(EMPTY_TOTALS);
 
   const [selectedImport, setSelectedImport] =
     useState<HistoricalMigrationImport | null>(null);
@@ -187,6 +212,7 @@ export default function HistoricalMigrationScreen({
 
   const [dueDate, setDueDate] = useState('');
   const [maximumLoanRepaymentMonths, setMaximumLoanRepaymentMonths] = useState(12);
+  const loadToken = useRef(0);
 
   // Calculate amount paid automatically.
   // Previous Loan Amount already includes interest.
@@ -198,6 +224,15 @@ export default function HistoricalMigrationScreen({
 
     return Math.max(0, p - c);
   })();
+
+  // Grand Total of the member list: calculated from the database, never typed.
+  const refreshTotals = useCallback(async () => {
+    try {
+      setTotals(await getHistoricalGroupTotals(groupId));
+    } catch {
+      // The footer simply keeps its last values.
+    }
+  }, [groupId]);
 
   const ensureOpenImport = useCallback(
     async (
@@ -249,10 +284,24 @@ export default function HistoricalMigrationScreen({
   );
 
   const load = useCallback(async () => {
+    const token = ++loadToken.current;
     setLoading(true);
+    setSlowLoad(false);
+
+    // Never leave the person on an endless spinner: after 8 seconds offer Retry.
+    const timer = setTimeout(() => {
+      if (token === loadToken.current) setSlowLoad(true);
+    }, LOAD_TIMEOUT_MS);
 
     try {
-      const loadedMembers = await getMembersByGroupId(groupId);
+      // Fetched together, once.
+      const [loadedMembers, setupRules, groupTotals] = await Promise.all([
+        getMembersByGroupId(groupId),
+        getVSLASetupRules(groupId),
+        getHistoricalGroupTotals(groupId),
+      ]);
+
+      if (token !== loadToken.current) return;
 
       setMembers(
         (loadedMembers as Member[])
@@ -262,10 +311,10 @@ export default function HistoricalMigrationScreen({
           )
       );
 
-      const setupRules = await getVSLASetupRules(groupId);
       setMaximumLoanRepaymentMonths(
         Math.max(1, Number(setupRules?.maximum_loan_repayment_period ?? 12))
       );
+      setTotals(groupTotals);
 
       const bookTitle = bookName || groupName || 'Old Book';
 
@@ -276,7 +325,11 @@ export default function HistoricalMigrationScreen({
         e instanceof Error ? e.message : 'Try again.'
       );
     } finally {
-      setLoading(false);
+      clearTimeout(timer);
+      if (token === loadToken.current) {
+        setLoading(false);
+        setSlowLoad(false);
+      }
     }
   }, [groupId, bookName, groupName, ensureOpenImport]);
 
@@ -446,6 +499,7 @@ export default function HistoricalMigrationScreen({
         setDrafts(
           await getHistoricalMigrationDrafts(imp.id, groupId)
         );
+        await refreshTotals();
 
         resetForm();
 
@@ -524,6 +578,7 @@ export default function HistoricalMigrationScreen({
       setDrafts(
         await getHistoricalMigrationDrafts(imp.id, groupId)
       );
+      await refreshTotals();
 
       resetForm();
 
@@ -612,6 +667,7 @@ export default function HistoricalMigrationScreen({
                 )
               );
             }
+            await refreshTotals();
           } catch (e) {
             Alert.alert(
               'Could not remove',
@@ -628,6 +684,17 @@ export default function HistoricalMigrationScreen({
       <SafeAreaView style={styles.center}>
         <ActivityIndicator size="large" color="#16a34a" />
         <Text style={styles.help}>Loading…</Text>
+        {slowLoad && (
+          <>
+            <Text style={styles.help}>Still loading? Tap Retry.</Text>
+            <TouchableOpacity
+              style={styles.retryButton}
+              onPress={() => { void load(); }}
+            >
+              <Text style={styles.retryText}>Retry</Text>
+            </TouchableOpacity>
+          </>
+        )}
       </SafeAreaView>
     );
   }
@@ -664,50 +731,135 @@ export default function HistoricalMigrationScreen({
 
   const importOpen = isImportOpen(selectedImport);
 
+  // What the member list adds up to (typed in) and what is already confirmed.
+  const listSavings = totals.allConfirmed ? totals.savings : totals.posted.savings;
+
+  const checkAllButton = (
+    <TouchableOpacity
+      onPress={() =>
+        navigation.navigate('HistoricalMigrationReview', {
+          groupId,
+          executiveMemberId,
+          adminMemberId,
+          bookName: displayBookName,
+          adminPin: String(adminPin || ''),
+        })
+      }
+      style={styles.primary}
+    >
+      <Text style={styles.primaryText}>CHECK ALL RECORDS</Text>
+    </TouchableOpacity>
+  );
+
+  const pageHeader = (
+    <View>
+      <TouchableOpacity
+        onPress={() => navigation.goBack()}
+        style={styles.back}
+      >
+        <Text style={styles.backText}>‹ Back</Text>
+      </TouchableOpacity>
+
+      {checkAllButton}
+
+      <View style={styles.header}>
+        <Text style={styles.kicker}>EBADSAVE VSLA</Text>
+        <Text style={styles.title}>{displayBookName}</Text>
+        <Text style={styles.sub}>
+          Enter old records. Then finish.
+        </Text>
+      </View>
+
+      {!importOpen && (
+        <View style={styles.notice}>
+          <Text style={styles.noticeText}>
+            Old book was closed. A new open book is ready.
+            You can save again.
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+
+  // ---------- member list: FlatList, 15 at a time, with the Grand Total footer ----------
+  if (!selectedMemberView) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <FlatList
+          data={members}
+          keyExtractor={m => String(m.id)}
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          initialNumToRender={15}
+          maxToRenderPerBatch={15}
+          windowSize={10}
+          removeClippedSubviews={true}
+          ListHeaderComponent={
+            <View>
+              {pageHeader}
+              <View style={styles.stepCard}>
+                <Text style={styles.stepNumber}>STEP 1</Text>
+
+                <Text style={styles.stepTitle}>
+                  Enter old money records
+                </Text>
+
+                <Text style={styles.help}>
+                  Tap a member, enter his records.
+                </Text>
+
+                <Text style={styles.label}>
+                  Choose the member
+                </Text>
+              </View>
+            </View>
+          }
+          renderItem={({ item: m }) => (
+            <TouchableOpacity
+              onPress={() => {
+                setSelectedMemberView(m);
+                resetForm();
+              }}
+              style={styles.memberRow}
+            >
+              <View style={styles.avatar}>
+                <Text>👤</Text>
+              </View>
+
+              <Text style={styles.memberName}>
+                {m.full_name}
+              </Text>
+
+              <Text style={styles.arrow}>›</Text>
+            </TouchableOpacity>
+          )}
+          ListFooterComponent={
+            <View style={styles.grandTotalCard}>
+              <Text style={styles.grandTotalLabel}>
+                Grand Total Savings · {totals.members} Members
+              </Text>
+              <Text style={styles.grandTotalValue}>
+                {cur()} {listSavings.toLocaleString()}
+              </Text>
+              <Text style={styles.grandTotalNote}>
+                {totals.allConfirmed
+                  ? 'All records CONFIRMED.'
+                  : `Confirmed so far: ${cur()} ${totals.savings.toLocaleString()} · typed in (POSTED): ${cur()} ${totals.posted.savings.toLocaleString()}`}
+              </Text>
+            </View>
+          }
+        />
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safe}>
       <ScrollView
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
       >
-        <TouchableOpacity
-          onPress={() => navigation.goBack()}
-          style={styles.back}
-        >
-          <Text style={styles.backText}>‹ Back</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          onPress={() =>
-            navigation.navigate('HistoricalMigrationReview', {
-              groupId,
-              executiveMemberId,
-              adminMemberId,
-              bookName: displayBookName,
-              adminPin: String(adminPin || ''),
-            })
-          }
-          style={styles.primary}
-        >
-          <Text style={styles.primaryText}>CHECK ALL RECORDS</Text>
-        </TouchableOpacity>
-
-        <View style={styles.header}>
-          <Text style={styles.kicker}>EBADSAVE VSLA</Text>
-          <Text style={styles.title}>{displayBookName}</Text>
-          <Text style={styles.sub}>
-            Enter old records. Then finish.
-          </Text>
-        </View>
-
-        {!importOpen && (
-          <View style={styles.notice}>
-            <Text style={styles.noticeText}>
-              Old book was closed. A new open book is ready.
-              You can save again.
-            </Text>
-          </View>
-        )}
+        {pageHeader}
 
         <View style={styles.stepCard}>
           <Text style={styles.stepNumber}>STEP 1</Text>
@@ -720,418 +872,387 @@ export default function HistoricalMigrationScreen({
             Tap a member, enter his records.
           </Text>
 
-          {!selectedMemberView && (
-            <>
-              <Text style={styles.label}>
-                Choose the member
+          <>
+            <TouchableOpacity
+              onPress={() => {
+                setSelectedMemberView(null);
+                resetForm();
+              }}
+              style={styles.backRow}
+            >
+              <Text style={styles.backText}>
+                ‹ Back to members
+              </Text>
+            </TouchableOpacity>
+
+            <View style={styles.memberDetailHeader}>
+              <View style={styles.avatarLarge}>
+                <Text>👤</Text>
+              </View>
+
+              <Text style={styles.groupTitle}>
+                {selectedMemberView.full_name}
               </Text>
 
-              {members.map(m => (
+              <Text style={styles.groupCode}>
+                {selectedMemberView.member_number}
+              </Text>
+            </View>
+
+            <Text style={styles.label}>
+              Choose the kind of record
+            </Text>
+
+            <View style={styles.categoryGrid}>
+              {categories.map(item => (
                 <TouchableOpacity
-                  key={m.id}
+                  key={item.value}
                   onPress={() => {
-                    setSelectedMemberView(m);
+                    setCategory(item.value);
                     resetForm();
                   }}
-                  style={styles.memberRow}
+                  style={[
+                    styles.categoryButton,
+                    category === item.value && styles.chipOn,
+                  ]}
                 >
-                  <View style={styles.avatar}>
-                    <Text>👤</Text>
-                  </View>
-
-                  <Text style={styles.memberName}>
-                    {m.full_name}
+                  <Text
+                    style={[
+                      styles.categoryButtonText,
+                      category === item.value && styles.chipTextOn,
+                    ]}
+                  >
+                    {item.label}
                   </Text>
-
-                  <Text style={styles.arrow}>›</Text>
                 </TouchableOpacity>
               ))}
-            </>
-          )}
+            </View>
 
-          {selectedMemberView && (
-            <>
-              <TouchableOpacity
-                onPress={() => {
-                  setSelectedMemberView(null);
-                  resetForm();
-                }}
-                style={styles.backRow}
-              >
-                <Text style={styles.backText}>
-                  ‹ Back to members
+            {category === 'previous_loan_balance' && (
+              <>
+                <Text style={styles.sectionTitle}>
+                  Previous Loan Taken
                 </Text>
-              </TouchableOpacity>
 
-              <View style={styles.memberDetailHeader}>
-                <View style={styles.avatarLarge}>
-                  <Text>👤</Text>
+                <Text style={styles.help}>
+                  IMPORTANT: Enter the full original loan amount
+                  INCLUDING ALL INTEREST. The amount entered here
+                  is treated as the final total. Ebadsave will NOT
+                  add interest again.
+                </Text>
+
+                <Text style={styles.label}>
+                  Previous Loan Amount ({cur()}) - INCLUDING INTEREST
+                </Text>
+
+                <TextInput
+                  value={prevLoanAmount}
+                  onChangeText={setPrevLoanAmount}
+                  style={styles.input}
+                  placeholder="Enter total loan including interest"
+                  keyboardType="decimal-pad"
+                />
+
+                <Text style={styles.label}>
+                  Date when loan was issued (DD-MM-YYYY)
+                </Text>
+
+                <TextInput
+                  value={prevLoanDate}
+                  onChangeText={value => {
+                    setPrevLoanDate(value);
+                    setDueDate(autoDueDateFromIssueDate(value, maximumLoanRepaymentMonths));
+                  }}
+                  style={styles.input}
+                  placeholder="DD-MM-YYYY Example: 17-04-2021"
+                  keyboardType="numbers-and-punctuation"
+                />
+
+                <Text style={styles.sectionTitle}>
+                  Current Loan / Balance Loan
+                </Text>
+
+                <Text style={styles.help}>
+                  Money the member is still owing right now.
+                </Text>
+
+                <Text style={styles.label}>
+                  Current Loan Amount ({cur()})
+                </Text>
+
+                <TextInput
+                  value={currentLoanAmount}
+                  onChangeText={setCurrentLoanAmount}
+                  style={styles.input}
+                  placeholder="Enter outstanding balance"
+                  keyboardType="decimal-pad"
+                />
+
+                <Text style={styles.label}>
+                  Date (DD-MM-YYYY)
+                </Text>
+
+                <TextInput
+                  value={currentLoanDate}
+                  onChangeText={setCurrentLoanDate}
+                  style={styles.input}
+                  placeholder="DD-MM-YYYY"
+                  keyboardType="numbers-and-punctuation"
+                />
+
+                <Text style={styles.label}>
+                  Automatically Calculated Due Date
+                </Text>
+
+                <TextInput
+                  value={dueDate}
+                  editable={false}
+                  style={[styles.input, styles.autoDateInput]}
+                  placeholder="Enter loan issue date to calculate due date"
+                />
+
+                <Text style={styles.help}>
+                  Calculated automatically from the loan issue date using the group's maximum repayment period ({maximumLoanRepaymentMonths} months). An outstanding balance after this date is marked OVERDUE in red.
+                </Text>
+
+                <Text style={styles.label}>
+                  Amount Paid - Auto, do not edit
+                </Text>
+
+                <View style={styles.autoBox}>
+                  <Text style={styles.autoText}>
+                    {cur()} {amountPaid.toLocaleString()}
+                  </Text>
+
+                  <Text style={styles.help}>
+                    Total loan INCLUDING interest minus current
+                    outstanding balance.
+                  </Text>
                 </View>
+              </>
+            )}
 
-                <Text style={styles.groupTitle}>
-                  {selectedMemberView.full_name}
+            {category !== 'previous_loan_balance' && (
+              <>
+                <Text style={styles.label}>
+                  Date written in the old book (DD-MM-YYYY)
                 </Text>
 
-                <Text style={styles.groupCode}>
-                  {selectedMemberView.member_number}
+                <TextInput
+                  value={date}
+                  onChangeText={setDate}
+                  style={styles.input}
+                  placeholder="DD-MM-YYYY Example: 17-04-2021"
+                  keyboardType="numbers-and-punctuation"
+                />
+
+                <Text style={styles.label}>
+                  Amount in {cur()}
                 </Text>
-              </View>
 
-              <Text style={styles.label}>
-                Choose the kind of record
+                <TextInput
+                  value={amount}
+                  onChangeText={setAmount}
+                  style={styles.input}
+                  placeholder="Enter amount"
+                  keyboardType="decimal-pad"
+                />
+              </>
+            )}
+
+            <Text style={styles.label}>
+              Extra details (optional)
+            </Text>
+
+            <TextInput
+              value={description}
+              onChangeText={setDescription}
+              style={[styles.input, styles.multiline]}
+              multiline
+              placeholder="Enter any other details"
+            />
+
+            <TouchableOpacity
+              disabled={saving}
+              onPress={() => void saveRecord()}
+              style={[
+                styles.primary,
+                saving && styles.disabled,
+              ]}
+            >
+              <Text style={styles.primaryText}>
+                {saving
+                  ? 'SAVING…'
+                  : editing
+                    ? 'UPDATE OLD RECORD'
+                    : 'SAVE OLD RECORD'}
               </Text>
+            </TouchableOpacity>
 
-              <View style={styles.categoryGrid}>
-                {categories.map(item => (
-                  <TouchableOpacity
-                    key={item.value}
-                    onPress={() => {
-                      setCategory(item.value);
-                      resetForm();
-                    }}
-                    style={[
-                      styles.categoryButton,
-                      category === item.value && styles.chipOn,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.categoryButtonText,
-                        category === item.value && styles.chipTextOn,
-                      ]}
-                    >
-                      {item.label}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              {category === 'previous_loan_balance' && (
-                <>
-                  <Text style={styles.sectionTitle}>
-                    Previous Loan Taken
-                  </Text>
-
-                  <Text style={styles.help}>
-                    IMPORTANT: Enter the full original loan amount
-                    INCLUDING ALL INTEREST. The amount entered here
-                    is treated as the final total. Ebadsave will NOT
-                    add interest again.
-                  </Text>
-
-                  <Text style={styles.label}>
-                    Previous Loan Amount ({cur()}) - INCLUDING INTEREST
-                  </Text>
-
-                  <TextInput
-                    value={prevLoanAmount}
-                    onChangeText={setPrevLoanAmount}
-                    style={styles.input}
-                    placeholder="Enter total loan including interest"
-                    keyboardType="decimal-pad"
-                  />
-
-                  <Text style={styles.label}>
-                    Date when loan was issued (DD-MM-YYYY)
-                  </Text>
-
-                  <TextInput
-                    value={prevLoanDate}
-                    onChangeText={value => {
-                      setPrevLoanDate(value);
-                      setDueDate(autoDueDateFromIssueDate(value, maximumLoanRepaymentMonths));
-                    }}
-                    style={styles.input}
-                    placeholder="DD-MM-YYYY Example: 17-04-2021"
-                    keyboardType="numbers-and-punctuation"
-                  />
-
-                  <Text style={styles.sectionTitle}>
-                    Current Loan / Balance Loan
-                  </Text>
-
-                  <Text style={styles.help}>
-                    Money the member is still owing right now.
-                  </Text>
-
-                  <Text style={styles.label}>
-                    Current Loan Amount ({cur()})
-                  </Text>
-
-                  <TextInput
-                    value={currentLoanAmount}
-                    onChangeText={setCurrentLoanAmount}
-                    style={styles.input}
-                    placeholder="Enter outstanding balance"
-                    keyboardType="decimal-pad"
-                  />
-
-                  <Text style={styles.label}>
-                    Date (DD-MM-YYYY)
-                  </Text>
-
-                  <TextInput
-                    value={currentLoanDate}
-                    onChangeText={setCurrentLoanDate}
-                    style={styles.input}
-                    placeholder="DD-MM-YYYY"
-                    keyboardType="numbers-and-punctuation"
-                  />
-
-                  <Text style={styles.label}>
-                    Automatically Calculated Due Date
-                  </Text>
-
-                  <TextInput
-                    value={dueDate}
-                    editable={false}
-                    style={[styles.input, styles.autoDateInput]}
-                    placeholder="Enter loan issue date to calculate due date"
-                  />
-
-                  <Text style={styles.help}>
-                    Calculated automatically from the loan issue date using the group's maximum repayment period ({maximumLoanRepaymentMonths} months). An outstanding balance after this date is marked OVERDUE in red.
-                  </Text>
-
-                  <Text style={styles.label}>
-                    Amount Paid - Auto, do not edit
-                  </Text>
-
-                  <View style={styles.autoBox}>
-                    <Text style={styles.autoText}>
-                      {cur()} {amountPaid.toLocaleString()}
-                    </Text>
-
-                    <Text style={styles.help}>
-                      Total loan INCLUDING interest minus current
-                      outstanding balance.
-                    </Text>
-                  </View>
-                </>
-              )}
-
-              {category !== 'previous_loan_balance' && (
-                <>
-                  <Text style={styles.label}>
-                    Date written in the old book (DD-MM-YYYY)
-                  </Text>
-
-                  <TextInput
-                    value={date}
-                    onChangeText={setDate}
-                    style={styles.input}
-                    placeholder="DD-MM-YYYY Example: 17-04-2021"
-                    keyboardType="numbers-and-punctuation"
-                  />
-
-                  <Text style={styles.label}>
-                    Amount in {cur()}
-                  </Text>
-
-                  <TextInput
-                    value={amount}
-                    onChangeText={setAmount}
-                    style={styles.input}
-                    placeholder="Enter amount"
-                    keyboardType="decimal-pad"
-                  />
-                </>
-              )}
-
-              <Text style={styles.label}>
-                Extra details (optional)
-              </Text>
-
-              <TextInput
-                value={description}
-                onChangeText={setDescription}
-                style={[styles.input, styles.multiline]}
-                multiline
-                placeholder="Enter any other details"
-              />
-
+            {editing && (
               <TouchableOpacity
                 disabled={saving}
-                onPress={() => void saveRecord()}
-                style={[
-                  styles.primary,
-                  saving && styles.disabled,
-                ]}
+                onPress={resetForm}
+                style={styles.smallButton}
               >
-                <Text style={styles.primaryText}>
-                  {saving
-                    ? 'SAVING…'
-                    : editing
-                      ? 'UPDATE OLD RECORD'
-                      : 'SAVE OLD RECORD'}
-                </Text>
+                <Text style={styles.smallText}>Cancel change</Text>
               </TouchableOpacity>
+            )}
 
-              {editing && (
-                <TouchableOpacity
-                  disabled={saving}
-                  onPress={resetForm}
-                  style={styles.smallButton}
-                >
-                  <Text style={styles.smallText}>Cancel change</Text>
-                </TouchableOpacity>
-              )}
-
-              <View style={styles.summaryCard}>
-                <Text style={styles.summaryTitle}>
-                  Summary for {selectedMemberView.full_name}
-                </Text>
-
-                <View style={styles.detailRow}>
-                  <Text style={styles.rowLabel}>
-                    Previous Loan
-                  </Text>
-
-                  <Text style={styles.rowValue}>
-                    {cur()} {totalPrev.toLocaleString()}
-                  </Text>
-                </View>
-
-                <View style={styles.detailRow}>
-                  <Text style={styles.rowLabel}>
-                    Current Loan / Balance
-                  </Text>
-
-                  <Text style={styles.rowValue}>
-                    {cur()} {totalCurr.toLocaleString()}
-                  </Text>
-                </View>
-
-                <View style={styles.detailRow}>
-                  <Text style={styles.rowLabel}>
-                    Amount Paid
-                  </Text>
-
-                  <Text style={styles.rowValue}>
-                    {cur()} {totalPaid.toLocaleString()}
-                  </Text>
-                </View>
-
-                <View style={styles.detailRow}>
-                  <Text style={styles.rowLabel}>
-                    All Records
-                  </Text>
-
-                  <Text style={styles.rowValue}>
-                    {visibleDrafts.length}
-                  </Text>
-                </View>
-              </View>
-
-              <Text style={styles.heading}>
-                Records for this member ({visibleDrafts.length})
+            <View style={styles.summaryCard}>
+              <Text style={styles.summaryTitle}>
+                Summary for {selectedMemberView.full_name}
               </Text>
 
-              {visibleDrafts.map(draft => {
-                const savedLoanDueDate =
-                  prevDrafts.find(item => item.loan_due_date)?.loan_due_date || '';
-                const overdue =
-                  draft.category === 'loan_issued' &&
-                  isOverdue(savedLoanDueDate, totalCurr);
+              <View style={styles.detailRow}>
+                <Text style={styles.rowLabel}>
+                  Previous Loan
+                </Text>
 
-                return (
-                  <View
-                    key={draft.id}
-                    style={[
-                      styles.draftCard,
-                      overdue && styles.overdueCard,
-                    ]}
-                  >
-                    <View style={styles.detailRow}>
-                      <Text style={styles.importTitle}>
-                        {draft.category === 'previous_loan_balance'
-                          ? 'Previous Loan'
-                          : draft.category === 'loan_issued'
-                            ? 'Current Loan'
-                            : draft.category}{' '}
-                        • {cur()} {Number(draft.amount).toLocaleString()}
-                      </Text>
+                <Text style={styles.rowValue}>
+                  {cur()} {totalPrev.toLocaleString()}
+                </Text>
+              </View>
 
-                      {overdue && (
-                        <Text style={styles.overdueText}>
-                          OVERDUE
-                        </Text>
-                      )}
-                    </View>
+              <View style={styles.detailRow}>
+                <Text style={styles.rowLabel}>
+                  Current Loan / Balance
+                </Text>
 
-                    <Text style={styles.meta}>
-                      {formatDDMMYYYY(draft.transaction_date)}
+                <Text style={styles.rowValue}>
+                  {cur()} {totalCurr.toLocaleString()}
+                </Text>
+              </View>
+
+              <View style={styles.detailRow}>
+                <Text style={styles.rowLabel}>
+                  Amount Paid
+                </Text>
+
+                <Text style={styles.rowValue}>
+                  {cur()} {totalPaid.toLocaleString()}
+                </Text>
+              </View>
+
+              <View style={styles.detailRow}>
+                <Text style={styles.rowLabel}>
+                  All Records
+                </Text>
+
+                <Text style={styles.rowValue}>
+                  {visibleDrafts.length}
+                </Text>
+              </View>
+            </View>
+
+            <Text style={styles.heading}>
+              Records for this member ({visibleDrafts.length})
+            </Text>
+
+            {visibleDrafts.map(draft => {
+              const savedLoanDueDate =
+                prevDrafts.find(item => item.loan_due_date)?.loan_due_date || '';
+              const overdue =
+                draft.category === 'loan_issued' &&
+                isOverdue(savedLoanDueDate, totalCurr);
+
+              return (
+                <View
+                  key={draft.id}
+                  style={[
+                    styles.draftCard,
+                    overdue && styles.overdueCard,
+                  ]}
+                >
+                  <View style={styles.detailRow}>
+                    <Text style={styles.importTitle}>
+                      {draft.category === 'previous_loan_balance'
+                        ? 'Previous Loan'
+                        : draft.category === 'loan_issued'
+                          ? 'Current Loan'
+                          : draft.category}{' '}
+                      • {cur()} {Number(draft.amount).toLocaleString()}
                     </Text>
-
-                    {draft.category === 'loan_issued' && !!savedLoanDueDate && (
-                      <Text style={styles.meta}>
-                        Due date: {formatDDMMYYYY(savedLoanDueDate)}
-                      </Text>
-                    )}
 
                     {overdue && (
                       <Text style={styles.overdueText}>
-                        Due date passed - still owing
+                        OVERDUE
                       </Text>
                     )}
+                  </View>
 
-                    {!!draft.description && (
-                      <Text style={styles.meta}>
-                        {draft.description}
+                  <Text style={styles.meta}>
+                    {formatDDMMYYYY(draft.transaction_date)}
+                  </Text>
+
+                  {draft.category === 'loan_issued' && !!savedLoanDueDate && (
+                    <Text style={styles.meta}>
+                      Due date: {formatDDMMYYYY(savedLoanDueDate)}
+                    </Text>
+                  )}
+
+                  {overdue && (
+                    <Text style={styles.overdueText}>
+                      Due date passed - still owing
+                    </Text>
+                  )}
+
+                  {!!draft.description && (
+                    <Text style={styles.meta}>
+                      {draft.description}
+                    </Text>
+                  )}
+
+                  <View style={styles.row}>
+                    <TouchableOpacity
+                      onPress={() => editDraft(draft)}
+                      style={styles.smallButton}
+                    >
+                      <Text style={styles.smallText}>
+                        Change
                       </Text>
-                    )}
+                    </TouchableOpacity>
 
-                    <View style={styles.row}>
-                      <TouchableOpacity
-                        onPress={() => editDraft(draft)}
-                        style={styles.smallButton}
-                      >
-                        <Text style={styles.smallText}>
-                          Change
-                        </Text>
-                      </TouchableOpacity>
-
-                      <TouchableOpacity
-                        onPress={() => removeDraft(draft)}
+                    <TouchableOpacity
+                      onPress={() => removeDraft(draft)}
+                      style={[
+                        styles.smallButton,
+                        styles.delete,
+                      ]}
+                    >
+                      <Text
                         style={[
-                          styles.smallButton,
-                          styles.delete,
+                          styles.smallText,
+                          styles.deleteText,
                         ]}
                       >
-                        <Text
-                          style={[
-                            styles.smallText,
-                            styles.deleteText,
-                          ]}
-                        >
-                          Remove
-                        </Text>
-                      </TouchableOpacity>
-                    </View>
+                        Remove
+                      </Text>
+                    </TouchableOpacity>
                   </View>
+                </View>
+              );
+            })}
+
+            <TouchableOpacity
+              onPress={() => {
+                Alert.alert(
+                  'Finished',
+                  `All records for ${selectedMemberView.full_name} are saved.`
                 );
-              })}
 
-              <TouchableOpacity
-                onPress={() => {
-                  Alert.alert(
-                    'Finished',
-                    `All records for ${selectedMemberView.full_name} are saved.`
-                  );
-
-                  setSelectedMemberView(null);
-                }}
-                style={[
-                  styles.primary,
-                  { backgroundColor: '#14532d' },
-                ]}
-              >
-                <Text style={styles.primaryText}>
-                  FINISH - DONE FOR THIS MEMBER
-                </Text>
-              </TouchableOpacity>
-            </>
-          )}
+                setSelectedMemberView(null);
+              }}
+              style={[
+                styles.primary,
+                { backgroundColor: '#14532d' },
+              ]}
+            >
+              <Text style={styles.primaryText}>
+                FINISH - DONE FOR THIS MEMBER
+              </Text>
+            </TouchableOpacity>
+          </>
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -1276,6 +1397,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingVertical: 12,
+    paddingHorizontal: 6,
+    backgroundColor: '#fff',
     borderBottomWidth: 1,
     borderBottomColor: '#e2e8f0',
   },
@@ -1460,5 +1583,40 @@ const styles = StyleSheet.create({
     borderColor: '#dc2626',
     borderWidth: 1,
     backgroundColor: '#fef2f2',
+  },
+  retryButton: {
+    marginTop: 14,
+    backgroundColor: '#16a34a',
+    borderRadius: 10,
+    paddingHorizontal: 22,
+    paddingVertical: 12,
+  },
+  retryText: {
+    color: '#fff',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  grandTotalCard: {
+    backgroundColor: '#14532d',
+    borderRadius: 12,
+    padding: 14,
+    marginTop: 14,
+  },
+  grandTotalLabel: {
+    color: '#bbf7d0',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  grandTotalValue: {
+    color: '#ffffff',
+    fontSize: 20,
+    fontWeight: '800',
+    marginTop: 4,
+  },
+  grandTotalNote: {
+    color: '#dcfce7',
+    fontSize: 11,
+    marginTop: 6,
+    lineHeight: 15,
   },
 });
