@@ -1,5 +1,5 @@
 import { cur } from '../utils/currency';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import ImportToBooksCard from '../components/ImportToBooksCard';
 import {
@@ -11,7 +11,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../../App';
 import {
   canManageHistoricalEntries, editHistoricalEntry, getGroupById,
-  getHistoricalExtraEntries, getHistoricalFinancialSummary, getHistoricalFinancialTransactions,
+  getHistoricalExtraEntries, getHistoricalFinancialTransactions,
   getHistoricalLoanBalanceEntries, getMembersByGroupId, getVSLASetupRules, isHistoricalSetupLocked,
   recordHistoricalExtraEntry, recordHistoricalFinancialTransaction, recordHistoricalLoanBalance,
   editHistoricalLoanBalanceEntry, softDeleteHistoricalLoanBalanceEntry, softDeleteHistoricalEntry,
@@ -19,6 +19,8 @@ import {
   type HistoricalExtraRecord, type HistoricalFinancialTransactionRecord,
   type HistoricalLoanBalanceRecord,
 } from '../database/database';
+// ONE totals function for Home, Records, Check All Records and the graph.
+import { getHistoricalGroupTotals, type HistoricalChecklistTotals } from '../database/historicalTotals';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'HistoricalRecords'>;
 type MemberOption = { id: number; full_name: string; member_number: string; photo_uri: string | null; status?: string; };
@@ -30,8 +32,8 @@ type Entry = {
   loan_due_date?: string | null; historical_interest?: number; fine_reason?: string;
   lender_name?: string; interest_amount?: number; due_date?: string | null; edited_at?: string | null;
 };
-type Summary = { records: number; savings: number; fines: number; insurance: number; externalLoans: number; loanDisbursements: number; loanBalances: number; loanRepayments: number; };
-const initialSummary: Summary = { records: 0, savings: 0, fines: 0, insurance: 0, externalLoans: 0, loanDisbursements: 0, loanBalances: 0, loanRepayments: 0 };
+const LOAD_TIMEOUT_MS = 8000;
+const PAGE_SIZE = 15;
 const amountValue = (v: string) => { const n = Number(v.replace(/,/g, '').trim()); return Number.isFinite(n) ? n : 0; };
 const money = (v: number) => `${cur()} ${Math.round(Number(v) || 0).toLocaleString()}`;
 const displayDate = (iso: string) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ''); return m ? `${m[3]}-${m[2]}-${m[1]}` : (iso || ''); };
@@ -62,6 +64,7 @@ const tagFor = (e: Pick<Entry, 'kind' | 'id'>) =>
 export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   const { groupId, executiveMemberId } = route.params;
   const [loading, setLoading] = useState(true);
+  const [slowLoad, setSlowLoad] = useState(false);
   const [saving, setSaving] = useState(false);
   const [groupName, setGroupName] = useState('');
   const [groupNumber, setGroupNumber] = useState('');
@@ -84,7 +87,8 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   const [reference, setReference] = useState('');
   const [notes, setNotes] = useState('');
   const [records, setRecords] = useState<Entry[]>([]);
-  const [summary, setSummary] = useState<Summary>(initialSummary);
+  const [totals, setTotals] = useState<HistoricalChecklistTotals | null>(null);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [editing, setEditing] = useState<Entry | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Entry | null>(null);
   const [recordSearch, setRecordSearch] = useState('');
@@ -97,6 +101,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupLines, setCleanupLines] = useState<string[]>([]);
   const [cleanupTotal, setCleanupTotal] = useState(0);
+  const loadToken = useRef(0);
 
   const findChairperson = () => members.find((member) => {
     const m = member as any;
@@ -144,19 +149,24 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
   };
 
   const loadData = useCallback(async () => {
+    const token = ++loadToken.current;
     setLoading(true);
+    setSlowLoad(false);
+    // Never leave the person on an endless spinner: after 8 seconds offer Retry.
+    const timer = setTimeout(() => { if (token === loadToken.current) setSlowLoad(true); }, LOAD_TIMEOUT_MS);
     try {
-      const [group, loadedMembers, oldRows, extraRows, snapshotRows, baseSummary, rules, admin, onboardingLock] = await Promise.all([
+      const [group, loadedMembers, oldRows, extraRows, snapshotRows, groupTotals, rules, admin, onboardingLock] = await Promise.all([
         getGroupById(groupId),
         getMembersByGroupId(groupId),
         getHistoricalFinancialTransactions(groupId, 10000),
         getHistoricalExtraEntries(groupId, 10000),
         getHistoricalLoanBalanceEntries(groupId, 10000),
-        getHistoricalFinancialSummary(groupId),
+        getHistoricalGroupTotals(groupId),
         getVSLASetupRules(groupId),
         executiveMemberId ? canManageHistoricalEntries(groupId, executiveMemberId) : Promise.resolve(false),
         isHistoricalSetupLocked(groupId),
       ]);
+      if (token !== loadToken.current) return;
       setHistoricalLocked(onboardingLock);
       if (!group) throw new Error('The selected group could not be found.');
       setGroupName(group.group_name || '');
@@ -194,21 +204,15 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
         const old = latestSnapshots.get(row.member_id);
         if (!old || row.date > old.date || (row.date === old.date && row.id > old.id)) latestSnapshots.set(row.member_id, row);
       });
-      setSummary({
-        records: baseSummary.records + snapshots.length,
-        savings: baseSummary.savings,
-        fines: baseSummary.fines,
-        insurance: baseSummary.insurance,
-        externalLoans: baseSummary.externalLoans,
-        loanDisbursements: baseSummary.loanDisbursements,
-        loanBalances: baseSummary.loanBalances ?? 0,
-        loanRepayments: 0,
-      });
+      setTotals(groupTotals);
       const chosenSnapshot = nextSelectedId == null ? null : latestSnapshots.get(nextSelectedId);
       setPreviousBalance(chosenSnapshot?.amount ?? 0);
     } catch (e) {
       Alert.alert('Could not load group records', e instanceof Error ? e.message : 'Please try again.');
-    } finally { setLoading(false); }
+    } finally {
+      clearTimeout(timer);
+      if (token === loadToken.current) { setLoading(false); setSlowLoad(false); }
+    }
   }, [groupId, executiveMemberId, selectedMemberId]);
   useFocusEffect(useCallback(() => { void loadData(); }, [loadData]));
 
@@ -234,15 +238,11 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     };
   }, [records, selectedMemberId]);
 
-  // A historical balance is an outstanding asset snapshot, never a new cash outflow.
-  const totalIncome = summary.savings + summary.fines;
-  const totalLoansOut = summary.loanDisbursements; // Current Loan: money members still owe
-  const outstandingLoanAssets = summary.loanBalances; // Previous Loan
-  const totalCashInBox = totalIncome + summary.externalLoans - totalLoansOut;
-  const insuranceFund = summary.insurance;
-  const totalPaid = Math.max(0, outstandingLoanAssets - totalLoansOut); // Paid = Previous Loan - Current Loan
-  // Group assets (estimate) = idle cash kept in the box + current loan owed by members.
-  const totalGroupAssets = totalCashInBox + totalLoansOut;
+  // The numbers below come from getHistoricalGroupTotals(): the SAME function Home and
+  // Check All Records use, so one formula and one set of figures everywhere.
+  const view = totals ? (totals.allConfirmed ? totals : totals.posted) : null;
+  const fund = totals ? totals.fund : null;
+  const fundMoney = (v: number | null) => (v === null ? 'PENDING' : money(v));
   const savingsAmount = amountValue(shareCount) * amountValue(shareValue);
 
   const filteredRecords = useMemo(() => {
@@ -251,6 +251,8 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     return records.filter(r => [tagFor(r), r.member_name, r.member_number, r.lender_name, r.source_reference, r.source_notes, labelFor(r.type), displayDate(r.date), String(r.amount)]
       .some(v => String(v || '').toLocaleLowerCase().includes(q)));
   }, [records, recordSearch]);
+  // Only 15 entries are drawn at a time; "Show more" adds the next 15.
+  const shownRecords = useMemo(() => filteredRecords.slice(0, visibleCount), [filteredRecords, visibleCount]);
 
   const chooseType = (next: EntryType) => {
     setType(next);
@@ -402,7 +404,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     }
   };
 
-  if (loading && !groupName) return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#166534"/><Text style={styles.help}>Loading group records…</Text></SafeAreaView>;
+  if (loading && !groupName) return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#166534"/><Text style={styles.help}>Loading group records…</Text>{slowLoad && <><Text style={styles.help}>Still loading? Tap Retry.</Text><TouchableOpacity style={styles.retryButton} onPress={() => void loadData()}><Text style={styles.retryText}>Retry</Text></TouchableOpacity></>}</SafeAreaView>;
 
   return <SafeAreaView style={styles.safe}><KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
@@ -417,31 +419,32 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
       <ImportToBooksCard groupId={groupId} executiveMemberId={executiveMemberId} navigation={navigation} />
 
       <Text style={styles.sectionTitle}>📊 Imported history totals</Text>
-      <View style={styles.summaryCard}>
-        <View style={styles.totalLine}><Text style={styles.totalLabel}>🪙 Savings</Text><Text style={styles.totalValue}>{money(summary.savings)}</Text></View>
-        <View style={styles.totalLine}><Text style={styles.totalLabel}>⚠️ Fines</Text><Text style={styles.totalValue}>{money(summary.fines)}</Text></View>
-        <View style={styles.totalLine}><Text style={styles.totalLabel}>🏦 External Loans (IN)</Text><Text style={styles.totalValue}>{money(summary.externalLoans)}</Text></View>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#b91c1c'}]}>💸 Current Loan (OUT)</Text><Text style={[styles.totalValue,{color:'#b91c1c'}]}>- {money(summary.loanDisbursements)}</Text></View>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#9a3412'}]}>🤲 Previous Loan (ASSETS)</Text><Text style={[styles.totalValue,{color:'#9a3412'}]}>{money(outstandingLoanAssets)}</Text></View>
-        <View style={styles.totalLine}><Text style={styles.totalLabel}>✅ Paid (Previous Loan − Current Loan)</Text><Text style={styles.totalValue}>{money(totalPaid)}</Text></View>
+      {view && totals && fund ? <View style={styles.summaryCard}>
+        <Text style={styles.stateLabel}>{totals.allConfirmed ? 'CONFIRMED - same numbers as Home and Check All Records' : totals.historicalPending ? 'POSTED, nothing confirmed yet - Home shows PENDING' : `${totals.postedRecords} entries are typed in but NOT confirmed yet. Home shows the confirmed numbers only.`}</Text>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>🪙 Savings</Text><Text style={styles.totalValue}>{money(view.savings)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>⚠️ Fines</Text><Text style={styles.totalValue}>{money(view.fines)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>🏦 External Loans (IN)</Text><Text style={styles.totalValue}>{money(totals.externalLoans)}</Text></View>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#b91c1c'}]}>💸 Current Loan (money members owe)</Text><Text style={[styles.totalValue,{color:'#b91c1c'}]}>{money(view.currentLoan)}</Text></View>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#9a3412'}]}>🤲 Previous Loan</Text><Text style={[styles.totalValue,{color:'#9a3412'}]}>{money(view.previousLoan)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>✅ Paid (Previous Loan − Current Loan)</Text><Text style={styles.totalValue}>{money(view.paid)}</Text></View>
         <View style={styles.totalDivider}/>
-        <Text style={styles.cashBoxLabel}>NET HISTORICAL CASH MOVEMENT (Loan Fund)</Text>
-        <Text style={styles.cashBoxValue}>{money(totalCashInBox)}</Text>
-        <Text style={styles.help}>Formula: Savings + Fines + External Loans - Current Loan. Historical snapshots are not subtracted again.</Text>
-        <View style={styles.totalDivider}/>
-        <Text style={[styles.cashBoxLabel,{color:'#14532d'}]}>CASH IN BOX (ESTIMATE)</Text>
-        <Text style={[styles.cashBoxValue,{color:'#166534'}]}>{money(totalCashInBox)}</Text>
-        <Text style={styles.help}>This is an estimate from imported entries. It is not a reconciled physical cash count if repayments or other cash movements are missing.</Text>
+        <Text style={[styles.cashBoxLabel,{color:'#14532d'}]}>FUND BALANCE (same formula as Home)</Text>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>Cash in Box (Loan Fund)</Text><Text style={styles.totalValue}>{fundMoney(fund.cashInBox)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>+ Current Loan</Text><Text style={styles.totalValue}>{money(fund.currentLoan)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>+ External Loan</Text><Text style={styles.totalValue}>{money(fund.externalLoan)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>+ Income</Text><Text style={styles.totalValue}>{money(fund.income)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>+ Fines</Text><Text style={styles.totalValue}>{money(fund.finesFund)}</Text></View>
+        <View style={styles.totalLine}><Text style={styles.totalLabel}>- Expenditure</Text><Text style={styles.totalValue}>{money(fund.expenditure)}</Text></View>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{fontWeight:'900'}]}>= FUND BALANCE</Text><Text style={[styles.cashBoxValue,{fontSize:18,marginTop:0}]}>{fundMoney(fund.fundBalance)}</Text></View>
+        <Text style={styles.help}>{fund.loanFundPending ? 'Loan Fund and Fund Balance stay PENDING until the cash in the box is counted (Enter Other Funds Manually). Every other number above is already shown.' : 'Fund Balance = Cash in Box + Current Loan + External Loan + Income + Fines − Expenditure.'}</Text>
         <View style={[styles.totalDivider,{backgroundColor:'#1d4ed8'}]}/>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#1d4ed8'}]}>🛡️ Insurance Fund (SEPARATE Social Fund)</Text><Text style={[styles.totalValue,{color:'#1d4ed8'}]}>{money(insuranceFund)}</Text></View>
-        <Text style={styles.help}>Insurance is NOT added to loan fund. Kept separate for welfare.</Text>
-        <View style={styles.totalDivider}/>
-        <View style={styles.totalLine}><Text style={[styles.totalLabel,{fontWeight:'900',color:'#b91c1c'}]}>TOTAL GROUP ASSETS (ESTIMATE)</Text><Text style={[styles.totalValue,{fontWeight:'900'}]}>{money(totalGroupAssets)}</Text></View>
-        <Text style={[styles.help,{color:'#b91c1c'}]}>Estimate = Cash in box (physical cash kept idle in the box, earning no profit) + Current Loan (money members still owe). Not audited accounts.</Text>
-      </View>
+        <View style={styles.totalLine}><Text style={[styles.totalLabel,{color:'#1d4ed8'}]}>🛡️ Insurance Fund (SEPARATE Social Fund)</Text><Text style={[styles.totalValue,{color:'#1d4ed8'}]}>{money(view.insurance)}</Text></View>
+        <Text style={styles.help}>Insurance is NOT part of Fund Balance. Kept separate for welfare.</Text>
+        {totals.orphanEntries > 0 && <View style={styles.orphanBox}><Text style={styles.orphanText}>{totals.orphanEntries} entries in the list below are NOT in Check All Records. They are NOT counted in any total. Use "Make books match Check All Records" to remove them.</Text></View>}
+      </View> : <View style={styles.summaryCard}><ActivityIndicator color="#166534"/></View>}
 
       {canAdmin && <TouchableOpacity onPress={() => void openCleanup()} style={{borderWidth:2,borderColor:'#b91c1c',borderRadius:12,padding:13,alignItems:'center',marginBottom:16,backgroundColor:'#fef2f2'}}>
-        <Text style={{color:'#b91c1c',fontSize:14,fontWeight:'900'}}>🧹 Make books match Check All Records</Text>
+        <Text style={{color:'#b91c1c',fontSize:14,fontWeight:'900'}}>🧹 Make books match Check All Records{totals && totals.orphanEntries > 0 ? ` (${totals.orphanEntries})` : ''}</Text>
         <Text style={{color:'#991b1b',fontSize:11,marginTop:4,textAlign:'center'}}>Removes every entry that is not in Check All Records. Chairperson PIN required.</Text>
       </TouchableOpacity>}
 
@@ -514,9 +517,9 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
       </View>
 
       <View style={styles.recentHeader}><Text style={styles.sectionTitle}>📚 Recent imported entries</Text><TouchableOpacity onPress={() => void loadData()} style={styles.refresh}><Text style={styles.refreshText}>↻ Refresh</Text></TouchableOpacity></View>
-      <TextInput value={recordSearch} onChangeText={setRecordSearch} style={styles.input} placeholder="🔎 Search # tag, name, member number, type, date, reference…" returnKeyType="search"/>
+      <TextInput value={recordSearch} onChangeText={(v) => { setRecordSearch(v); setVisibleCount(PAGE_SIZE); }} style={styles.input} placeholder="🔎 Search # tag, name, member number, type, date, reference…" returnKeyType="search"/>
       {!filteredRecords.length ? <View style={styles.empty}><Text style={styles.emptyTitle}>{records.length?'No matching records':'No entries yet'}</Text><Text style={styles.help}>{records.length?'Try another # tag, name, number, type, date, or reference.':'Start entering records from the physical passbooks.'}</Text></View> :
-        filteredRecords.map(r => <View key={`${r.kind}-${r.id}`} style={styles.entryCard}>
+        shownRecords.map(r => <View key={`${r.kind}-${r.id}`} style={styles.entryCard}>
           <View style={styles.entryTop}><View style={[styles.entryTypePill,{backgroundColor:labels[r.type].bg}]}><Text style={{fontSize:17}}>{labels[r.type].icon}</Text><Text style={[styles.entryTypeText,{color:labels[r.type].color}]}>{labelFor(r.type)}</Text></View><Text style={styles.entryAmount}>{money(r.amount)}</Text></View>
           <Text style={styles.entryTag}>{tagFor(r)}</Text>
           <Text style={styles.entryMember}>{r.member_name||r.lender_name||'Group liability'} {r.member_number?`· ${r.member_number}`:''}</Text>
@@ -532,6 +535,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
             <TouchableOpacity onPress={() => askDelete(r)} style={styles.deleteButton}><Text style={styles.actionIcon}>🗑️</Text><Text style={styles.deleteText}>Delete</Text></TouchableOpacity>
           </View>}
         </View>)}
+      {filteredRecords.length > visibleCount && <TouchableOpacity onPress={() => setVisibleCount(c => c + PAGE_SIZE)} style={styles.moreButton}><Text style={styles.moreText}>Show {Math.min(PAGE_SIZE, filteredRecords.length - visibleCount)} more ({filteredRecords.length - visibleCount} left)</Text></TouchableOpacity>}
       <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}><Text style={styles.backText}>⬅ Back</Text></TouchableOpacity>
     </ScrollView>
   </KeyboardAvoidingView>
@@ -600,6 +604,7 @@ const styles = StyleSheet.create({
   safe:{flex:1,backgroundColor:'#f3f6f4'},center:{flex:1,alignItems:'center',justifyContent:'center',backgroundColor:'#f3f6f4'},content:{padding:14,paddingBottom:40},
   header:{backgroundColor:'#14532d',borderRadius:18,padding:18,marginBottom:16},eyebrow:{color:'#bbf7d0',fontSize:10,fontWeight:'900',letterSpacing:.7},title:{color:'#fff',fontSize:23,fontWeight:'900',marginTop:8},groupNo:{color:'#dcfce7',fontSize:14,fontWeight:'800',marginTop:3},subtitle:{color:'#f0fdf4',fontSize:13,lineHeight:19,marginTop:10},
   sectionTitle:{fontSize:18,fontWeight:'900',color:'#111827',marginTop:10,marginBottom:10},summaryCard:{backgroundColor:'#fff',borderRadius:15,padding:14,borderWidth:1,borderColor:'#dbe4dc',marginBottom:18},totalLine:{flexDirection:'row',justifyContent:'space-between',alignItems:'center',paddingVertical:7},totalLabel:{color:'#334155',fontSize:14,fontWeight:'700',flexShrink:1},totalValue:{color:'#111827',fontSize:14,fontWeight:'900'},totalDivider:{height:1,backgroundColor:'#cbd5e1',marginVertical:10},cashBoxLabel:{fontSize:12,color:'#14532d',fontWeight:'900'},cashBoxValue:{fontSize:22,color:'#14532d',fontWeight:'900',marginTop:5},
+  stateLabel:{fontSize:11,fontWeight:'800',color:'#166534',marginBottom:6,lineHeight:16},orphanBox:{marginTop:12,backgroundColor:'#fef2f2',borderColor:'#fecaca',borderWidth:1,borderRadius:10,padding:10},orphanText:{fontSize:12,color:'#991b1b',lineHeight:17,fontWeight:'700'},retryButton:{marginTop:14,backgroundColor:'#16a34a',borderRadius:10,paddingHorizontal:22,paddingVertical:12},retryText:{color:'#fff',fontWeight:'700',fontSize:14},moreButton:{minHeight:46,backgroundColor:'#dcfce7',borderRadius:11,alignItems:'center',justifyContent:'center',marginTop:6,marginBottom:6},moreText:{color:'#166534',fontWeight:'900',fontSize:13},
   formCard:{backgroundColor:'#fff',borderRadius:16,padding:14,borderWidth:1,borderColor:'#e2e8f0',marginBottom:20},typeGrid:{flexDirection:'row',flexWrap:'wrap',gap:8},typeButton:{width:'31.5%',minHeight:92,borderWidth:2,borderRadius:13,alignItems:'center',justifyContent:'center',padding:7},typeIcon:{fontSize:27},typeText:{fontSize:12,fontWeight:'900',textAlign:'center',marginTop:5},label:{color:'#334155',fontSize:13,fontWeight:'800',marginTop:14,marginBottom:6},input:{minHeight:48,borderRadius:10,borderWidth:1,borderColor:'#cbd5e1',backgroundColor:'#fff',paddingHorizontal:12,color:'#111827',fontSize:16},notes:{minHeight:65,textAlignVertical:'top',paddingTop:10},memberSelect:{flexDirection:'row',alignItems:'center',gap:11,borderWidth:2,borderColor:'#94a3b8',borderRadius:13,padding:10,marginTop:2},selectedPhoto:{width:58,height:58,borderRadius:29},selectedPhotoPlaceholder:{width:58,height:58,borderRadius:29,backgroundColor:'#e2e8f0',alignItems:'center',justifyContent:'center'},photoEmoji:{fontSize:27},memberName:{fontSize:15,fontWeight:'900',color:'#111827'},memberNumber:{fontSize:12,color:'#64748b',marginTop:3},pickArrow:{fontSize:24,color:'#166534',fontWeight:'900'},calculated:{marginTop:10,padding:12,borderRadius:11,backgroundColor:'#f0fdf4',borderColor:'#86efac',borderWidth:1},calculatedLabel:{fontSize:11,fontWeight:'900',color:'#166534'},calculatedValue:{fontSize:22,fontWeight:'900',color:'#14532d',marginTop:3},balanceBox:{marginTop:12,padding:12,borderRadius:12,backgroundColor:'#fff7ed',borderColor:'#fdba74',borderWidth:1},balanceLabel:{fontSize:12,fontWeight:'900',color:'#9a3412'},balanceValue:{fontSize:22,fontWeight:'900',color:'#9a3412',marginTop:4},
   loanComparison:{marginTop:12,padding:13,borderRadius:12,backgroundColor:'#eff6ff',borderWidth:1,borderColor:'#93c5fd'},loanComparisonTitle:{color:'#1e40af',fontSize:13,fontWeight:'900',marginBottom:8},loanComparisonLine:{color:'#1e293b',fontSize:13,fontWeight:'800',marginTop:6},loanComparisonDate:{color:'#64748b',fontSize:11,marginTop:3,lineHeight:16},loanComparisonAmount:{color:'#166534',fontSize:22,fontWeight:'900',marginTop:5},negativeAmount:{color:'#dc2626'},
   reasonRow:{flexDirection:'row',gap:8},reasonButton:{flex:1,borderWidth:1,borderColor:'#fecaca',borderRadius:11,paddingVertical:12,alignItems:'center',backgroundColor:'#fff'},reasonButtonActive:{backgroundColor:'#fee2e2',borderWidth:2,borderColor:'#b91c1c'},reasonIcon:{fontSize:24},reasonText:{fontSize:13,fontWeight:'900',color:'#991b1b',marginTop:4},saveButton:{minHeight:55,borderRadius:13,alignItems:'center',justifyContent:'center',flexDirection:'row',gap:9,marginTop:20},saveIcon:{fontSize:23},saveText:{color:'#fff',fontSize:17,fontWeight:'900'},disabled:{opacity:.6},cancelEdit:{marginTop:9,alignItems:'center',padding:12},cancelEditText:{color:'#475569',fontWeight:'800'},

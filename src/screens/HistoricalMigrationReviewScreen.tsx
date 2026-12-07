@@ -169,9 +169,15 @@ function summariseMember(all: any[]): MemberSummary {
 }
 
 const EMPTY_AMOUNTS: HistoricalAmounts = { savings: 0, previousLoan: 0, currentLoan: 0, paid: 0, fines: 0, insurance: 0 };
+const EMPTY_FUND = {
+  loanFundPending: true, cashInBox: null, income: 0, externalLoan: 0, expenditure: 0, usedBox: 0,
+  loanFund: null, currentLoan: 0, finesFund: 0, insuranceFund: 0, fundBalance: null,
+};
 const EMPTY_TOTALS: HistoricalChecklistTotals = {
   ...EMPTY_AMOUNTS, members: 0, records: 0, confirmedRecords: 0, postedRecords: 0,
-  allConfirmed: false, posted: EMPTY_AMOUNTS,
+  allConfirmed: false, historicalPending: false, posted: EMPTY_AMOUNTS,
+  totalPaid: 0, externalLoans: 0, cashInBox: null, loanFundPending: true, fundBalance: null,
+  fund: EMPTY_FUND, orphanEntries: 0,
 };
 
 const isChairperson = (member: Member) => {
@@ -703,6 +709,13 @@ export default function HistoricalMigrationReviewScreen({
         <View style={styles.notice}>
           <Text style={styles.noticeText}>
             {pendingCount} record(s) are POSTED but not confirmed yet. Home shows PENDING until they are confirmed. Check all members, then Confirm with the Chairperson PIN.
+          </Text>
+        </View>
+      )}
+      {totals.orphanEntries > 0 && (
+        <View style={styles.notice}>
+          <Text style={styles.noticeText}>
+            {totals.orphanEntries} entries in Historical Records are NOT in Check All Records. They are not counted in any total. Open Historical Records and use "Make books match Check All Records" to remove them.
           </Text>
         </View>
       )}

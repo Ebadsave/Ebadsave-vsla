@@ -52,7 +52,7 @@ type Dashboard = {
   baselineMode: boolean;
   historicalPending: boolean;
   loanFundPending: boolean;
-  historical: { members: number; records: number } | null;
+  historical: { members: number; records: number; postedRecords: number; orphanEntries: number } | null;
   fundBreakdown: FundBreakdown | null;
 };
 
@@ -700,8 +700,23 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
             {pending ? (
               <Text style={[styles.statusText, { color: '#b45309' }]}>
-                Old-book records are not all confirmed yet. Open Historical Ledger
+                No old-book record is confirmed yet. Open Historical Ledger
                 Migration &gt; Check All Records and confirm them with the Chairperson PIN.
+              </Text>
+            ) : null}
+
+            {!pending && dashboard.historical && dashboard.historical.postedRecords > 0 ? (
+              <Text style={[styles.statusText, { color: '#b45309' }]}>
+                {dashboard.historical.postedRecords} typed-in entries are not confirmed yet and
+                are not counted above. Confirm them in Check All Records.
+              </Text>
+            ) : null}
+
+            {dashboard.historical && dashboard.historical.orphanEntries > 0 ? (
+              <Text style={[styles.statusText, { color: '#b91c1c' }]}>
+                {dashboard.historical.orphanEntries} entries in Historical Records are outside Check
+                All Records and are not counted. Open Historical Records &gt; Make books match Check
+                All Records.
               </Text>
             ) : null}
 
