@@ -1965,6 +1965,10 @@ status TEXT NOT NULL DEFAULT 'active',
       ON historical_migration_drafts(group_id, member_id, id);
     CREATE INDEX IF NOT EXISTS idx_hist_drafts_group_status
       ON historical_migration_drafts(group_id, status, member_id);
+    CREATE INDEX IF NOT EXISTS idx_hist_approvals_tx
+      ON historical_migration_approvals(group_id, posted_transaction_id);
+    CREATE INDEX IF NOT EXISTS idx_hist_approvals_loan_balance
+      ON historical_migration_approvals(group_id, posted_loan_balance_id);
 
     -- Audit trail of every correction. Never summed into any total.
     CREATE TABLE IF NOT EXISTS historical_corrections_log (
@@ -2591,7 +2595,18 @@ export type HistoricalChecklistTotals = HistoricalAmounts & {
   confirmedRecords: number;
   postedRecords: number;    // typed in, NOT yet confirmed
   allConfirmed: boolean;    // there are records and none is waiting for confirmation
+  // PENDING only when records exist but NONE is confirmed yet.
+  historicalPending: boolean;
   posted: HistoricalAmounts;
+  // Same numbers everywhere: external loans, Fund Balance and its parts.
+  totalPaid: number;        // = previousLoan - currentLoan
+  externalLoans: number;
+  cashInBox: number | null; // null until the box has been counted (Loan Fund PENDING)
+  loanFundPending: boolean;
+  fundBalance: number | null;
+  fund: FundBreakdown;
+  // Entries that sit in the books but NOT in Check All Records. They are never counted.
+  orphanEntries: number;
 };
 
 type TotalsScope = 'confirmed' | 'posted';
@@ -2653,12 +2668,35 @@ export async function getHistoricalChecklistTotals(groupId: number): Promise<His
   const confirmedRecords = Number(counts?.confirmed) || 0;
   const postedRecords = Number(counts?.waiting) || 0;
   const records = confirmedRecords + postedRecords;
+  const fund = await getFundBreakdown(groupId, confirmed);
+  const orphans = await db.getFirstAsync<{ legacy: number; extras: number; snapshots: number }>(
+    `SELECT
+       (SELECT COUNT(*) FROM historical_transaction_imports h
+         WHERE h.group_id = ?1 AND COALESCE(h.is_deleted, 0) = 0) AS legacy,
+       (SELECT COUNT(*) FROM historical_extra_entries e
+         WHERE e.group_id = ?1 AND e.is_deleted = 0 AND e.entry_type IN ('fine', 'insurance')
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a
+                           WHERE a.group_id = e.group_id AND a.posted_transaction_id = e.transaction_id)) AS extras,
+       (SELECT COUNT(*) FROM historical_member_loan_balances b
+         WHERE b.group_id = ?1 AND b.is_deleted = 0
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a
+                           WHERE a.group_id = b.group_id AND a.posted_loan_balance_id = b.id)) AS snapshots`,
+    groupId,
+  );
   return {
     ...confirmed,
     members: Number(memberRow?.c) || 0,
     records, confirmedRecords, postedRecords,
     allConfirmed: records > 0 && postedRecords === 0,
+    historicalPending: records > 0 && confirmedRecords === 0,
     posted,
+    totalPaid: confirmed.paid,
+    externalLoans: fund.externalLoan,
+    cashInBox: fund.cashInBox,
+    loanFundPending: fund.loanFundPending,
+    fundBalance: fund.fundBalance,
+    fund,
+    orphanEntries: (Number(orphans?.legacy) || 0) + (Number(orphans?.extras) || 0) + (Number(orphans?.snapshots) || 0),
   };
 }
 
@@ -6665,7 +6703,7 @@ export type HomeDashboardSummary = FinancialSummary & {
   totalPaid: number;
   // true = Home shows the old-book totals (no meeting has sat yet).
   baselineMode: boolean;
-  // true = old-book entries exist but are NOT all confirmed: Home shows PENDING.
+  // true = old-book entries exist but NONE is confirmed yet: Home shows PENDING.
   historicalPending: boolean;
   loanFundPending: boolean;
   fundBreakdown: FundBreakdown | null;
@@ -6703,9 +6741,11 @@ export async function getHomeDashboardSummary(
   };
 
   if (baselineMode) {
-    const historicalPending = !historical.allConfirmed;
-    const breakdown = await getFundBreakdown(groupId, historical);
-    const loanFundPending = historicalPending || breakdown.loanFundPending;
+    // PENDING only when NO record is confirmed yet. Once records are confirmed Home
+    // shows their numbers; only the Loan Fund (box count) can still be PENDING.
+    const historicalPending = historical.historicalPending;
+    const breakdown = historical.fund;
+    const loanFundPending = breakdown.loanFundPending;
     return {
       savings: historical.savings,
       loanFund: loanFundPending ? 0 : (breakdown.loanFund ?? 0),
