@@ -1140,7 +1140,7 @@ export default function HistoricalMigrationReviewScreen({
       })}
       {memberEntries(member).length === 0 && <Text style={styles.help}>This member has no entries to delete.</Text>}
       {renderReasonBlock()}
-      <TouchableOpacity disabled={corrBusy || selectedDraftIds.length === 0} onPress={askDelete} style={[styles.primary, styles.deletePrimary, (corrBusy || selectedDraftIds.length === 0) && styles.disabled]}>
+      <TouchableOpacity disabled={corrBusy || selectedDraftIds.length === 0} onPress={() => { void askDelete(); }} style={[styles.primary, styles.deletePrimary, (corrBusy || selectedDraftIds.length === 0) && styles.disabled]}>
         {corrBusy ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>DELETE SELECTED ({selectedDraftIds.length})</Text>}
       </TouchableOpacity>
     </View>
