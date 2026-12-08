@@ -216,6 +216,7 @@ export default function HistoricalMigrationReviewScreen({
   const [trustUntil, setTrustUntil] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<'confirm' | 'edit'>('confirm');
   const [expandedMembers, setExpandedMembers] = useState<Record<number, boolean>>({});
+  const [summaryOverrides, setSummaryOverrides] = useState<Record<number, MemberSummary>>({});
   const [confirmationLedger, setConfirmationLedger] = useState<{
     imported: number;
     failed: Array<{ hash: number; reason: string }>;
@@ -238,6 +239,14 @@ export default function HistoricalMigrationReviewScreen({
   const [entering, setEntering] = useState(false);
   const [newValue, setNewValue] = useState('');
   const [newDue, setNewDue] = useState('');
+  const [searchText, setSearchText] = useState('');
+  const [jumpLetter, setJumpLetter] = useState('A');
+  const [selectedDraftIds, setSelectedDraftIds] = useState<number[]>([]);
+  const [deletedQueue, setDeletedQueue] = useState<Array<{ entry: DeletedHistoricalEntry; draftId: number }>>([]);
+  const [correctionIndex, setCorrectionIndex] = useState(0);
+  const [topVisible, setTopVisible] = useState(false);
+  const listRef = useRef<FlatList<Member>>(null);
+  const memberPositions = useRef<Record<number, number>>({});
 
   const loadToken = useRef(0);
   const TRUST_MINUTES = 2;
@@ -309,9 +318,20 @@ export default function HistoricalMigrationReviewScreen({
 
   const summaries = useMemo(() => {
     const map = new Map<number, MemberSummary>();
-    for (const m of members) map.set(Number(m.id), summariseMember(draftsByMember.get(Number(m.id)) ?? []));
+    for (const m of members) map.set(Number(m.id), summaryOverrides[Number(m.id)] ?? summariseMember(draftsByMember.get(Number(m.id)) ?? []));
     return map;
-  }, [members, draftsByMember]);
+  }, [members, draftsByMember, summaryOverrides]);
+
+  const filteredMembers = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return members.filter((m) => {
+      const matches = !q || m.full_name.toLowerCase().includes(q) || String(m.member_number).toLowerCase().includes(q);
+      const starts = !jumpLetter || m.full_name.trim().toUpperCase().startsWith(jumpLetter);
+      return matches && starts;
+    });
+  }, [members, searchText, jumpLetter]);
+
+  const letters = useMemo(() => Array.from(new Set(members.map((m) => m.full_name.trim().charAt(0).toUpperCase()).filter(Boolean))).sort(), [members]);
 
   const logsByMember = useMemo(() => {
     const map = new Map<number, HistoricalCorrectionLogRow[]>();
@@ -333,6 +353,27 @@ export default function HistoricalMigrationReviewScreen({
   }, [summaries, view]);
 
   const memberOf = (memberId: any) => members.find((m) => Number(m.id) === Number(memberId));
+
+  const adjustGroupTotals = (field: 'savings' | 'previousLoan' | 'currentLoan' | 'fines' | 'insurance', delta: number) => {
+    if (!delta) return;
+    setTotals((current) => {
+      const next: any = { ...current, posted: { ...current.posted } };
+      next[field] = Math.max(0, Number((current as any)[field] ?? 0) + delta);
+      next.posted[field] = Math.max(0, Number((current.posted as any)[field] ?? 0) + delta);
+      next.paid = Math.max(0, Number(next.previousLoan ?? 0) - Number(next.currentLoan ?? 0));
+      next.posted.paid = Math.max(0, Number(next.posted.previousLoan ?? 0) - Number(next.posted.currentLoan ?? 0));
+      next.totalPaid = next.paid;
+      return next;
+    });
+  };
+
+  const summaryDelta = (before: MemberSummary, after: MemberSummary) => {
+    adjustGroupTotals('savings', after.savings - before.savings);
+    adjustGroupTotals('previousLoan', after.prev - before.prev);
+    adjustGroupTotals('currentLoan', after.curr - before.curr);
+    adjustGroupTotals('fines', after.fines - before.fines);
+    adjustGroupTotals('insurance', after.insurance - before.insurance);
+  };
 
   const pendingCount = useMemo(
     () => drafts.filter((d: any) => d.status !== 'approved' && d.status !== 'rejected').length,
@@ -459,6 +500,9 @@ export default function HistoricalMigrationReviewScreen({
     setReasonCode('');
     setReasonText('');
     setSelectedDraftId(null);
+    setSelectedDraftIds([]);
+    setDeletedQueue([]);
+    setCorrectionIndex(0);
     setDeleted(null);
     setEntering(false);
     setNewValue('');
@@ -471,6 +515,10 @@ export default function HistoricalMigrationReviewScreen({
     if (corrBusy) return;
     setCorr(null);
     setCorrPin('');
+    setDeletedQueue([]);
+    setDeleted(null);
+    setEntering(false);
+    setCorrectionIndex(0);
   };
 
   const verifyCorrectionPin = async () => {
@@ -562,8 +610,20 @@ export default function HistoricalMigrationReviewScreen({
     setCorrBusy(true);
     try {
       const res = await correctMemberHistoricalRecords(input as any);
+      const updatedSummary: MemberSummary = {
+        ...s,
+        savings: parseField(fields.savings),
+        prev: parseField(fields.previous_loan),
+        curr: parseField(fields.current_loan),
+        fines: parseField(fields.fines),
+        insurance: parseField(fields.insurance),
+        paid: Math.max(0, parseField(fields.previous_loan) - parseField(fields.current_loan)),
+        loanDueDate: dueText.trim() ? (toIsoDate(dueText) || s.loanDueDate) : s.loanDueDate,
+        overdue: isOverdue(dueText.trim() ? (toIsoDate(dueText) || s.loanDueDate) : s.loanDueDate, parseField(fields.current_loan)),
+      };
+      summaryDelta(s, updatedSummary);
+      setSummaryOverrides((current) => ({ ...current, [Number(corr.member.id)]: updatedSummary }));
       setCorr(null);
-      await load();
       Alert.alert(
         'Correction saved',
         res.changes.map((c) => `${c.field}: ${c.old_value} -> ${c.new_value}`).join('\n'),
@@ -581,35 +641,53 @@ export default function HistoricalMigrationReviewScreen({
       .slice()
       .sort((a: any, b: any) => Number(a.id) - Number(b.id));
 
-  const askDelete = () => {
+  const askDelete = (ids?: number[]) => {
     if (!corr || corrBusy) return;
-    if (!selectedDraftId) {
-      Alert.alert('Choose the entry', 'Tap the WRONG entry you want to delete.');
+    const idsToDelete = ids ?? selectedDraftIds;
+    if (idsToDelete.length === 0) {
+      Alert.alert('Choose entries', 'Select at least one wrong entry to delete.');
       return;
     }
     if (!checkReason()) return;
     Alert.alert(
       'Delete wrong entry?',
-      'Are you sure you want to delete this WRONG entry? This will remove it completely. You can then enter the correct entry.',
+      'Delete all selected WRONG entries? Each one will be recorded in the correction audit and you can enter their replacements together afterward.',
       [
         { text: 'CANCEL', style: 'cancel' },
-        { text: 'YES, DELETE WRONG ENTRY', style: 'destructive', onPress: () => { void doDelete(); } },
+        { text: 'YES, DELETE WRONG ENTRY', style: 'destructive', onPress: () => { void doDelete(idsToDelete); } },
       ],
     );
   };
 
-  const doDelete = async () => {
-    if (!corr || !selectedDraftId) return;
+  const doDelete = async (idsToDelete: number[] = selectedDraftIds) => {
+    if (!corr || idsToDelete.length === 0) return;
     setCorrBusy(true);
     try {
-      const res = await deleteWrongHistoricalEntry({
-        group_id: groupId, draft_id: selectedDraftId,
-        reason_code: reasonCode as CorrectionReasonCode, reason_text: reasonText.trim(),
-      });
-      setDeleted(res);
-      setNewDue(res.loan_due_date ? formatDDMMYYYY(res.loan_due_date) : '');
+      const targetMemberId = Number(corr.member.id);
+      const beforeSummary = summaries.get(targetMemberId) ?? summariseMember([]);
+      const targetDrafts = (draftsByMember.get(targetMemberId) ?? []).filter((d: any) => !idsToDelete.includes(Number(d.id)));
+      const afterSummary = summariseMember(targetDrafts);
+      const deletedItems: Array<{ entry: DeletedHistoricalEntry; draftId: number }> = [];
+      for (const draftId of idsToDelete) {
+        const entry = await deleteWrongHistoricalEntry({
+          group_id: groupId, draft_id: draftId,
+          reason_code: reasonCode as CorrectionReasonCode, reason_text: reasonText.trim(),
+        });
+        deletedItems.push({ entry, draftId });
+      }
+      setDrafts((current) => current.map((d: any) =>
+        idsToDelete.includes(Number(d.id)) ? ({ ...d, status: 'rejected' } as any) : d
+      ));
+      summaryDelta(beforeSummary, afterSummary);
+      setSummaryOverrides((current) => ({ ...current, [targetMemberId]: afterSummary }));
+      setDeletedQueue(deletedItems);
+      setCorrectionIndex(0);
+      setDeleted(deletedItems[0]?.entry ?? null);
+      setSelectedDraftIds([]);
+      setNewValue('');
+      setNewDue(deletedItems[0]?.entry.loan_due_date ? formatDDMMYYYY(deletedItems[0].entry.loan_due_date) : '');
+      setEntering(false);
       setCorr((c) => (c ? { ...c, stage: 'deleted' } : c));
-      await load();
     } catch (e) {
       handleCorrectionError(e);
     } finally {
@@ -637,12 +715,46 @@ export default function HistoricalMigrationReviewScreen({
       await addCorrectedHistoricalEntry({
         group_id: groupId, member_id: deleted.member_id, category: deleted.category as any, amount,
         import_id: deleted.import_id, transaction_date: deleted.transaction_date.slice(0, 10),
-        loan_due_date: dueIso, replaces_draft_id: selectedDraftId,
+        loan_due_date: dueIso, replaces_draft_id: deletedQueue[correctionIndex]?.draftId ?? selectedDraftId,
         reason_code: reasonCode as CorrectionReasonCode, reason_text: reasonText.trim(),
       });
-      setCorr(null);
-      await load();
-      Alert.alert('Correct entry saved', 'The correct entry is now the only one counted.');
+      const memberId = Number(deleted.member_id);
+      const currentSummary = summaries.get(memberId) ?? summariseMember([]);
+      const field = CATEGORY_FIELD[deleted.category];
+      const latestRemainingImport = Math.max(0, ...(draftsByMember.get(memberId) ?? [])
+        .filter((d: any) => d.category === deleted.category && d.status !== 'rejected')
+        .map((d: any) => getImportId(d)));
+      const shouldCountReplacement = Number(deleted.import_id) >= latestRemainingImport;
+      const nextSummary = { ...currentSummary, count: currentSummary.count + 1, waiting: currentSummary.waiting };
+      if (field && shouldCountReplacement) (nextSummary as any)[field] += amount;
+      nextSummary.paid = Math.max(0, nextSummary.prev - nextSummary.curr);
+      if (deleted.category === 'previous_loan_balance' && dueIso) nextSummary.loanDueDate = dueIso;
+      nextSummary.overdue = isOverdue(nextSummary.loanDueDate, nextSummary.curr);
+      setSummaryOverrides((current) => ({ ...current, [memberId]: nextSummary }));
+      const totalField = field === 'prev' ? 'previousLoan' : field === 'curr' ? 'currentLoan' : field;
+      if (totalField && shouldCountReplacement) adjustGroupTotals(totalField as any, amount);
+      setDrafts((current) => [...current, {
+        id: -Date.now(), member_id: memberId, category: deleted.category, amount,
+        import_id: deleted.import_id, transaction_date: deleted.transaction_date.slice(0, 10),
+        loan_due_date: dueIso, status: 'approved',
+      } as any]);
+      const nextIndex = correctionIndex + 1;
+      if (nextIndex < deletedQueue.length) {
+        const next = deletedQueue[nextIndex].entry;
+        setCorrectionIndex(nextIndex);
+        setDeleted(next);
+        setNewValue('');
+        setNewDue(next.loan_due_date ? formatDDMMYYYY(next.loan_due_date) : '');
+        setEntering(true);
+      } else {
+        setCorr(null);
+        setDeletedQueue([]);
+        setDeleted(null);
+        setCorrectionIndex(0);
+        setEntering(false);
+        setExpandedMembers((current) => ({ ...current, [corr.member.id]: true }));
+        Alert.alert('Correct entries saved', 'All replacement entries have been entered. The member list was kept in place.');
+      }
     } catch (e) {
       handleCorrectionError(e);
     } finally {
@@ -846,7 +958,7 @@ export default function HistoricalMigrationReviewScreen({
 
   const renderMember = ({ item: m }: { item: Member }) => {
     const s = summaries.get(Number(m.id)) as MemberSummary;
-    const open = expandedMembers[m.id] ?? s.failed > 0;
+    const open = expandedMembers[m.id] ?? false;
     const memberDrafts = open
       ? (draftsByMember.get(Number(m.id)) ?? [])
           .filter((d: any) => d.status !== 'rejected')
@@ -859,7 +971,7 @@ export default function HistoricalMigrationReviewScreen({
       <View style={[styles.draftCard, s.overdue && styles.overdueCard, s.failed > 0 && styles.failedCard]}>
         <TouchableOpacity
           activeOpacity={0.75}
-          onPress={() => setExpandedMembers((current) => ({ ...current, [m.id]: !(current[m.id] ?? s.failed > 0) }))}
+          onPress={() => setExpandedMembers((current) => ({ ...current, [m.id]: !(current[m.id] ?? false) }))}
         >
           <View style={styles.detailRow}>
             <Text style={styles.groupTitle}>{m.full_name}</Text>
@@ -875,8 +987,9 @@ export default function HistoricalMigrationReviewScreen({
           )}
         </TouchableOpacity>
         <View style={styles.detailRow}><Text style={styles.rowLabel}>Savings</Text><Text style={styles.rowValue}>{cur()} {s.savings.toLocaleString()}</Text></View>
+        <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={styles.rowValue}>{cur()} {s.curr.toLocaleString()}</Text></View>
+        {open && <>
         <View style={styles.detailRow}><Text style={styles.rowLabel}>Previous Loan</Text><Text style={styles.rowValue}>{cur()} {s.prev.toLocaleString()}</Text></View>
-        <View style={styles.detailRow}><Text style={styles.rowLabel}>Current Loan</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{cur()} {s.curr.toLocaleString()}</Text></View>
         {s.loanDueDate !== '' && (
           <View style={styles.detailRow}><Text style={styles.rowLabel}>Loan Due Date</Text><Text style={s.overdue ? styles.overdueText : styles.rowValue}>{formatDDMMYYYY(s.loanDueDate)}{s.overdue ? '  OVERDUE' : ''}</Text></View>
         )}
@@ -923,6 +1036,7 @@ export default function HistoricalMigrationReviewScreen({
             <Text style={[styles.smallText, styles.deleteText]}>DELETE WRONG ENTRY</Text>
           </TouchableOpacity>
         </View>
+        </>}
       </View>
     );
   };
@@ -1009,31 +1123,39 @@ export default function HistoricalMigrationReviewScreen({
   const renderDeleteForm = (member: Member) => (
     <View>
       <Text style={styles.modalSub}>{member.full_name} · {member.member_number}</Text>
-      <Text style={styles.help}>Tap the WRONG entry. It will be removed completely and no longer counted. Then you can enter the correct entry.</Text>
-      {memberEntries(member).map((d: any) => (
-        <TouchableOpacity key={d.id} onPress={() => setSelectedDraftId(Number(d.id))} style={[styles.entryRow, selectedDraftId === Number(d.id) && styles.entryRowOn]}>
-          <Text style={styles.entryTitle}>{tagOf(d)} · {CATEGORY_LABEL[d.category]} · {cur()} {toAmount(d.amount).toLocaleString()}</Text>
-          <Text style={styles.recordStatus}>{formatDDMMYYYY(d.transaction_date)} · {d.status === 'approved' ? 'CONFIRMED' : 'POSTED'}</Text>
-        </TouchableOpacity>
-      ))}
+      <Text style={styles.help}>Select every wrong entry to remove. Each selected entry will be deleted and audited separately.</Text>
+      {memberEntries(member).map((d: any) => {
+        const chosen = selectedDraftIds.includes(Number(d.id));
+        return (
+          <View key={d.id} style={[styles.entryRow, chosen && styles.entryRowOn]}>
+            <TouchableOpacity onPress={() => setSelectedDraftIds((ids) => chosen ? ids.filter((id) => id !== Number(d.id)) : [...ids, Number(d.id)])}>
+              <Text style={styles.entryTitle}>{chosen ? '☑' : '☐'}  {tagOf(d)} · {CATEGORY_LABEL[d.category]} · {cur()} {toAmount(d.amount).toLocaleString()}</Text>
+              <Text style={styles.recordStatus}>{formatDDMMYYYY(d.transaction_date)} · {d.status === 'approved' ? 'CONFIRMED' : 'POSTED'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity disabled={corrBusy} onPress={() => { void askDelete([Number(d.id)]); }} style={styles.entryDeleteButton}>
+              <Text style={styles.entryDeleteText}>DELETE THIS ENTRY</Text>
+            </TouchableOpacity>
+          </View>
+        );
+      })}
       {memberEntries(member).length === 0 && <Text style={styles.help}>This member has no entries to delete.</Text>}
       {renderReasonBlock()}
-      <TouchableOpacity disabled={corrBusy} onPress={askDelete} style={[styles.primary, styles.deletePrimary, corrBusy && styles.disabled]}>
-        {corrBusy ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>DELETE WRONG ENTRY</Text>}
+      <TouchableOpacity disabled={corrBusy || selectedDraftIds.length === 0} onPress={askDelete} style={[styles.primary, styles.deletePrimary, (corrBusy || selectedDraftIds.length === 0) && styles.disabled]}>
+        {corrBusy ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>DELETE SELECTED ({selectedDraftIds.length})</Text>}
       </TouchableOpacity>
     </View>
   );
 
   const renderDeleted = () => (
     <View>
-      <Text style={styles.confirmedText}>Wrong entry deleted. Tap [ENTER CORRECT ENTRY] to enter the correct value.</Text>
+      <Text style={styles.confirmedText}>{deletedQueue.length} wrong entr{deletedQueue.length === 1 ? 'y was' : 'ies were'} deleted. Enter the replacement values one by one.</Text>
       {!entering ? (
         <TouchableOpacity onPress={() => setEntering(true)} style={styles.primary}>
-          <Text style={styles.primaryText}>ENTER CORRECT ENTRY</Text>
+          <Text style={styles.primaryText}>ENTER CORRECT ENTRIES - {deletedQueue.length} deleted</Text>
         </TouchableOpacity>
       ) : deleted ? (
         <View>
-          <Text style={styles.label}>Correct {CATEGORY_LABEL[deleted.category] ?? 'amount'} ({cur()})</Text>
+          <Text style={styles.label}>Correct entry {correctionIndex + 1} of {deletedQueue.length}: {CATEGORY_LABEL[deleted.category] ?? 'amount'} ({cur()})</Text>
           <TextInput value={newValue} onChangeText={(v) => setNewValue(v.replace(/[^0-9.,]/g, ''))} style={styles.modalInput} keyboardType="decimal-pad" editable={!corrBusy} />
           {deleted.category === 'previous_loan_balance' && (
             <View>
@@ -1042,7 +1164,7 @@ export default function HistoricalMigrationReviewScreen({
             </View>
           )}
           <TouchableOpacity disabled={corrBusy} onPress={() => { void saveCorrectEntry(); }} style={[styles.primary, corrBusy && styles.disabled]}>
-            {corrBusy ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>SAVE CORRECT ENTRY</Text>}
+            {corrBusy ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{correctionIndex + 1 < deletedQueue.length ? 'SAVE AND CONTINUE' : 'DONE - SAVE CORRECT ENTRIES'}</Text>}
           </TouchableOpacity>
         </View>
       ) : null}
@@ -1102,13 +1224,42 @@ export default function HistoricalMigrationReviewScreen({
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={styles.keyboardArea} behavior={Platform.OS === 'ios' ? 'padding' : 'height'} keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}>
+        <View style={styles.fixedTools}>
+          <Text style={styles.stickyTitle}>Check All Records · {bookName || 'Old Book'}</Text>
+          <View style={styles.stickyTotals}>
+            <Text style={styles.stickyTotalsTitle}>Group Totals · {totals.allConfirmed ? 'CONFIRMED' : 'POSTED'}</Text>
+            <Text style={styles.stickyTotalsLine}>Members {totals.members} · Savings {cur()} {view.savings.toLocaleString()} · Previous Loan {cur()} {view.previousLoan.toLocaleString()}</Text>
+            <Text style={styles.stickyTotalsLine}>Current Loan {cur()} {view.currentLoan.toLocaleString()} · Paid {cur()} {view.paid.toLocaleString()} · Fines {cur()} {view.fines.toLocaleString()} · Insurance {cur()} {view.insurance.toLocaleString()}</Text>
+          </View>
+          <View style={styles.searchRow}>
+            <TextInput
+              value={searchText}
+              onChangeText={setSearchText}
+              placeholder="Search member by name..."
+              placeholderTextColor="#94a3b8"
+              style={styles.searchInput}
+              autoCorrect={false}
+            />
+            {!!searchText && <TouchableOpacity onPress={() => setSearchText('')} style={styles.clearSearch}><Text style={styles.clearSearchText}>×</Text></TouchableOpacity>}
+          </View>
+          <View style={styles.jumpRow}>
+            <Text style={styles.jumpLabel}>Jump A-Z</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <TouchableOpacity onPress={() => setJumpLetter('')} style={[styles.letterButton, !jumpLetter && styles.letterButtonOn]}><Text style={styles.letterText}>ALL</Text></TouchableOpacity>
+              {letters.map((letter) => <TouchableOpacity key={letter} onPress={() => setJumpLetter(letter)} style={[styles.letterButton, jumpLetter === letter && styles.letterButtonOn]}><Text style={styles.letterText}>{letter}</Text></TouchableOpacity>)}
+            </ScrollView>
+          </View>
+        </View>
         <FlatList
-          data={members}
+          ref={listRef}
+          data={filteredMembers}
           keyExtractor={(m) => String(m.id)}
           renderItem={renderMember}
-          extraData={{ expandedMembers, summaries, draftsByMember, logsByMember, view }}
+          extraData={{ expandedMembers, summaries, draftsByMember, logsByMember, view, filteredMembers }}
           ListHeaderComponent={header}
           ListFooterComponent={footer}
+          onScroll={(event) => setTopVisible(event.nativeEvent.contentOffset.y > 300)}
+          scrollEventThrottle={16}
           contentContainerStyle={styles.content}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
@@ -1120,6 +1271,7 @@ export default function HistoricalMigrationReviewScreen({
         />
       </KeyboardAvoidingView>
       {correctionModal}
+      {topVisible && <TouchableOpacity style={styles.topButton} onPress={() => listRef.current?.scrollToOffset({ offset: 0, animated: true })}><Text style={styles.topButtonText}>↑ Top</Text></TouchableOpacity>}
     </SafeAreaView>
   );
 }
@@ -1129,6 +1281,22 @@ const styles = StyleSheet.create({
   keyboardArea: { flex: 1 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   content: { flexGrow: 1, padding: 13, paddingBottom: 110 },
+  fixedTools: { backgroundColor: '#f3f6f4', paddingHorizontal: 13, paddingTop: 8, paddingBottom: 6, zIndex: 5 },
+  stickyTitle: { color: '#14532d', fontSize: 14, fontWeight: '800', marginBottom: 6 },
+  stickyTotals: { backgroundColor: '#eff6ff', borderWidth: 1, borderColor: '#93c5fd', borderRadius: 9, padding: 8, marginBottom: 7 },
+  stickyTotalsTitle: { color: '#1e3a8a', fontSize: 11, fontWeight: '800' },
+  stickyTotalsLine: { color: '#334155', fontSize: 10, marginTop: 3 },
+  searchRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10, minHeight: 46 },
+  searchInput: { flex: 1, paddingHorizontal: 12, color: '#111827', fontSize: 14, minHeight: 44 },
+  clearSearch: { paddingHorizontal: 14, paddingVertical: 8 },
+  clearSearchText: { fontSize: 23, color: '#64748b' },
+  jumpRow: { flexDirection: 'row', alignItems: 'center', marginTop: 7, gap: 8 },
+  jumpLabel: { fontSize: 11, color: '#475569', fontWeight: '700' },
+  letterButton: { minWidth: 30, paddingHorizontal: 8, paddingVertical: 6, marginRight: 4, borderRadius: 7, backgroundColor: '#e2e8f0', alignItems: 'center' },
+  letterButtonOn: { backgroundColor: '#166534' },
+  letterText: { fontSize: 11, color: '#fff', fontWeight: '800' },
+  topButton: { position: 'absolute', right: 18, bottom: 24, backgroundColor: '#14532d', paddingHorizontal: 17, paddingVertical: 12, borderRadius: 24, elevation: 5 },
+  topButtonText: { color: '#fff', fontWeight: '800' },
   back: { paddingVertical: 10 },
   backText: { color: '#166534', fontWeight: '500', fontSize: 13 },
   header: { backgroundColor: '#14532d', borderRadius: 16, padding: 17, marginBottom: 16 },
@@ -1232,4 +1400,6 @@ const styles = StyleSheet.create({
   entryRow: { borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10, padding: 10, marginTop: 8 },
   entryRowOn: { borderColor: '#dc2626', backgroundColor: '#fef2f2' },
   entryTitle: { fontSize: 13, fontWeight: '700', color: '#111827' },
+  entryDeleteButton: { alignSelf: 'flex-end', marginTop: 7, backgroundColor: '#fee2e2', borderRadius: 7, paddingHorizontal: 10, paddingVertical: 7 },
+  entryDeleteText: { color: '#b91c1c', fontSize: 10, fontWeight: '800' },
 });
