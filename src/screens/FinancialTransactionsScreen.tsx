@@ -19,6 +19,8 @@ import { RootStackParamList } from '../../App';
 import {
   getMemberFines,
   getMemberSavings,
+  getMeetingAttendanceStatuses,
+  getHomeDashboardSummary,
   getFinancialTransactions,
   getUndoableMeetingTransactions,
   reverseFinancialTransaction,
@@ -114,7 +116,14 @@ export default function FinancialTransactionsScreen() {
   const [memberSavings, setMemberSavings] = useState<Record<number, { total: number; today: number }>>({});
   const [meetingTransactions, setMeetingTransactions] = useState<any[]>([]);
 
-  const [showMembers, setShowMembers] = useState(false);
+  const [screen, setScreen] = useState<'list' | 'member' | 'totals'>('list');
+  const [searchText, setSearchText] = useState('');
+  const [attendanceStatuses, setAttendanceStatuses] = useState<Record<number, string>>({});
+  const [doneMemberIds, setDoneMemberIds] = useState<Record<number, boolean>>({});
+  const [groupSavings, setGroupSavings] = useState(0);
+  const [groupMemberCount, setGroupMemberCount] = useState(0);
+  const [listScrollOffset, setListScrollOffset] = useState(0);
+  const listScrollRef = React.useRef<ScrollView>(null);
 
   const [shares, setShares] = useState('');
   const [loanRepayment, setLoanRepayment] = useState('');
@@ -131,6 +140,34 @@ export default function FinancialTransactionsScreen() {
       ) ?? null,
     [members, selectedMemberId],
   );
+
+  const todayCollectionTotals = useMemo(() => {
+    const totals = {
+      savings: 0,
+      repayment: 0,
+      social: 0,
+      insurance: 0,
+      finePayment: 0,
+    };
+
+    for (const transaction of meetingTransactions) {
+      const transactionType = String(transaction.transaction_type || '');
+      const isPayment = /(savings|repayment|social|insurance|fine_payment)/i.test(transactionType);
+      if (!isPayment) continue;
+
+      const amount = Math.abs(Number(transaction.amount) || 0);
+      if (/(savings)/i.test(transactionType)) totals.savings += amount;
+      else if (/(repayment)/i.test(transactionType)) totals.repayment += amount;
+      else if (/(social)/i.test(transactionType)) totals.social += amount;
+      else if (/(insurance)/i.test(transactionType)) totals.insurance += amount;
+      else if (/(fine_payment)/i.test(transactionType)) totals.finePayment += amount;
+    }
+
+    return {
+      ...totals,
+      grandTotal: totals.savings + totals.repayment + totals.social + totals.insurance + totals.finePayment,
+    };
+  }, [meetingTransactions]);
 
   const shareValue = Number(
     setupRules?.share_value ?? 0,
@@ -238,9 +275,13 @@ export default function FinancialTransactionsScreen() {
       const [
         memberRows,
         rules,
+        attendanceRows,
+        dashboardSummary,
       ] = await Promise.all([
         getMembersByGroupId(groupId),
         getVSLASetupRules(groupId),
+        getMeetingAttendanceStatuses(activeMeetingId),
+        getHomeDashboardSummary(groupId),
       ]);
 
       const activeMembers =
@@ -261,11 +302,33 @@ export default function FinancialTransactionsScreen() {
             ),
           );
 
+      const nextAttendance: Record<number, string> = {};
+      for (const attendance of attendanceRows) {
+        nextAttendance[Number(attendance.member_id)] =
+          String(attendance.attendance_status || '').toLowerCase();
+      }
+
       const [savingsRows, allTransactions, undoableTransactions] = await Promise.all([
         Promise.all(activeMembers.map(async (member) => [member.id, await getMemberSavings(groupId, member.id)] as const)),
         getFinancialTransactions(groupId),
         getUndoableMeetingTransactions(activeMeetingId),
       ]);
+
+      // Restore payment ticks from the meeting's current undoable transactions.
+      // Rebuild from scratch so reversed/undone transactions no longer show a tick.
+      const transactionDoneUpdates: Record<number, boolean> = {};
+      for (const transaction of undoableTransactions as any[]) {
+        const transactionType = String(transaction.transaction_type || '');
+        const isPayment = /(savings|repayment|social|insurance|fine_payment)/i.test(transactionType);
+        if (isPayment && transaction.member_id != null) {
+          const memberId = Number(transaction.member_id);
+          if (Number.isFinite(memberId)) {
+            transactionDoneUpdates[memberId] = true;
+          }
+        }
+      }
+      setDoneMemberIds(transactionDoneUpdates);
+
       const today = new Date();
       const localToday = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
       const savingsByMember: Record<number, { total: number; today: number }> = {};
@@ -291,25 +354,16 @@ export default function FinancialTransactionsScreen() {
       setMeetingId(activeMeetingId);
       setMembers(activeMembers);
       setSetupRules(rules);
+      setAttendanceStatuses(nextAttendance);
+      setGroupSavings(Number(dashboardSummary.savings) || 0);
+      setGroupMemberCount(Number(dashboardSummary.members) || activeMembers.length);
 
-      const currentId =
+      if (
         selectedMemberId !== null &&
-        activeMembers.some(
-          (member) =>
-            member.id === selectedMemberId,
-        )
-          ? selectedMemberId
-          : activeMembers[0]?.id ?? null;
-
-      setSelectedMemberId(currentId);
-
-      if (currentId !== null) {
-        await loadMemberFinancialData(
-          currentId,
-        );
-      } else {
-        setLoanBalance(0);
-        setMemberFines([]);
+        !activeMembers.some((member) => member.id === selectedMemberId)
+      ) {
+        setSelectedMemberId(null);
+        setScreen('list');
       }
     } catch (error) {
       Alert.alert(
@@ -323,7 +377,6 @@ export default function FinancialTransactionsScreen() {
     }
   }, [
     groupId,
-    loadMemberFinancialData,
     selectedMemberId,
     suppliedMeetingId,
   ]);
@@ -332,12 +385,9 @@ export default function FinancialTransactionsScreen() {
     void loadData();
   }, [loadData]);
 
-  const selectMember = async (
-    memberId: number,
-  ) => {
+  const selectMember = async (memberId: number) => {
     setSelectedMemberId(memberId);
-    setShowMembers(false);
-
+    setScreen('member');
     setShares('');
     setLoanRepayment('');
     setSocialFund('');
@@ -346,9 +396,7 @@ export default function FinancialTransactionsScreen() {
 
     if (meetingId) {
       try {
-        await loadMemberFinancialData(
-          memberId,
-        );
+        await loadMemberFinancialData(memberId);
       } catch (error) {
         Alert.alert(
           'Member details',
@@ -359,6 +407,55 @@ export default function FinancialTransactionsScreen() {
       }
     }
   };
+
+  const presentMembers = useMemo(
+    () => members.filter((member) => {
+      const status = attendanceStatuses[member.id];
+      return status === 'present' || status === 'late';
+    }),
+    [members, attendanceStatuses],
+  );
+
+  const absentMembers = useMemo(
+    () => members.filter((member) => {
+      const status = attendanceStatuses[member.id];
+      return status !== 'present' && status !== 'late';
+    }),
+    [members, attendanceStatuses],
+  );
+
+  const filteredPresentMembers = useMemo(() => {
+    const query = searchText.trim().toLowerCase();
+    if (!query) return presentMembers;
+    return presentMembers.filter((member) =>
+      `${member.full_name} ${member.member_number}`.toLowerCase().includes(query),
+    );
+  }, [presentMembers, searchText]);
+
+  const filteredAbsentMembers = useMemo(() => {
+    const query = searchText.trim().toLowerCase();
+    if (!query) return absentMembers;
+    return absentMembers.filter((member) =>
+      `${member.full_name} ${member.member_number}`.toLowerCase().includes(query),
+    );
+  }, [absentMembers, searchText]);
+
+  const returnToMemberList = () => {
+    if (saving || endingMeeting) return;
+    setScreen('list');
+    setSelectedMemberId(null);
+    setShares('');
+    setLoanRepayment('');
+    setSocialFund('');
+    setInsurance('');
+    setFinePayment('');
+  };
+
+  useEffect(() => {
+    if (screen === 'list') {
+      listScrollRef.current?.scrollTo({ y: listScrollOffset, animated: false });
+    }
+  }, [screen]);
 
   const validateShares = (): boolean => {
     if (shareCount <= 0) {
@@ -623,47 +720,49 @@ export default function FinancialTransactionsScreen() {
         return;
       }
 
-      Alert.alert(
-        'Transaction recorded',
-        `${
-          selectedMember?.full_name ??
-          'Member'
-        } payment was saved successfully.`,
-      );
+      const savedMemberId = selectedMemberId;
+      const savedAttendance = attendanceStatuses[Number(savedMemberId)] || '';
+      const isCourtesyPayment = savedAttendance !== 'present' && savedAttendance !== 'late';
+      const savedIndex = presentMembers.findIndex((member) => member.id === savedMemberId);
+      setDoneMemberIds((current) => ({ ...current, [Number(savedMemberId)]: true }));
+
+      // Courtesy payments never change Roll Call and return to the list for the secretary
+      // to choose the next member. Present/Late members keep the automatic next-member flow.
+      if (isCourtesyPayment) {
+        setScreen('list');
+        setSelectedMemberId(null);
+        setShares('');
+        setLoanRepayment('');
+        setSocialFund('');
+        setInsurance('');
+        setFinePayment('');
+        return;
+      }
+
+      const nextMember = savedIndex >= 0 ? presentMembers[savedIndex + 1] : undefined;
+      if (nextMember) {
+        await selectMember(nextMember.id);
+      } else {
+        setScreen('list');
+        setSelectedMemberId(null);
+        Alert.alert(
+          'Transaction recorded',
+          'All present members have been processed.',
+        );
+      }
     };
 
 
   const goToNextMember = () => {
-    if (
-      !selectedMemberId ||
-      members.length === 0
-    ) {
+    if (!selectedMemberId) return;
+    const currentIndex = presentMembers.findIndex((member) => member.id === selectedMemberId);
+    const nextMember = currentIndex >= 0 ? presentMembers[currentIndex + 1] : undefined;
+    if (!nextMember) {
+      setScreen('list');
+      setSelectedMemberId(null);
       return;
     }
-
-    const currentIndex =
-      members.findIndex(
-        (member) =>
-          member.id ===
-          selectedMemberId,
-      );
-
-    if (
-      currentIndex < 0 ||
-      currentIndex >=
-        members.length - 1
-    ) {
-      Alert.alert(
-        'End of member list',
-        'This is the last member in A–Z order.',
-      );
-
-      return;
-    }
-
-    void selectMember(
-      members[currentIndex + 1].id,
-    );
+    void selectMember(nextMember.id);
   };
 
   const handleNextScreen = () => {
@@ -794,560 +893,362 @@ export default function FinancialTransactionsScreen() {
     );
   }
 
-  const currentIndex =
-    selectedMemberId === null
-      ? -1
-      : members.findIndex(
-          (member) =>
-            member.id ===
-            selectedMemberId,
-        );
+  const currentIndex = selectedMemberId === null
+    ? -1
+    : presentMembers.findIndex((member) => member.id === selectedMemberId);
 
-  const hasNextMember =
-    currentIndex >= 0 &&
-    currentIndex <
-      members.length - 1;
+  const hasNextMember = currentIndex >= 0 && currentIndex < presentMembers.length - 1;
 
   return (
     <SafeAreaView
       style={styles.safeArea}
     >
       <ScrollView
-        contentContainerStyle={
-          styles.container
-        }
+        ref={screen === 'list' ? listScrollRef : undefined}
+        contentContainerStyle={styles.container}
         keyboardShouldPersistTaps="handled"
+        onScroll={screen === 'list' ? (event) => setListScrollOffset(event.nativeEvent.contentOffset.y) : undefined}
+        scrollEventThrottle={16}
       >
-        {/* HEADER */}
-        <View style={styles.header}>
-          <Text style={styles.headerTitle}>
-            Financial Transactions
-          </Text>
-
-          <Text
-            style={styles.headerSubtitle}
-          >
-            Meeting #{meetingId}
-          </Text>
-
-        </View>
-
-        <View style={styles.memberSavingsCard}>
-          <Text style={styles.sectionTitle}>Member Savings</Text>
-          {members.map((member) => (
-            <View key={member.id} style={styles.memberSavingsRow}>
-              <View style={styles.memberSavingsIdentity}>
-                <Text style={styles.memberSavingsName}>{member.full_name}</Text>
-                <Text style={styles.memberSavingsNumber}>Member {member.member_number}</Text>
-              </View>
-              <View style={styles.memberSavingsAmounts}>
-                <Text style={styles.memberSavingsTotal}>{currency} {formatMoney(memberSavings[member.id]?.total ?? 0)}</Text>
-                <Text style={styles.memberSavingsToday}>{currency} {formatMoney(memberSavings[member.id]?.today ?? 0)}</Text>
-              </View>
+        {screen === 'list' ? (
+          <>
+            <View style={styles.header}>
+              <Text style={styles.headerTitle}>Savings - Please record money collected today</Text>
+              <Text style={styles.headerSubtitle}>Meeting #{meetingId}</Text>
             </View>
-          ))}
-        </View>
 
-        <View style={styles.memberSavingsCard}>
-          <Text style={styles.sectionTitle}>Transactions This Meeting</Text>
-          {meetingTransactions.length === 0 ? (
-            <Text style={styles.emptyText}>No transactions available to undo.</Text>
-          ) : (
-            <ScrollView style={styles.transactionRecordsBox} nestedScrollEnabled showsVerticalScrollIndicator>
-              {meetingTransactions.map((transaction) => {
-                const member = members.find((item) => item.id === Number(transaction.member_id));
-                return (
-                  <View key={transaction.id} style={styles.transactionUndoRow}>
-                    <View style={styles.transactionUndoDetails}>
-                      <Text style={styles.memberSavingsName} numberOfLines={2}>{member?.full_name ?? 'Group transaction'}</Text>
-                      <Text style={styles.memberSavingsNumber} numberOfLines={2}>{String(transaction.transaction_type).replace(/_/g, ' ')}</Text>
-                      <Text style={styles.transactionAmount}>{currency} {formatMoney(Math.abs(Number(transaction.amount) || 0))}</Text>
-                    </View>
-                    <TouchableOpacity style={styles.undoButton} onPress={() => handleUndoTransaction(transaction)} disabled={saving || endingMeeting}>
-                      <Text style={styles.undoButtonText}>Undo</Text>
-                    </TouchableOpacity>
+            <TextInput
+              style={styles.searchInput}
+              value={searchText}
+              onChangeText={setSearchText}
+              placeholder="Search member..."
+              placeholderTextColor="#888"
+              autoCapitalize="none"
+            />
+
+            <View style={styles.memberSavingsCard}>
+              <Text style={styles.sectionTitle}>Present Members</Text>
+              {filteredPresentMembers.length === 0 ? (
+                <Text style={styles.emptyText}>
+                  {presentMembers.length === 0
+                    ? 'No members are marked Present or Late for this meeting.'
+                    : 'No matching member found.'}
+                </Text>
+              ) : filteredPresentMembers.map((member) => (
+                <TouchableOpacity
+                  key={member.id}
+                  style={styles.memberListRow}
+                  onPress={() => void selectMember(member.id)}
+                  disabled={saving || endingMeeting}
+                >
+                  <View style={styles.memberAvatar}>
+                    <Text style={styles.memberAvatarText}>👤</Text>
                   </View>
-                );
-              })}
-            </ScrollView>
-          )}
-        </View>
+                  <View style={styles.memberListIdentity}>
+                    <Text style={styles.memberSavingsName}>{member.full_name}</Text>
+                    <Text style={styles.memberSavingsNumber}>{member.member_number}</Text>
+                  </View>
+                  {doneMemberIds[member.id] ? (
+                    <Text style={styles.completedTick}>✓</Text>
+                  ) : null}
+                  <Text style={styles.memberListArrow}>›</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
 
-        {/* MEMBER */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>
-            Member
-          </Text>
-
-          <TouchableOpacity
-            style={styles.selector}
-            onPress={() =>
-              setShowMembers(
-                (value) => !value,
-              )
-            }
-          >
-            <Text
-              style={
-                selectedMember
-                  ? styles.selectorText
-                  : styles.placeholderText
-              }
-            >
-              {selectedMember
-                ? `${selectedMember.member_number} — ${selectedMember.full_name}`
-                : 'Select member'}
-            </Text>
-
-            <Text
-              style={styles.arrow}
-            >
-              {showMembers
-                ? '▲'
-                : '▼'}
-            </Text>
-          </TouchableOpacity>
-
-          {showMembers && (
-            <View
-              style={
-                styles.optionsBox
-              }
-            >
-              {members.map(
-                (member) => (
+            <View style={styles.memberSavingsCard}>
+              <Text style={styles.sectionTitle}>Absent / Not Marked</Text>
+              {filteredAbsentMembers.length === 0 ? (
+                <Text style={styles.emptyText}>
+                  {absentMembers.length === 0
+                    ? 'No absent or unmarked members.'
+                    : 'No matching member found.'}
+                </Text>
+              ) : filteredAbsentMembers.map((member) => {
+                const attendance = attendanceStatuses[member.id] || '';
+                const paid = Boolean(doneMemberIds[member.id]);
+                const statusLabel = attendance === 'absent' ? 'Absent' : 'Not marked';
+                return (
                   <TouchableOpacity
                     key={member.id}
-                    style={
-                      styles.option
-                    }
-                    onPress={() =>
-                      void selectMember(
-                        member.id,
-                      )
-                    }
+                    style={styles.memberListRow}
+                    onPress={() => void selectMember(member.id)}
+                    disabled={saving || endingMeeting}
                   >
-                    <Text
-                      style={
-                        styles.optionText
-                      }
-                    >
-                      {
-                        member.member_number
-                      }{' '}
-                      —{' '}
-                      {
-                        member.full_name
-                      }
-                    </Text>
-                  </TouchableOpacity>
-                ),
-              )}
-            </View>
-          )}
-
-          {selectedMember && (
-            <View style={styles.memberSummary}>
-              <Text style={styles.memberName}>
-                {selectedMember.full_name}
-              </Text>
-
-              <Text style={styles.memberNumber}>
-                Member #{selectedMember.member_number}
-              </Text>
-            </View>
-          )}
-        </View>
-
-        {/* CURRENT LOAN BALANCE */}
-        {selectedMember && (
-          <View style={styles.balanceCard}>
-            <Text style={styles.balanceLabel}>
-              Outstanding Loan Balance
-            </Text>
-
-            <Text style={styles.balanceAmount}>
-              {currency} {formatMoney(loanBalance)}
-            </Text>
-          </View>
-        )}
-
-        {/* SAVINGS */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>
-            Savings
-          </Text>
-
-          <Text style={styles.fieldLabel}>
-            Number of shares
-          </Text>
-
-          <TextInput
-            style={styles.input}
-            value={shares}
-            onChangeText={setShares}
-            placeholder="Enter number of shares"
-            placeholderTextColor="#888"
-            keyboardType="numeric"
-            editable={!saving}
-          />
-
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Share value
-            </Text>
-
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(shareValue)}
-            </Text>
-          </View>
-
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Savings amount
-            </Text>
-
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(savingsAmount)}
-            </Text>
-          </View>
-
-          <Text style={styles.helperText}>
-            Minimum shares: {formatMoney(minimumShares)}
-            {maximumShares > 0
-              ? ` • Maximum: ${formatMoney(maximumShares)}`
-              : ''}
-          </Text>
-        </View>
-
-        {/* LOAN REPAYMENT */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>
-            Loan Repayment
-          </Text>
-
-          <TextInput
-            style={styles.input}
-            value={loanRepayment}
-            onChangeText={setLoanRepayment}
-            placeholder="Enter repayment amount"
-            placeholderTextColor="#888"
-            keyboardType="numeric"
-            editable={!saving}
-          />
-
-          <Text style={styles.helperText}>
-            Outstanding balance: {currency}{' '}
-            {formatMoney(loanBalance)}
-          </Text>
-        </View>
-
-        {/* SOCIAL FUND */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>
-            Social Fund
-          </Text>
-
-          <TextInput
-            style={styles.input}
-            value={socialFund}
-            onChangeText={setSocialFund}
-            placeholder="Enter social fund contribution"
-            placeholderTextColor="#888"
-            keyboardType="numeric"
-            editable={!saving}
-          />
-        </View>
-
-        {/* INSURANCE */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>
-            Insurance
-          </Text>
-
-          <TextInput
-            style={styles.input}
-            value={insurance}
-            onChangeText={setInsurance}
-            placeholder="Enter insurance contribution"
-            placeholderTextColor="#888"
-            keyboardType="numeric"
-            editable={!saving}
-          />
-        </View>
-
-        {/* EXISTING FINES */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>
-            Existing Fines
-          </Text>
-
-          {memberFines.length === 0 ? (
-            <Text style={styles.emptyText}>
-              No outstanding fines for this member.
-            </Text>
-          ) : (
-            <>
-              {memberFines.map(
-                (fine, index) => (
-                  <View
-                    key={
-                      fine.id ??
-                      `${fine.fine_type}-${index}`
-                    }
-                    style={styles.fineRow}
-                  >
-                    <View
-                      style={
-                        styles.fineDetails
-                      }
-                    >
-                      <Text
-                        style={
-                          styles.fineType
-                        }
-                      >
-                        {fine.fine_type}
-                      </Text>
-
-                      {'fine_date' in fine &&
-                      typeof fine.fine_date ===
-                        'string' ? (
-                        <Text
-                          style={
-                            styles.fineDate
-                          }
-                        >
-                          {formatDate(
-                            fine.fine_date,
-                          )}
-                        </Text>
-                      ) : null}
+                    <View style={styles.memberAvatar}>
+                      <Text style={styles.memberAvatarText}>👤</Text>
                     </View>
+                    <View style={styles.memberListIdentity}>
+                      <Text style={styles.memberSavingsName}>{member.full_name}</Text>
+                      <Text style={styles.memberSavingsNumber}>{member.member_number}</Text>
+                      <Text style={styles.courtesyStatusText}>
+                        {paid ? (attendance === 'absent' ? 'Absent but Paid' : 'Not marked but Paid') : `${statusLabel} - Courtesy Payment`}
+                      </Text>
+                    </View>
+                    {paid ? (
+                      <Text style={styles.courtesyCompletedTick}>✓</Text>
+                    ) : null}
+                    <Text style={styles.memberListArrow}>›</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
 
-                    <Text
-                      style={
-                        styles.fineAmount
-                      }
-                    >
-                      {currency}{' '}
-                      {formatMoney(
-                        Number(
-                          fine.outstanding_amount ||
-                            0,
-                        ),
-                      )}
-                    </Text>
-                  </View>
-                ),
+            <View style={styles.memberSavingsCard}>
+              <Text style={styles.sectionTitle}>Transactions This Meeting</Text>
+              {meetingTransactions.length === 0 ? (
+                <Text style={styles.emptyText}>No transactions available to undo.</Text>
+              ) : (
+                <ScrollView style={styles.transactionRecordsBox} nestedScrollEnabled showsVerticalScrollIndicator>
+                  {meetingTransactions.map((transaction) => {
+                    const member = members.find((item) => item.id === Number(transaction.member_id));
+                    return (
+                      <View key={transaction.id} style={styles.transactionUndoRow}>
+                        <View style={styles.transactionUndoDetails}>
+                          <Text style={styles.memberSavingsName} numberOfLines={2}>{member?.full_name ?? 'Group transaction'}</Text>
+                          <Text style={styles.memberSavingsNumber} numberOfLines={2}>{String(transaction.transaction_type).replace(/_/g, ' ')}</Text>
+                          <Text style={styles.transactionAmount}>{currency} {formatMoney(Math.abs(Number(transaction.amount) || 0))}</Text>
+                        </View>
+                        <TouchableOpacity style={styles.undoButton} onPress={() => handleUndoTransaction(transaction)} disabled={saving || endingMeeting}>
+                          <Text style={styles.undoButtonText}>Undo</Text>
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })}
+                </ScrollView>
               )}
+            </View>
 
-              <View style={styles.totalRow}>
-                <Text style={styles.totalLabel}>
-                  Outstanding fines
-                </Text>
+            <TouchableOpacity
+              style={[styles.nextButton, (saving || endingMeeting) && styles.disabledButton]}
+              onPress={() => setScreen('totals')}
+              disabled={saving || endingMeeting}
+            >
+              <Text style={styles.nextButtonText}>Next: This Meeting</Text>
+            </TouchableOpacity>
 
-                <Text style={styles.totalValue}>
-                  {currency}{' '}
-                  {formatMoney(
-                    outstandingFineTotal,
-                  )}
-                </Text>
+            <TouchableOpacity style={styles.endMeetingButton} onPress={handleEndMeeting} disabled={saving || endingMeeting}>
+              <Text style={styles.endMeetingText}>Close Meeting</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.backButton} onPress={handleBack} disabled={saving || endingMeeting}>
+              <Text style={styles.backButtonText}>Back</Text>
+            </TouchableOpacity>
+          </>
+        ) : screen === 'totals' ? (
+          <>
+            <View style={styles.header}>
+              <Text style={styles.headerTitle}>This Meeting</Text>
+              <Text style={styles.headerSubtitle}>Today's Collections - Meeting #{meetingId}</Text>
+            </View>
+
+            <View style={styles.memberSavingsCard}>
+              <Text style={styles.sectionTitle}>Today's Collections - Meeting #{meetingId}</Text>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Savings</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.savings)}</Text>
               </View>
-            </>
-          )}
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Loan Repayment</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.repayment)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Social Fund</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.social)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Insurance</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.insurance)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Fine Payment</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.finePayment)}</Text>
+              </View>
+              <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: '#e5e7eb', marginTop: 6, paddingTop: 12 }]}>
+                <Text style={[styles.infoLabel, { fontWeight: '900', color: '#166534' }]}>Grand Total Today</Text>
+                <Text style={[styles.infoValue, { fontSize: 17, color: '#166534' }]}>{currency} {formatMoney(todayCollectionTotals.grandTotal)}</Text>
+              </View>
+            </View>
 
-          {outstandingFineTotal > 0 && (
-            <>
-              <Text style={styles.fieldLabel}>
-                Fine payment
-              </Text>
+            <TouchableOpacity
+              style={[styles.nextButton, (saving || endingMeeting) && styles.disabledButton]}
+              onPress={handleNextScreen}
+              disabled={saving || endingMeeting}
+            >
+              <Text style={styles.nextButtonText}>Next: Loan Disbursement</Text>
+            </TouchableOpacity>
 
+            <TouchableOpacity
+              style={styles.backButton}
+              onPress={() => setScreen('list')}
+              disabled={saving || endingMeeting}
+            >
+              <Text style={styles.backButtonText}>Back to Transactions</Text>
+            </TouchableOpacity>
+          </>
+        ) : selectedMember ? (
+          <>
+            <View style={styles.memberPageHeader}>
+              <TouchableOpacity onPress={returnToMemberList} style={styles.memberPageBack}>
+                <Text style={styles.memberPageBackText}>‹ Back</Text>
+              </TouchableOpacity>
+              <View style={styles.memberPageHeaderTitle}>
+                <Text style={styles.memberPageName}>{selectedMember.full_name} - Savings</Text>
+                <Text style={styles.memberSavingsNumber}>{selectedMember.member_number}</Text>
+              </View>
+              <Text style={styles.memberAvatarText}>👤</Text>
+            </View>
+
+            <View style={styles.progressCard}>
+              <Text style={styles.progressTitle}>Savings Progress</Text>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Total Savings</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(memberSavings[selectedMember.id]?.total ?? 0)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Profit</Text>
+                <Text style={styles.profitValue}>+{formatMoney(0)}</Text>
+              </View>
+              <View style={styles.progressTotalRow}>
+                <Text style={styles.progressTotalLabel}>Savings + Profit</Text>
+                <Text style={styles.progressTotalValue}>{currency} {formatMoney(memberSavings[selectedMember.id]?.total ?? 0)}</Text>
+              </View>
+              <View style={styles.groupStats}>
+                <View style={styles.groupStatItem}>
+                  <Text style={styles.groupStatLabel}>Total Group Saved</Text>
+                  <Text style={styles.groupStatValue}>{currency} {formatMoney(groupSavings)}</Text>
+                </View>
+                <View style={styles.groupStatItem}>
+                  <Text style={styles.groupStatLabel}>Total Group Members</Text>
+                  <Text style={styles.groupStatValue}>{formatMoney(groupMemberCount)}</Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>NEW SAVINGS</Text>
+              <Text style={styles.fieldLabel}>New Shares</Text>
               <TextInput
                 style={styles.input}
-                value={finePayment}
-                onChangeText={setFinePayment}
-                placeholder="Enter fine payment"
+                value={shares}
+                onChangeText={setShares}
+                placeholder="Enter shares"
                 placeholderTextColor="#888"
                 keyboardType="numeric"
                 editable={!saving}
               />
-            </>
-          )}
-        </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Share value</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(shareValue)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>New Savings</Text>
+                <Text style={styles.newSavingsValue}>{currency} {formatMoney(savingsAmount)}</Text>
+              </View>
+              <Text style={styles.helperText}>
+                Minimum shares: {formatMoney(minimumShares)}
+                {maximumShares > 0 ? ` • Maximum: ${formatMoney(maximumShares)}` : ''}
+              </Text>
+            </View>
 
-        {/* Fines are assessed automatically from the saved Setup Rules. */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>Automatic Fines</Text>
-          <Text style={styles.helperText}>Fines are assessed automatically from attendance, savings, insurance and loan-repayment rules. Only actual fine payments can be entered manually here.</Text>
-        </View>
+            <View style={styles.balanceCard}>
+              <Text style={styles.balanceLabel}>Outstanding Loan Balance</Text>
+              <Text style={styles.balanceAmount}>{currency} {formatMoney(loanBalance)}</Text>
+            </View>
 
-        {/* PAYMENT SUMMARY */}
-        <View style={styles.summaryCard}>
-          <Text style={styles.sectionTitle}>
-            Payment Summary
-          </Text>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Loan Repayment</Text>
+              <TextInput style={styles.input} value={loanRepayment} onChangeText={setLoanRepayment} placeholder="Enter repayment amount" placeholderTextColor="#888" keyboardType="numeric" editable={!saving} />
+            </View>
 
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Savings
-            </Text>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Social Fund</Text>
+              <TextInput style={styles.input} value={socialFund} onChangeText={setSocialFund} placeholder="Enter social fund contribution" placeholderTextColor="#888" keyboardType="numeric" editable={!saving} />
+            </View>
 
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(savingsAmount)}
-            </Text>
-          </View>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Insurance</Text>
+              <TextInput style={styles.input} value={insurance} onChangeText={setInsurance} placeholder="Enter insurance contribution" placeholderTextColor="#888" keyboardType="numeric" editable={!saving} />
+            </View>
 
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Loan repayment
-            </Text>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Existing Fines</Text>
+              {memberFines.length === 0 ? (
+                <Text style={styles.emptyText}>No outstanding fines for this member.</Text>
+              ) : (
+                <>
+                  {memberFines.map((fine, index) => (
+                    <View key={fine.id ?? `${fine.fine_type}-${index}`} style={styles.fineRow}>
+                      <View style={styles.fineDetails}>
+                        <Text style={styles.fineType}>{fine.fine_type}</Text>
+                        {'fine_date' in fine && typeof fine.fine_date === 'string' ? <Text style={styles.fineDate}>{formatDate(fine.fine_date)}</Text> : null}
+                      </View>
+                      <Text style={styles.fineAmount}>{currency} {formatMoney(Number(fine.outstanding_amount || 0))}</Text>
+                    </View>
+                  ))}
+                  <View style={styles.totalRow}>
+                    <Text style={styles.totalLabel}>Outstanding fines</Text>
+                    <Text style={styles.totalValue}>{currency} {formatMoney(outstandingFineTotal)}</Text>
+                  </View>
+                </>
+              )}
+              {outstandingFineTotal > 0 ? (
+                <>
+                  <Text style={styles.fieldLabel}>Fine payment</Text>
+                  <TextInput style={styles.input} value={finePayment} onChangeText={setFinePayment} placeholder="Enter fine payment" placeholderTextColor="#888" keyboardType="numeric" editable={!saving} />
+                </>
+              ) : null}
+            </View>
 
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(loanAmount)}
-            </Text>
-          </View>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Automatic Fines</Text>
+              <Text style={styles.helperText}>Fines are assessed automatically from attendance, savings, insurance and loan-repayment rules. Only actual fine payments can be entered manually here.</Text>
+            </View>
 
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Social Fund
-            </Text>
+            <View style={styles.summaryCard}>
+              <Text style={styles.sectionTitle}>Payment Summary</Text>
+              {[
+                ['Savings', savingsAmount],
+                ['Loan repayment', loanAmount],
+                ['Social', socialAmount],
+                ['Insurance', insuranceAmount],
+                ['Fine', finePaymentAmount],
+              ].map(([label, amount]) => (
+                <View style={styles.infoRow} key={String(label)}>
+                  <Text style={styles.infoLabel}>{label}</Text>
+                  <Text style={styles.infoValue}>{currency} {formatMoney(Number(amount))}</Text>
+                </View>
+              ))}
+              <View style={styles.totalRow}>
+                <Text style={styles.totalLabel}>Total Payment</Text>
+                <Text style={styles.totalValue}>{currency} {formatMoney(totalPayment)}</Text>
+              </View>
+            </View>
 
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(socialAmount)}
-            </Text>
-          </View>
-
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Insurance
-            </Text>
-
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(insuranceAmount)}
-            </Text>
-          </View>
-
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>
-              Fine payment
-            </Text>
-
-            <Text style={styles.infoValue}>
-              {currency} {formatMoney(finePaymentAmount)}
-            </Text>
-          </View>
-
-          <View style={styles.totalRow}>
-            <Text style={styles.totalLabel}>
-              Total Payment
-            </Text>
-
-            <Text style={styles.totalValue}>
-              {currency} {formatMoney(totalPayment)}
-            </Text>
-          </View>
-        </View>
-
-        {/* SAVE PAYMENT */}
-        <TouchableOpacity
-          style={[
-            styles.primaryButton,
-            saving &&
-              styles.disabledButton,
-          ]}
-          onPress={() =>
-            void submitFinancialTransaction()
-          }
-          disabled={
-            saving ||
-            endingMeeting ||
-            !selectedMember
-          }
-        >
-          {saving ? (
-            <ActivityIndicator
-              color="#ffffff"
-            />
-          ) : (
-            <Text
-              style={
-                styles.primaryButtonText
-              }
+            <TouchableOpacity
+              style={[styles.primaryButton, saving && styles.disabledButton]}
+              onPress={() => void submitFinancialTransaction()}
+              disabled={saving || endingMeeting || !selectedMember}
             >
-              Save Financial Transaction
-            </Text>
-          )}
-        </TouchableOpacity>
+              {saving ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryButtonText}>Save Financial Transaction</Text>}
+            </TouchableOpacity>
 
-        {/* NEXT MEMBER */}
-        <TouchableOpacity
-          style={[
-            styles.nextMemberButton,
-            !hasNextMember &&
-              styles.disabledOutlineButton,
-          ]}
-          onPress={goToNextMember}
-          disabled={
-            !hasNextMember ||
-            saving ||
-            endingMeeting
-          }
-        >
-          <Text
-            style={[
-              styles.nextMemberText,
-              !hasNextMember &&
-                styles.disabledOutlineText,
-            ]}
-          >
-            Next Member
-          </Text>
-        </TouchableOpacity>
-
-        {/* NEXT SCREEN */}
-        <TouchableOpacity
-          style={[
-            styles.nextButton,
-            (saving ||
-              endingMeeting) &&
-              styles.disabledButton,
-          ]}
-          onPress={handleNextScreen}
-          disabled={
-            saving ||
-            endingMeeting
-          }
-        >
-          <Text
-            style={styles.nextButtonText}
-          >
-            Next: Loan Disbursement
-          </Text>
-        </TouchableOpacity>
-
-        {/* BACK */}
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={handleBack}
-          disabled={
-            saving ||
-            endingMeeting
-          }
-        >
-          <Text
-            style={styles.backButtonText}
-          >
-            Back
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.endMeetingButton, (saving || endingMeeting) && styles.disabledButton]}
-          onPress={handleEndMeeting}
-          disabled={saving || endingMeeting}
-        >
-          <Text style={styles.endMeetingText}>Close Meeting</Text>
-        </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.nextMemberButton, !hasNextMember && styles.disabledOutlineButton]}
+              onPress={goToNextMember}
+              disabled={!hasNextMember || saving || endingMeeting}
+            >
+              <Text style={[styles.nextMemberText, !hasNextMember && styles.disabledOutlineText]}>Next Member &gt;</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <View style={styles.centered}>
+            <Text style={styles.emptyText}>Select a member from the list.</Text>
+            <TouchableOpacity style={styles.backButton} onPress={returnToMemberList}>
+              <Text style={styles.backButtonText}>Back to members</Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </ScrollView>
     </SafeAreaView>
   );
@@ -1786,6 +1687,159 @@ const styles = StyleSheet.create({
     color: '#777777',
     fontSize: 14,
     lineHeight: 20,
+  },
+
+  searchInput: {
+    minHeight: 48,
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    borderRadius: 12,
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 14,
+    color: '#111827',
+    fontSize: 15,
+    marginBottom: 14,
+  },
+  memberListRow: {
+    minHeight: 66,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#edf0ed',
+    gap: 10,
+  },
+  memberAvatar: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#fff4d8',
+  },
+  memberAvatarText: {
+    fontSize: 20,
+  },
+  memberListIdentity: {
+    flex: 1,
+  },
+  completedTick: {
+    color: '#16a34a',
+    fontSize: 25,
+    fontWeight: '900',
+    marginHorizontal: 4,
+  },
+  courtesyCompletedTick: {
+    color: '#d69e00',
+    fontSize: 25,
+    fontWeight: '900',
+    marginHorizontal: 4,
+  },
+  courtesyStatusText: {
+    color: '#a16207',
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 3,
+  },
+  memberListArrow: {
+    color: '#222222',
+    fontSize: 28,
+    paddingHorizontal: 5,
+  },
+  memberPageHeader: {
+    minHeight: 66,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#fff0c8',
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    marginBottom: 14,
+    gap: 8,
+  },
+  memberPageBack: {
+    paddingVertical: 8,
+    paddingRight: 4,
+  },
+  memberPageBackText: {
+    color: '#166534',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  memberPageHeaderTitle: {
+    flex: 1,
+  },
+  memberPageName: {
+    color: '#273449',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  progressCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#dce8e0',
+    elevation: 2,
+  },
+  progressTitle: {
+    color: '#166b70',
+    fontSize: 19,
+    fontWeight: '900',
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  profitValue: {
+    color: '#0d9488',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  progressTotalRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderTopWidth: 1,
+    borderTopColor: '#e5e7eb',
+    paddingTop: 12,
+    marginTop: 8,
+  },
+  progressTotalLabel: {
+    color: '#334155',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  progressTotalValue: {
+    color: '#0d9488',
+    fontSize: 18,
+    fontWeight: '900',
+  },
+  groupStats: {
+    borderTopWidth: 1,
+    borderTopColor: '#edf0ed',
+    marginTop: 14,
+    paddingTop: 10,
+  },
+  groupStatItem: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 5,
+  },
+  groupStatLabel: {
+    color: '#64748b',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  groupStatValue: {
+    color: '#166534',
+    fontSize: 14,
+    fontWeight: '900',
+  },
+  newSavingsValue: {
+    color: '#0d9488',
+    fontSize: 17,
+    fontWeight: '900',
   },
 
   errorText: {
