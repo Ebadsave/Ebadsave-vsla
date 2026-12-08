@@ -11622,6 +11622,18 @@ export async function recordMeetingAttendance(
   );
 }
 
+export async function getMeetingAttendanceStatuses(
+  meetingId: number,
+): Promise<Array<{ member_id: number; attendance_status: string }>> {
+  const db = await getDatabase();
+  return db.getAllAsync<{ member_id: number; attendance_status: string }>(
+    `SELECT member_id, attendance_status
+     FROM meeting_attendance
+     WHERE meeting_id = ?`,
+    meetingId,
+  );
+}
+
 export async function isMeetingRollCallComplete(
   meetingId: number,
 ): Promise<boolean> {
