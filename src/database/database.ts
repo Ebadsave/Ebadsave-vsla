@@ -2067,7 +2067,7 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_due_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'book_entry_date', 'TEXT');
 
-  // Fast "latest intake per member and category" lookups for Check All Records / Home.
+  // Indexes for historical import and member/category lookups used by Check All Records / Home.
   // Other incomes, box counts and expenditures that are NOT in the old book are entered
   // by hand here (never calculated from savings or loans).
   await db.execAsync(`
@@ -2421,9 +2421,6 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'groups', 'old_meeting_data_cleared_at', 'TEXT');
   await addColumnIfMissing(db, 'groups', 'old_meeting_data_clear_transactions', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'groups', 'old_meeting_data_clear_loans', 'INTEGER NOT NULL DEFAULT 0');
-  await addColumnIfMissing(db, 'groups', 'historical_and_other_data_cleared_at', 'TEXT');
-  await addColumnIfMissing(db, 'groups', 'historical_and_other_data_clear_transactions', 'INTEGER NOT NULL DEFAULT 0');
-  await addColumnIfMissing(db, 'historical_migration_approvals', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'is_deleted', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_at', 'TEXT');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_by_member_id', 'INTEGER');
@@ -2717,7 +2714,7 @@ export type HistoricalFinancialSummary = {
   fines: number;
   insurance: number;
   externalLoans: number;
-  /** Previous Loan total, taken from the checklist (latest intake only). */
+  /** Previous Loan total, taken from the cumulative historical checklist. */
   loanBalances?: number;
 };
 
@@ -2727,9 +2724,9 @@ export type HistoricalAmounts = {
 };
 
 /**
- * Old-book totals. The top-level amounts are the CONFIRMED figures
+ * Old-book totals. The top-level amounts are the cumulative CONFIRMED figures
  * (status 'approved'); `posted` also counts entries that are typed in but not yet
- * confirmed. Voided / deleted / replaced rows (status 'rejected') are never counted.
+ * confirmed. Voided / deleted rows (status 'rejected') are never counted.
  */
 export type HistoricalChecklistTotals = HistoricalAmounts & {
   members: number;
@@ -2754,32 +2751,25 @@ export type HistoricalChecklistTotals = HistoricalAmounts & {
 type TotalsScope = 'confirmed' | 'posted';
 
 /**
- * ONE query. For every active member and category it takes only the rows of that
- * member's LATEST import (inside the chosen scope), then adds them up per category.
- * Total Paid is always calculated: Previous Loan - Current Loan.
+ * CUMULATIVE historical totals. Every non-rejected draft in the selected
+ * scope contributes, across every import. A later import must ADD to earlier
+ * approved imports; it must never supersede them. Total Paid is calculated
+ * from the cumulative Previous Loan and Current Loan totals.
  */
-async function sumLatestHistoricalDrafts(
+async function sumCumulativeHistoricalDrafts(
   db: SQLite.SQLiteDatabase, groupId: number, scope: TotalsScope,
 ): Promise<HistoricalAmounts> {
   const inScope = scope === 'confirmed' ? "d.status = 'approved'" : "d.status <> 'rejected'";
   const rows = await db.getAllAsync<{ category: string; total: number }>(
-    `WITH latest AS (
-       SELECT d.member_id AS member_id, d.category AS category, MAX(d.import_id) AS import_id
-       FROM historical_migration_drafts d
-       WHERE d.group_id = ? AND d.member_id IS NOT NULL
-         AND d.category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
-         AND ${inScope}
-       GROUP BY d.member_id, d.category
-     )
-     SELECT d.category AS category, COALESCE(SUM(d.amount), 0) AS total
+    `SELECT d.category AS category, COALESCE(SUM(d.amount), 0) AS total
      FROM historical_migration_drafts d
-     JOIN latest l
-       ON l.member_id = d.member_id AND l.category = d.category AND l.import_id = d.import_id
      JOIN members m
        ON m.id = d.member_id AND m.group_id = ? AND m.status = 'active'
-     WHERE d.group_id = ? AND ${inScope}
+     WHERE d.group_id = ? AND d.member_id IS NOT NULL
+       AND d.category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
+       AND ${inScope}
      GROUP BY d.category`,
-    groupId, groupId, groupId,
+    groupId, groupId,
   );
   const by: Record<string, number> = {};
   for (const r of rows) by[r.category] = Number(r.total) || 0;
@@ -2797,8 +2787,8 @@ async function sumLatestHistoricalDrafts(
 
 export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
   const db = await getDatabase();
-  const confirmed = await sumLatestHistoricalDrafts(db, groupId, 'confirmed');
-  const posted = await sumLatestHistoricalDrafts(db, groupId, 'posted');
+  const confirmed = await sumCumulativeHistoricalDrafts(db, groupId, 'confirmed');
+  const posted = await sumCumulativeHistoricalDrafts(db, groupId, 'posted');
   const memberRow = await db.getFirstAsync<{ c: number }>(
     `SELECT COUNT(*) AS c FROM members WHERE group_id = ? AND status = 'active'`, groupId,
   );
@@ -3296,8 +3286,9 @@ export type MemberCorrectionResult = {
 };
 
 /**
- * EDIT: corrects the member's CURRENT (latest, not voided) entries in place.
- * Never keeps two entries; the old figure is stored in previous_value and the audit log.
+ * EDIT: corrects the member's CURRENT entries in place. This correction
+ * workflow intentionally targets the latest import; ordinary new imports remain additive.
+ * The old figure is stored in previous_value and the audit log.
  */
 export async function correctMemberHistoricalRecords(input: MemberCorrectionInput): Promise<MemberCorrectionResult> {
   const groupId = input.group_id;
@@ -6826,6 +6817,224 @@ export async function recordNextOfKinBenefit(
   );
 }
 
+
+/** Result shared by the two permanent cleanup actions. */
+export type PermanentGroupCleanupResult = {
+  deleted_rows: number;
+  preserved_members: number;
+  reset_historical_drafts?: number;
+};
+
+/**
+ * Delete a selected set of group-owned rows and all FK-dependent child rows.
+ * Uses rowid sets so child tables without group_id (collection items, etc.) are
+ * included. Only tables explicitly seeded by the caller are selected initially.
+ */
+async function permanentlyDeleteSeededRows(
+  db: SQLite.SQLiteDatabase,
+  seedQueries: Array<{ table: string; where: string; params: any[] }>,
+): Promise<number> {
+  const tableRows = await db.getAllAsync<{ name: string }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
+  );
+  const tables: string[] = tableRows.map((row) => String(row.name));
+  const tableSet = new Set(tables);
+  const selected = new Map<string, Set<number>>();
+  const foreignKeys = new Map<string, Array<{ table: string; from: string; to: string }>>();
+  for (const table of tables) {
+    selected.set(table, new Set<number>());
+    const fks = await db.getAllAsync<{ table: string; from: string; to: string }>(`PRAGMA foreign_key_list("${table}")`);
+    foreignKeys.set(table, fks.filter((fk) => tableSet.has(fk.table)));
+  }
+
+  for (const seed of seedQueries) {
+    if (!tableSet.has(seed.table)) continue;
+    const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${seed.table}")`);
+    const names = new Set(columns.map((column) => column.name));
+    const rows = await db.getAllAsync<{ __rowid: number }>(
+      `SELECT rowid AS __rowid FROM "${seed.table}" WHERE ${seed.where}`,
+      ...seed.params,
+    );
+    const set = selected.get(seed.table)!;
+    rows.forEach((row) => set.add(Number(row.__rowid)));
+  }
+
+  // Expand the selected set through FK relationships, preserving unrelated
+  // rows (including historical pipeline drafts/imports).
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const child of tables) {
+      const childSet = selected.get(child)!;
+      const childColumns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${child}")`);
+      const columnNames = new Set(childColumns.map((column) => column.name));
+      for (const fk of foreignKeys.get(child) || []) {
+        if (!columnNames.has(fk.from)) continue;
+        const parentIds = Array.from(selected.get(fk.table) || []);
+        for (let i = 0; i < parentIds.length; i += 350) {
+          const part = parentIds.slice(i, i + 350);
+          if (!part.length) continue;
+          const marks = part.map(() => '?').join(',');
+          const historicalProtection = child === 'financial_transactions'
+            ? ` AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = "financial_transactions".id)
+                AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = "financial_transactions".id)
+                AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = "financial_transactions".id)`
+            : '';
+          const found = await db.getAllAsync<{ __rowid: number }>(
+            `SELECT rowid AS __rowid FROM "${child}" WHERE "${fk.from}" IN (${marks})${historicalProtection}`, ...part,
+          );
+          for (const row of found) {
+            const id = Number(row.__rowid);
+            if (!childSet.has(id)) { childSet.add(id); changed = true; }
+          }
+        }
+      }
+    }
+  }
+
+  const remaining = new Set<string>(tables.filter((table) => (selected.get(table)?.size || 0) > 0));
+  const ordered: string[] = [];
+  while (remaining.size) {
+    let progressed = false;
+    for (const table of Array.from(remaining)) {
+      const hasChild = tables.some((child) => remaining.has(child)
+        && (foreignKeys.get(child) || []).some((fk) => fk.table === table));
+      if (!hasChild) { ordered.push(table); remaining.delete(table); progressed = true; }
+    }
+    if (!progressed) { ordered.push(...Array.from(remaining)); break; }
+  }
+
+  let deleted = 0;
+  await db.execAsync('PRAGMA defer_foreign_keys = ON;');
+  for (const table of ordered) {
+    const ids = Array.from(selected.get(table) || []);
+    for (let i = 0; i < ids.length; i += 350) {
+      const part = ids.slice(i, i + 350);
+      const marks = part.map(() => '?').join(',');
+      const result = await db.runAsync(`DELETE FROM "${table}" WHERE rowid IN (${marks})`, ...part);
+      deleted += Number(result.changes || 0);
+    }
+  }
+  return deleted;
+}
+
+/**
+ * Historical cleanup: removes old-book postings and every Home/ledger row
+ * created by those postings, but retains the imports and drafts. Existing
+ * approval rows are cleared and approved drafts are returned to the approval
+ * queue, allowing the chairperson/secretary/treasurer workflow to post them
+ * again after duplicate legacy postings have been removed.
+ */
+export async function deleteHistoricalRecordsPermanently(
+  groupId: number,
+): Promise<PermanentGroupCleanupResult> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>('SELECT id FROM groups WHERE id = ? LIMIT 1', groupId);
+  if (!group) throw new Error('Group not found.');
+  const members = await db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM members WHERE group_id = ?', groupId);
+  let deleted = 0;
+  let resetDrafts = 0;
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    const reset = await db.runAsync(
+      `UPDATE historical_migration_drafts
+       SET status = 'awaiting_verification', validation_error = '', updated_at = ?
+       WHERE group_id = ? AND status = 'approved'`, now(), groupId,
+    );
+    resetDrafts = Number(reset.changes || 0);
+    await db.runAsync(
+      `UPDATE historical_migration_imports SET status = 'awaiting_verification', updated_at = ?
+       WHERE group_id = ? AND status = 'approved'`, now(), groupId,
+    );
+    // Remove the old approval rows and their unique(draft_id) lock. The draft
+    // itself remains, ready to be approved and posted afresh.
+    await db.runAsync('DELETE FROM historical_migration_closures WHERE group_id = ?', groupId);
+
+    const seeds: Array<{ table: string; where: string; params: any[] }> = [
+      { table: 'historical_transaction_imports', where: 'group_id = ?', params: [groupId] },
+      { table: 'historical_extra_entries', where: 'group_id = ?', params: [groupId] },
+      { table: 'historical_member_loan_balances', where: 'group_id = ?', params: [groupId] },
+      { table: 'member_opening_balances', where: 'group_id = ?', params: [groupId] },
+      { table: 'onboarding_balance_audit', where: 'group_id = ?', params: [groupId] },
+      { table: 'financial_transactions', where: `group_id = ? AND (
+        id IN (SELECT transaction_id FROM historical_transaction_imports WHERE group_id = ?)
+        OR id IN (SELECT transaction_id FROM historical_extra_entries WHERE group_id = ?)
+        OR id IN (SELECT posted_transaction_id FROM historical_migration_approvals WHERE group_id = ? AND posted_transaction_id IS NOT NULL)
+      )`, params: [groupId, groupId, groupId, groupId] },
+      { table: 'historical_corrections_log', where: 'group_id = ?', params: [groupId] },
+      { table: 'historical_correction_trust', where: 'group_id = ?', params: [groupId] },
+      ];
+    deleted = await permanentlyDeleteSeededRows(db, seeds);
+    // Remove approval links for every retained draft, including approvals
+    // that had no posting id; this releases the UNIQUE(draft_id) lock.
+    await db.runAsync('DELETE FROM historical_migration_approvals WHERE group_id = ?', groupId);
+    // Rebuild account balances from the records that remain.
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+  } catch (error) {
+    try { await db.execAsync('ROLLBACK;'); } catch { /* preserve original error */ }
+    throw error;
+  }
+  return { deleted_rows: deleted, preserved_members: Number(members?.count || 0), reset_historical_drafts: resetDrafts };
+}
+
+/** Permanently deletes meeting activity while excluding historical postings. */
+export async function deleteMeetingRecordsPermanently(
+  groupId: number,
+): Promise<PermanentGroupCleanupResult> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>('SELECT id FROM groups WHERE id = ? LIMIT 1', groupId);
+  if (!group) throw new Error('Group not found.');
+  const members = await db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM members WHERE group_id = ?', groupId);
+  const meetingTables = [
+    'group_meetings', 'meeting_attendance', 'financial_collections',
+    'financial_collection_corrections', 'meeting_audit_records', 'meeting_loan_interest_charges',
+    'receipts',
+  ];
+  const seeds: Array<{ table: string; where: string; params: any[] }> = [];
+  for (const table of meetingTables) seeds.push({ table, where: table === 'receipts' ? 'group_id = ? AND meeting_id IS NOT NULL' : 'group_id = ?', params: [groupId] });
+  seeds.push(
+    { table: 'financial_transactions', where: `group_id = ? AND (
+      meeting_id IS NOT NULL OR id IN (
+        SELECT disbursement_transaction_id FROM loan_records WHERE group_id = ? AND meeting_id IS NOT NULL
+        UNION SELECT disbursed_transaction_id FROM loan_applications WHERE group_id = ? AND meeting_id IS NOT NULL AND disbursed_transaction_id IS NOT NULL
+      )
+    )
+      AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = financial_transactions.id)
+      AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = financial_transactions.id)
+      AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = financial_transactions.id)`, params: [groupId, groupId, groupId] },
+    { table: 'loan_interest_charges', where: `group_id = ? AND EXISTS (
+      SELECT 1 FROM loan_records lr WHERE lr.group_id = loan_interest_charges.group_id
+        AND lr.member_id = loan_interest_charges.member_id AND lr.meeting_id IS NOT NULL
+        AND loan_interest_charges.loan_month >= substr(lr.issue_date, 1, 7)
+        AND loan_interest_charges.loan_month <= substr(lr.due_date, 1, 7)
+    )`, params: [groupId] },
+    { table: 'manual_fund_entries', where: 'group_id = ? AND meeting_id IS NOT NULL', params: [groupId] },
+    { table: 'financial_collection_items', where: 'collection_id IN (SELECT id FROM financial_collections WHERE group_id = ?)', params: [groupId] },
+  );
+  let deleted = 0;
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    deleted = await permanentlyDeleteSeededRows(db, seeds);
+    // Remove any meeting-only snapshots/statement caches. Recreated naturally
+    // from live records by the normal app flows.
+    for (const table of ['member_statement_records', 'member_passbook_records']) {
+      const cols = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${table}")`);
+      const names = new Set(cols.map((c) => c.name));
+      if (names.has('group_id') && names.has('meeting_id')) {
+        await db.runAsync(`DELETE FROM "${table}" WHERE group_id = ? AND meeting_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = "${table}".transaction_id)`, groupId);
+      }
+    }
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+  } catch (error) {
+    try { await db.execAsync('ROLLBACK;'); } catch { /* preserve original error */ }
+    throw error;
+  }
+  return { deleted_rows: deleted, preserved_members: Number(members?.count || 0) };
+}
+
 export type HomeDashboardSummary = FinancialSummary & {
   loansOut: number;
   outstandingFines: number;
@@ -7053,185 +7262,6 @@ export async function clearOldMeetingTransactions(
 
     // Rebuild account balances from active transactions plus eligible opening
     // savings. getHomeDashboardSummary then reads the same canonical totals.
-    await recalculateFinancialAccountsForGroup(db, groupId);
-    await db.execAsync('COMMIT;');
-    return {
-      already_cleared: false,
-      transactions_reversed: transactionsReversed,
-      loans_cancelled: loansCancelled,
-    };
-  } catch (error) {
-    await db.execAsync('ROLLBACK;');
-    throw error;
-  }
-}
-
-
-export type ClearHistoricalMigrationAndOtherFundsResult = {
-  already_cleared: boolean;
-  transactions_reversed: number;
-  loans_cancelled: number;
-};
-
-/**
- * One-time, audit-preserving reset of this group's historical migration and
- * other fund records. Source rows remain available for audit; active financial
- * effects are reversed/soft-voided. Members, group details and setup rules are
- * deliberately untouched.
- */
-export async function clearHistoricalMigrationAndOtherFunds(
-  groupId: number,
-): Promise<ClearHistoricalMigrationAndOtherFundsResult> {
-  const db = await getDatabase();
-  const group = await db.getFirstAsync<{ id: number; historical_and_other_data_cleared_at: string | null; historical_and_other_data_clear_transactions: number }>(
-    `SELECT id, historical_and_other_data_cleared_at,
-            historical_and_other_data_clear_transactions
-     FROM groups WHERE id = ? LIMIT 1`,
-    groupId,
-  );
-  if (!group) throw new Error('Group not found.');
-  if (group.historical_and_other_data_cleared_at) {
-    return {
-      already_cleared: true,
-      transactions_reversed: Number(group.historical_and_other_data_clear_transactions) || 0,
-      loans_cancelled: 0,
-    };
-  }
-
-  const timestamp = now();
-  const reason = 'Historical migration and other fund records cleared by authorised group reset';
-  await db.execAsync('BEGIN TRANSACTION;');
-  try {
-    const raced = await db.getFirstAsync<{ historical_and_other_data_cleared_at: string | null; historical_and_other_data_clear_transactions: number }>(
-      `SELECT historical_and_other_data_cleared_at,
-              historical_and_other_data_clear_transactions
-       FROM groups WHERE id = ? LIMIT 1`,
-      groupId,
-    );
-    if (raced?.historical_and_other_data_cleared_at) {
-      await db.execAsync('COMMIT;');
-      return {
-        already_cleared: true,
-        transactions_reversed: Number(raced.historical_and_other_data_clear_transactions) || 0,
-        loans_cancelled: 0,
-      };
-    }
-
-    const txCount = await db.getFirstAsync<{ count: number }>(
-      'SELECT COUNT(*) AS count FROM financial_transactions WHERE group_id = ? AND reversed = 0',
-      groupId,
-    );
-    const loanCount = await db.getFirstAsync<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM loan_records WHERE group_id = ? AND status <> 'cancelled'",
-      groupId,
-    );
-
-    // Reverse every financial transaction for this group, including rows with
-    // meeting_id IS NULL. Do not delete transaction or receipt audit rows.
-    await db.runAsync(
-      `UPDATE financial_transactions
-       SET reversed = 1, reversal_reason = ?
-       WHERE group_id = ? AND reversed = 0`,
-      reason, groupId,
-    );
-
-    // Retain loans and their schedules, but make them inactive for calculations.
-    await db.runAsync(
-      `UPDATE loan_records SET status = 'cancelled', updated_at = ?
-       WHERE group_id = ? AND status <> 'cancelled'`,
-      timestamp, groupId,
-    );
-    await db.runAsync(
-      `UPDATE loan_repayment_schedule SET is_voided = 1, updated_at = ?
-       WHERE loan_id IN (SELECT id FROM loan_records WHERE group_id = ?)`,
-      timestamp, groupId,
-    );
-    await db.runAsync(
-      `UPDATE loan_interest_schedule_dates SET is_voided = 1
-       WHERE loan_id IN (SELECT id FROM loan_records WHERE group_id = ?)`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE loan_contract_interest_charges SET is_voided = 1 WHERE group_id = ?`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE meeting_loan_interest_charges SET is_voided = 1 WHERE group_id = ?`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE loan_interest_charges SET is_voided = 1 WHERE group_id = ?`,
-      groupId,
-    );
-
-    // Soft-void historical source records. Approval rows are retained and
-    // marked voided so they remain visible for audit without acting as active approvals.
-    await db.runAsync(
-      `UPDATE historical_migration_approvals SET is_voided = 1
-       WHERE group_id = ? AND COALESCE(is_voided, 0) = 0`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE historical_transaction_imports SET is_deleted = 1
-       WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE historical_extra_entries SET is_deleted = 1
-       WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE historical_member_loan_balances SET is_deleted = 1
-       WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0`,
-      groupId,
-    );
-    await db.runAsync(
-      `UPDATE historical_migration_drafts
-       SET status = 'rejected', updated_at = ?
-       WHERE group_id = ? AND status <> 'rejected'`,
-      timestamp, groupId,
-    );
-    await db.runAsync(
-      `UPDATE historical_migration_imports
-       SET status = 'rejected', updated_at = ?
-       WHERE group_id = ? AND status <> 'rejected'`,
-      timestamp, groupId,
-    );
-    await db.runAsync(
-      `UPDATE manual_fund_entries SET is_deleted = 1
-       WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0`,
-      groupId,
-    );
-
-    // Keep member passbook rows as an audit trail, but zero their financial
-    // effect so old imported/meeting amounts do not remain visible as balances.
-    await db.runAsync(
-      `UPDATE member_passbook_records
-       SET amount = 0, balance_after = 0,
-           description = 'VOIDED by authorised historical reset: ' || description
-       WHERE group_id = ? AND (amount <> 0 OR balance_after <> 0)`,
-      groupId,
-    );
-
-    // Zero onboarding opening balances without deleting member or audit rows.
-    await db.runAsync(
-      `UPDATE member_opening_balances
-       SET opening_shares = 0, opening_savings = 0, opening_loan_balance = 0, saved_at = ?
-       WHERE group_id = ?`,
-      timestamp, groupId,
-    );
-
-    const transactionsReversed = Number(txCount?.count) || 0;
-    const loansCancelled = Number(loanCount?.count) || 0;
-    await db.runAsync(
-      `UPDATE groups
-       SET historical_and_other_data_cleared_at = ?,
-           historical_and_other_data_clear_transactions = ?
-       WHERE id = ?`,
-      timestamp, transactionsReversed, groupId,
-    );
-
     await recalculateFinancialAccountsForGroup(db, groupId);
     await db.execAsync('COMMIT;');
     return {
@@ -14052,19 +14082,6 @@ export async function approveHistoricalMigrationImport(input: {
         'SELECT id FROM historical_migration_approvals WHERE draft_id = ? LIMIT 1', draft.id,
       );
       if (priorApproval) throw new Error(`Draft #${draft.id} has already been approved and cannot be posted again.`);
-      if (draft.member_id != null && ['savings','loan_issued','loan_repayment','previous_loan_balance','fine','insurance'].includes(draft.category)) {
-        const otherImportApproval = await db.getFirstAsync<{ id: number }>(
-          `SELECT a.id
-           FROM historical_migration_approvals a
-           JOIN historical_migration_drafts pd ON pd.id = a.draft_id
-           WHERE a.group_id = ? AND pd.member_id = ? AND pd.category = ? AND pd.import_id <> ? AND COALESCE(a.is_voided, 0) = 0 LIMIT 1`,
-          groupId, draft.member_id, draft.category, importId,
-        );
-        if (otherImportApproval) {
-          throw new Error(`Draft #${draft.id}: this member already has an approved ${String(draft.category).replace(/_/g, ' ')} record from an earlier import. Correct the existing record instead of importing it again.`);
-        }
-      }
-
       if (memberRequired.has(draft.category)) {
         if (!draft.member_id) throw new Error(`Draft #${draft.id} requires a member.`);
         const member = await db.getFirstAsync<{ id: number; member_number: string; full_name: string }>(
@@ -14244,11 +14261,10 @@ export type ConfirmAllHistoricalResult =
  * Rule: the active Chairperson with the correct PIN only (checked here, inside the
  * same call, so it cannot be bypassed from the screen).
  *
- * Same "latest intake only" rule as the review screen: for each member and
- * category only the newest import counts; older drafts are marked
- * 'rejected' (kept for audit, never posted). If a member/category was
- * already posted by an earlier confirmation, the call stops with a clear
- * message instead of double counting.
+ * Every approved import remains in the ledger. New imports are additive:
+ * records from earlier imports are never superseded or rejected merely
+ * because a later import contains the same member/category. Each draft is
+ * posted once, guarded by its approval status and approval audit row.
  */
 export async function confirmAllHistoricalRecords(input: {
   group_id: number;
@@ -14289,30 +14305,12 @@ export async function confirmAllHistoricalRecords(input: {
     groupId, ...importIds,
   );
 
-  const memberCategories = new Set(['savings', 'loan_issued', 'loan_repayment', 'previous_loan_balance', 'fine', 'insurance']);
-  const keyOf = (d: HistoricalMigrationDraft) => `${d.member_id ?? 0}|${d.category}`;
-
-  // Preserve the existing latest-import-wins rule.
-  const latest = new Map<string, number>();
-  for (const d of drafts) {
-    if (d.member_id != null && memberCategories.has(d.category)) {
-      latest.set(keyOf(d), Math.max(latest.get(keyOf(d)) ?? 0, Number(d.import_id)));
-    }
-  }
-  const superseded = drafts.filter(
-    (d) => d.member_id != null && memberCategories.has(d.category) && Number(d.import_id) < (latest.get(keyOf(d)) ?? 0),
-  );
-  const supersededIds = new Set(superseded.map((d) => Number(d.id)));
-  const toPost = drafts.filter((d) => !supersededIds.has(Number(d.id)));
-
+  // All pending drafts from every open import are eligible. Previously
+  // approved drafts are excluded by the query above, so confirming again is
+  // idempotent and cannot post an earlier record twice.
+  const toPost = drafts;
   const timestamp = now();
-  for (const d of superseded) {
-    await db.runAsync(
-      "UPDATE historical_migration_drafts SET status = 'rejected', validation_error = '', updated_at = ? WHERE id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
-      timestamp, d.id, groupId,
-    );
-  }
-  totals.superseded_skipped = superseded.length;
+  totals.superseded_skipped = 0;
 
   const memberNumbers = new Map<number, string>();
   for (const m of await db.getAllAsync<{ id: number; member_number: string }>(
@@ -14331,22 +14329,6 @@ export async function confirmAllHistoricalRecords(input: {
 
     for (const draft of mine) {
       try {
-        // A prior confirmation of the same member/category remains a conflict,
-        // but it now fails only this HASH record instead of blocking the batch.
-        if (draft.member_id != null && memberCategories.has(draft.category)) {
-          const prior = await db.getFirstAsync<{ id: number }>(
-            `SELECT a.id
-             FROM historical_migration_approvals a
-             JOIN historical_migration_drafts pd ON pd.id = a.draft_id
-             WHERE a.group_id = ? AND pd.member_id = ? AND pd.category = ?
-               AND pd.import_id <> ? LIMIT 1`,
-            groupId, draft.member_id, draft.category, importId,
-          );
-          if (prior) {
-            throw new Error(`This member already has an approved ${draft.category.replace(/_/g, ' ')} record from an earlier import. Correct the existing ledger record instead of importing it again.`);
-          }
-        }
-
         // The approval function expects the import to be awaiting verification.
         await db.runAsync(
           "UPDATE historical_migration_drafts SET status = 'awaiting_verification', validation_error = '', updated_at = ? WHERE id = ? AND import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
