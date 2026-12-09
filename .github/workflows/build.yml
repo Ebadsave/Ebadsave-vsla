@@ -197,6 +197,83 @@ jobs:
           set -euo pipefail
           npx expo prebuild --platform android --clean --non-interactive
 
+      - name: Enforce 32-bit-only Android ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PYCODE'
+          from pathlib import Path
+          import re
+
+          gradle_file = Path("android/app/build.gradle")
+          if not gradle_file.is_file():
+              raise SystemExit("ERROR: android/app/build.gradle was not generated.")
+
+          source = gradle_file.read_text()
+          match = re.search(r"\bdefaultConfig\s*\{", source)
+          if not match:
+              raise SystemExit("ERROR: Could not find defaultConfig block in app/build.gradle.")
+
+          opening = source.find("{", match.start())
+          depth = 0
+          quote = None
+          escaped = False
+          line_comment = False
+          block_comment = False
+          closing = None
+          i = opening
+          while i < len(source):
+              ch = source[i]
+              nxt = source[i + 1] if i + 1 < len(source) else ""
+              if line_comment:
+                  if ch == "\n": line_comment = False
+              elif block_comment:
+                  if ch == "*" and nxt == "/":
+                      block_comment = False
+                      i += 1
+              elif quote:
+                  if escaped: escaped = False
+                  elif ch == "\\": escaped = True
+                  elif ch == quote: quote = None
+              elif ch == "/" and nxt == "/":
+                  line_comment = True
+                  i += 1
+              elif ch == "/" and nxt == "*":
+                  block_comment = True
+                  i += 1
+              elif ch in ("'", '"'):
+                  quote = ch
+              elif ch == "{":
+                  depth += 1
+              elif ch == "}":
+                  depth -= 1
+                  if depth == 0:
+                      closing = i
+                      break
+              i += 1
+
+          if closing is None:
+              raise SystemExit("ERROR: defaultConfig block has unbalanced braces.")
+
+          block = source[opening + 1:closing]
+          # Replace any existing ABI filter block in defaultConfig, then set one ABI only.
+          block = re.sub(r"(?ms)^([ \t]*)ndk\s*\{[^{}]*\}\s*", "", block)
+          block = re.sub(r"(?m)^([ \t]*)abiFilters\b[^\n]*\n?", "", block)
+          block = block.rstrip() + '\n\n        ndk {\n            abiFilters "armeabi-v7a"\n        }\n    '
+          source = source[:opening + 1] + block + source[closing:]
+          gradle_file.write_text(source)
+
+          check = re.search(r"(?ms)defaultConfig\s*\{.*?ndk\s*\{\s*abiFilters\s+['\"]armeabi-v7a['\"]\s*\}.*?\n\s*\}", source)
+          if not check:
+              raise SystemExit("ERROR: Could not verify the 32-bit-only Gradle ABI filter.")
+
+          print("SUCCESS: android/app/build.gradle now filters native libraries to armeabi-v7a only.")
+          print("Gradle defaultConfig ABI filter:")
+          print("        ndk {")
+          print('            abiFilters "armeabi-v7a"')
+          print("        }")
+          PYCODE
+
       - name: Patch Expo modules AGAIN after prebuild
         shell: bash
         run: |
