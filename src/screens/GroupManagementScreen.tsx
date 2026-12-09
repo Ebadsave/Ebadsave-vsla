@@ -25,7 +25,7 @@ import {
   getGroupOnboardingLock,
   getMembersByGroupId,
   getOpenMeeting,
-  isMeetingRollCallComplete,
+  getHomeDashboardSummary,
   verifyHistoricalChairpersonPin,
   verifyMemberPasscode,
 } from '../database/database';
@@ -50,8 +50,8 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
   const [loading, setLoading] = useState(true);
   const [groupName, setGroupName] = useState('');
   const [groupNumber, setGroupNumber] = useState('');
-  const [openMeeting, setOpenMeeting] = useState<any | null>(null);
   const [memberCount, setMemberCount] = useState(0);
+  const [dashboardSummary, setDashboardSummary] = useState<Awaited<ReturnType<typeof getHomeDashboardSummary>> | null>(null);
   const [onboardingMode, setOnboardingMode] = useState<'new' | 'existing'>('new');
   const [onboardingLocked, setOnboardingLocked] = useState(false);
 
@@ -79,7 +79,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
       setOnboardingLocked(onboardingState.onboarding_locked);
       const members = await getMembersByGroupId(groupId);
       setMemberCount(Array.isArray(members) ? members.length : 0);
-      setOpenMeeting(await getOpenMeeting(groupId));
+      setDashboardSummary(await getHomeDashboardSummary(groupId));
     } catch (error) {
       console.error('Failed to load group management:', error);
       Alert.alert('Error', error instanceof Error ? error.message : 'Unable to load group management.');
@@ -92,28 +92,42 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
 
   const handleAddMembers = () => navigation.navigate('AddMembers', { groupId });
 
-  const handleNewMeeting = () => {
-    if (openMeeting) {
-      Alert.alert('Meeting Already Open', 'This group already has a meeting in progress. Use Current Meeting * to continue it.');
-      return;
-    }
-    navigation.navigate('NewMeeting', { groupId, executiveMemberId });
+  const openBackupRestore = () => navigation.navigate('CloudHome');
+
+  const openHistoricalMigration = () => {
+    navigation.navigate('HistoricalMigration', { groupId, executiveMemberId });
   };
 
-  const handleCurrentMeeting = async () => {
-    if (!openMeeting) return;
-    try {
-      const rollCallComplete = await isMeetingRollCallComplete(openMeeting.id);
-      if (!rollCallComplete) {
-        navigation.navigate('MeetingRollCall', { groupId, meetingId: openMeeting.id, executiveMemberId });
-        return;
-      }
-      navigation.navigate('FinancialTransactions', { groupId, meetingId: openMeeting.id });
-    } catch (error) {
-      console.error('Failed to resume meeting:', error);
-      Alert.alert('Unable to Continue Meeting', error instanceof Error ? error.message : 'The current meeting could not be opened.');
-    }
+  const openHistoricalReview = () => {
+    navigation.navigate('HistoricalMigrationReview', { groupId, executiveMemberId });
   };
+
+  const openShareOutPreview = () => {
+    navigation.navigate('ShareOutCalculation', { groupId, executiveMemberId });
+  };
+
+  const openMemberCollection = async () => {
+    if (!executiveMemberId) {
+      Alert.alert('Executive Required', 'Assign an active executive before opening Member Collection.');
+      return;
+    }
+    const meeting = await getOpenMeeting(groupId);
+    if (!meeting) {
+      Alert.alert('No Current Meeting', 'Start a meeting before collecting member savings.');
+      return;
+    }
+    navigation.navigate('Savings', { groupId, executiveMemberId, meetingId: meeting.id });
+  };
+
+  const openMiscellaneousTransactions = () => {
+    navigation.navigate('MiscellaneousTransactions', { groupId, executiveMemberId });
+  };
+
+  const formatMoney = (value: number | null | undefined) =>
+    `${dashboardSummary?.currency || 'UGX'} ${Number(value || 0).toLocaleString()}`;
+
+
+
 
   const closeClearSheet = () => {
     setClearSheetVisible(false);
@@ -241,18 +255,51 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           </Text>
         </View>
 
-        {openMeeting ? (
-          <TouchableOpacity style={styles.currentMeetingCard} onPress={handleCurrentMeeting} activeOpacity={0.85}>
-            <View style={styles.currentMeetingHeader}>
-              <Text style={styles.currentMeetingTitle}>Current Meeting *</Text>
-              <View style={styles.openBadge}><Text style={styles.openBadgeText}>OPEN</Text></View>
-            </View>
-            <Text style={styles.currentMeetingNumber}>Meeting #{openMeeting.meeting_number ?? openMeeting.id}</Text>
-            <Text style={styles.currentMeetingDate}>{openMeeting.meeting_date}</Text>
-            <Text style={styles.currentMeetingDescription}>Continue the current meeting, record transactions, or close the meeting.</Text>
-            <View style={styles.continueButton}><Text style={styles.continueButtonText}>Continue Meeting</Text></View>
-          </TouchableOpacity>
-        ) : null}
+
+
+        <View style={styles.statusCard}>
+          <Text style={styles.sectionHeading}>Database Status</Text>
+          {dashboardSummary ? (
+            <>
+              <Text style={styles.statusLine}>Total Savings: {formatMoney(dashboardSummary.savings)}</Text>
+              <Text style={styles.statusLine}>Loan Fund (Cash in Box): {dashboardSummary.loanFundPending ? 'PENDING' : formatMoney(dashboardSummary.loanFund)}</Text>
+              <Text style={styles.statusLine}>Loans Out: {formatMoney(dashboardSummary.loansOut)}</Text>
+              <Text style={styles.statusLine}>Fund Balance: {dashboardSummary.loanFundPending ? 'PENDING' : formatMoney(dashboardSummary.fundBalance)}</Text>
+              <Text style={styles.statusLine}>Insurance: {formatMoney(dashboardSummary.insuranceFund)}</Text>
+              <Text style={styles.statusLine}>Fines: {formatMoney(dashboardSummary.fines)}</Text>
+              <Text style={styles.statusLine}>Active Members: {dashboardSummary.members}</Text>
+              <Text style={styles.statusNote}>
+                {dashboardSummary.historicalPending
+                  ? 'Historical records are awaiting confirmation and are not included in Home totals.'
+                  : 'Totals are loaded from this group’s local database.'}
+              </Text>
+            </>
+          ) : (
+            <Text style={styles.statusLine}>Database totals are not available yet.</Text>
+          )}
+        </View>
+
+        <Text style={styles.sectionHeading}>Group Management</Text>
+
+        <TouchableOpacity
+          style={styles.clearOldDataButton}
+          onPress={() => { setClearStep('choose'); setClearSheetVisible(true); }}
+          activeOpacity={0.85}
+        >
+          <Text style={styles.clearOldDataTitle}>Clear Old Data</Text>
+          <Text style={styles.clearOldDataDescription}>
+            Choose which old records to clear. Chairperson and Secretary/Treasurer PINs are both required.
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.menuButton} onPress={openBackupRestore} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>↻</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Backup and Restore</Text>
+            <Text style={styles.menuDescription}>Open the group backup and restore tools.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
 
         <TouchableOpacity style={styles.menuButton} onPress={handleAddMembers} activeOpacity={0.85}>
           <View style={styles.iconCircle}><Text style={styles.iconText}>+</Text></View>
@@ -263,27 +310,50 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={[styles.menuButton, openMeeting && styles.disabledMenuButton]} onPress={handleNewMeeting} activeOpacity={0.85}>
-          <View style={styles.iconCircle}><Text style={styles.iconText}>+</Text></View>
+        <TouchableOpacity style={styles.menuButton} onPress={openHistoricalMigration} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>H</Text></View>
           <View style={styles.menuTextArea}>
-            <Text style={styles.menuTitle}>New Meeting</Text>
-            <Text style={styles.menuDescription}>Review the previous meeting before starting a new one.</Text>
+            <Text style={styles.menuTitle}>Historical Ledger Migration</Text>
+            <Text style={styles.menuDescription}>Enter opening balances and old passbook records.</Text>
           </View>
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.clearOldDataButton} onPress={() => { setClearStep('choose'); setClearSheetVisible(true); }} activeOpacity={0.85}>
-          <Text style={styles.clearOldDataTitle}>Clear Old Data</Text>
-          <Text style={styles.clearOldDataDescription}>Choose which old financial records to clear. Two authorised PINs are required.</Text>
+        <TouchableOpacity style={styles.menuButton} onPress={openHistoricalReview} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>R</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Review Historical Records</Text>
+            <Text style={styles.menuDescription}>Review saved historical records for this group.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
 
-        <View style={styles.rulesCard}>
-          <Text style={styles.rulesTitle}>Meeting Rules</Text>
-          <Text style={styles.rule}>• Only one meeting can be open at a time.</Text>
-          <Text style={styles.rule}>• An open meeting can be paused and continued later.</Text>
-          <Text style={styles.rule}>• The previous meeting must be approved before a new meeting starts.</Text>
-          <Text style={styles.rule}>• Once a new meeting starts, the previous meeting is locked.</Text>
-        </View>
+        <TouchableOpacity style={styles.menuButton} onPress={openShareOutPreview} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>%</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Share-out Calculation Preview</Text>
+            <Text style={styles.menuDescription}>Preview member share-out calculations.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.menuButton} onPress={() => void openMemberCollection()} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>$</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Member Collection</Text>
+            <Text style={styles.menuDescription}>Open member savings collection for the current meeting.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.menuButton} onPress={openMiscellaneousTransactions} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>…</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Miscellaneous Transactions</Text>
+            <Text style={styles.menuDescription}>Record miscellaneous income and expenditure.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
 
         <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()} activeOpacity={0.8}>
           <Text style={styles.backButtonText}>Back</Text>
@@ -304,7 +374,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
                     <Text style={styles.optionDescription}>Reverse old meeting transactions only. Historical Migration records are kept.</Text>
                   </TouchableOpacity>
                   <TouchableOpacity style={styles.optionButtonDanger} onPress={() => chooseClearOption('historical')}>
-                    <Text style={styles.optionTitle}>Clear Historical Migration &amp; Other Records to Zero</Text>
+                    <Text style={styles.optionTitle}>Clear Historical Migration Data</Text>
                     <Text style={styles.optionDescription}>Reverse all group financial transactions, clear historical and other fund effects, and zero opening balances. Members and setup rules remain.</Text>
                   </TouchableOpacity>
                   <TouchableOpacity style={styles.cancelButton} onPress={closeClearSheet}><Text style={styles.cancelButtonText}>Cancel</Text></TouchableOpacity>
@@ -313,7 +383,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
                 <>
                   <Text style={styles.sheetTitle}>Verify Both PINs</Text>
                   <Text style={styles.sheetDescription}>
-                    {clearOption === 'meetings' ? 'Clear Old Meeting Data' : 'Clear Historical Migration & Other Records to Zero'}
+                    {clearOption === 'meetings' ? 'Clear Old Meeting Data' : 'Clear Historical Migration Data'}
                   </Text>
                   <Text style={styles.approverLabel}>Chairperson: {chairperson?.full_name || 'Not assigned'}</Text>
                   <View style={styles.pinRow}>
@@ -350,6 +420,10 @@ const styles = StyleSheet.create({
   groupName: { marginTop: 5, color: '#ffffff', fontSize: 16, fontWeight: '600' },
   groupNumber: { marginTop: 3, color: '#dcfce7', fontSize: 13, fontWeight: '700' },
   content: { padding: 18, paddingBottom: 30 },
+  sectionHeading: { color: '#111827', fontSize: 18, fontWeight: '800', marginTop: 12, marginBottom: 10 },
+  statusCard: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 12, padding: 15, marginBottom: 18, backgroundColor: '#f9fafb' },
+  statusLine: { color: '#374151', fontSize: 13, lineHeight: 21 },
+  statusNote: { color: '#166534', fontSize: 12, lineHeight: 18, marginTop: 8 },
   infoCard: { borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 12, padding: 15, marginBottom: 14, backgroundColor: '#ffffff' },
   infoLabel: { color: '#6b7280', fontSize: 13 },
   infoValue: { marginTop: 4, color: '#111827', fontSize: 24, fontWeight: '800' },

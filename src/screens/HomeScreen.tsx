@@ -1,6 +1,4 @@
 import React, { useCallback, useState } from 'react';
-import * as FileSystem from 'expo-file-system/legacy';
-import * as Sharing from 'expo-sharing';
 import {
   Alert,
   Modal,
@@ -16,8 +14,6 @@ import { useFocusEffect } from '@react-navigation/native';
 
 import {
   getAllGroups,
-  clearOldMeetingTransactions,
-  getAppDatabase,
   getHomeDashboardSummary,
   getLastConcludedMeeting,
   getMembersByGroupId,
@@ -106,7 +102,6 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const [lastMeetingNumber, setLastMeetingNumber] = useState<number | null>(null);
   const [currentMeetingNumber, setCurrentMeetingNumber] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
-  const [exportingDatabase, setExportingDatabase] = useState(false);
 
   const loadHome = useCallback(async (preferredGroupId?: number) => {
     try {
@@ -260,6 +255,14 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     return true;
   };
 
+  const openGroupManagement = () => {
+    if (!requireGroup()) return;
+    navigation.navigate('GroupManagement', {
+      groupId: activeGroup!.id,
+      executiveMemberId: executiveMemberId ?? 0,
+    });
+  };
+
   const requireExecutive = () => {
     if (!requireGroup()) return false;
 
@@ -274,13 +277,6 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     return true;
   };
 
-  const openAddMembers = () => {
-    if (!requireGroup()) return;
-
-    navigation.navigate('AddMembers', {
-      groupId: activeGroup!.id,
-    });
-  };
 
   const currentMeeting = async () => {
     if (!requireExecutive()) return;
@@ -380,103 +376,8 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     });
   };
 
-  const openBackupRestore = () => {
-    navigation.navigate('CloudHome');
-  };
 
-  const confirmClearOldMeetingData = () => {
-    if (!activeGroup) {
-      Alert.alert('No group selected', 'Select an active group first.');
-      return;
-    }
 
-    const groupId = activeGroup.id;
-
-    Alert.alert(
-      'Clear Old Meeting Data?',
-      'This will reverse old meeting financial transactions and cancel old loan records, repayment schedules and interest charges. The original rows will remain for audit. Members, Historical Migration records, opening balances, setup rules and passbook history will NOT be deleted. This action can only be run once for this group; new meetings recorded afterward will be kept.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Clear Old Meeting Data',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const result = await clearOldMeetingTransactions(groupId);
-              await loadHome(groupId);
-              if (result.already_cleared) {
-                Alert.alert(
-                  'Already cleared',
-                  'Old meeting data was already cleared for this group. New meeting records have not been changed.',
-                );
-                return;
-              }
-              Alert.alert(
-                'Old Meeting Data Cleared',
-                `${result.transactions_reversed} financial transaction(s) reversed and ${result.loans_cancelled} old loan record(s) cancelled. Original records remain available for audit.`,
-              );
-            } catch (error) {
-              Alert.alert(
-                'Clear failed',
-                error instanceof Error ? error.message : 'Unable to clear old meeting data.',
-              );
-            }
-          },
-        },
-      ],
-    );
-  };
-
-  const exportDatabaseForAudit = async () => {
-    if (exportingDatabase) return;
-
-    try {
-      setExportingDatabase(true);
-
-      const available = await Sharing.isAvailableAsync();
-      if (!available) {
-        Alert.alert(
-          'Sharing unavailable',
-          'File sharing is not available on this device.',
-        );
-        return;
-      }
-
-      // Use the app's existing initialized SQLite connection. Checkpoint WAL
-      // first so committed transactions are included in the shared DB file.
-      const db = await getAppDatabase();
-      await db.execAsync('PRAGMA wal_checkpoint(FULL);');
-
-      const sourcePath = db.databasePath;
-      if (!sourcePath) {
-        throw new Error('SQLite did not provide the active database file path.');
-      }
-
-      const cacheDirectory = FileSystem.cacheDirectory;
-      if (!cacheDirectory) {
-        throw new Error('The temporary file directory is unavailable.');
-      }
-
-      const exportUri = `${cacheDirectory}ebadsave_vsla_audit_${Date.now()}.db`;
-      await FileSystem.copyAsync({ from: sourcePath, to: exportUri });
-
-      await Sharing.shareAsync(exportUri, {
-        mimeType: 'application/x-sqlite3',
-        dialogTitle: 'Export Database for Audit',
-        UTI: 'public.database',
-      });
-    } catch (error) {
-      console.error('Database audit export failed:', error);
-      Alert.alert(
-        'Database export failed',
-        error instanceof Error
-          ? error.message
-          : 'Unable to export the SQLite database. Please try again.',
-      );
-    } finally {
-      setExportingDatabase(false);
-    }
-  };
 
 
   // Home shows CONFIRMED old-book totals only. Until every record is confirmed: PENDING.
@@ -516,7 +417,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       title: 'Members',
       value: String(dashboard.members),
       icon: 'M',
-      action: openAddMembers,
+      action: openGroupManagement,
     },
     {
       title: 'Fund Balance',
@@ -623,53 +524,6 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
           </TouchableOpacity>
         </View>
 
-        <View style={styles.backupButtonsRow}>
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel="Open Cloudflare backup and restore"
-            style={[
-              styles.backupProviderButton,
-              styles.cloudflareButton,
-            ]}
-            onPress={openBackupRestore}
-            activeOpacity={0.85}
-          >
-            <Text
-              style={[
-                styles.backupProviderTitle,
-                styles.cloudflareButtonTitle,
-              ]}
-            >
-              Cloudflare Backup & Restore
-            </Text>
-
-            <Text
-              style={[
-                styles.backupProviderSubtitle,
-                styles.cloudflareButtonTitle,
-              ]}
-            >
-              Secure group cloud backup
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel="Export database for audit"
-            style={[styles.backupProviderButton, styles.auditExportButton]}
-            onPress={exportDatabaseForAudit}
-            disabled={exportingDatabase}
-            activeOpacity={0.85}
-          >
-            <Text style={[styles.backupProviderTitle, styles.auditExportTitle]}>
-              {exportingDatabase ? 'Preparing Database…' : 'Export Database for Audit'}
-            </Text>
-            <Text style={[styles.backupProviderSubtitle, styles.auditExportTitle]}>
-              Share SQLite file to WhatsApp, Email or Drive
-            </Text>
-          </TouchableOpacity>
-        </View>
-
         <View style={styles.cardsGrid}>
           {cards.map((card) => (
             <TouchableOpacity
@@ -754,160 +608,16 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
           )}
         </View>
 
-        <View style={styles.activityContainer}>
-          <Text style={styles.sectionTitle}>Database Status</Text>
-
-          <View style={styles.statusBox}>
-            <Text style={styles.statusText}>
-              {loading
-                ? 'Updating database totals…'
-                : 'Home totals are linked to the database.'}
-            </Text>
-
-            {dashboard.fundBreakdown ? (
-              <>
-                <Text style={styles.statusText}>
-                  Cash in Box (Loan Fund): {dashboard.loanFundPending
-                    ? 'PENDING (waiting for the box count at the first meeting)'
-                    : money(dashboard.currency, dashboard.loanFund)}
-                </Text>
-                <Text style={styles.statusText}>
-                  + Current Loan: {shown(dashboard.fundBreakdown.currentLoan)}
-                </Text>
-                <Text style={styles.statusText}>
-                  + External Loan: {money(dashboard.currency, dashboard.fundBreakdown.externalLoan)}
-                </Text>
-                <Text style={styles.statusText}>
-                  + Income: {money(dashboard.currency, dashboard.fundBreakdown.income)}
-                </Text>
-                <Text style={styles.statusText}>
-                  + Fines: {shown(dashboard.fundBreakdown.finesFund)}
-                </Text>
-                <Text style={styles.statusText}>
-                  - Expenditure: {money(dashboard.currency, dashboard.fundBreakdown.expenditure)}
-                </Text>
-                <Text style={styles.statusText}>
-                  = Fund Balance: {dashboard.loanFundPending
-                    ? PENDING_LABEL
-                    : money(dashboard.currency, dashboard.fundBalance)}
-                </Text>
-                <Text style={styles.statusText}>
-                  Insurance Fund (separate, not in Fund Balance): {shown(dashboard.fundBreakdown.insuranceFund)}
-                </Text>
-                <TouchableOpacity onPress={() => navigateWithGroup('ManualFundEntries')}>
-                  <Text style={[styles.statusText, { color: '#166534', fontWeight: '700' }]}>
-                    Enter Other Funds Manually ›
-                  </Text>
-                </TouchableOpacity>
-              </>
-            ) : (
-              <Text style={styles.statusText}>
-                Loan fund: {money(dashboard.currency, dashboard.loanFund)}
-              </Text>
-            )}
-
-            <Text style={styles.statusText}>
-              Insurance: {shown(dashboard.insuranceFund)}
-            </Text>
-
-            <Text style={styles.statusText}>
-              Fines: {shown(dashboard.fines)}
-            </Text>
-
-            {pending ? (
-              <Text style={[styles.statusText, { color: '#b45309' }]}>
-                No old-book record is confirmed yet. Open Historical Ledger
-                Migration &gt; Check All Records and confirm them with the Chairperson PIN.
-              </Text>
-            ) : null}
-
-            {!pending && dashboard.historical && dashboard.historical.postedRecords > 0 ? (
-              <Text style={[styles.statusText, { color: '#b45309' }]}>
-                {dashboard.historical.postedRecords} typed-in entries are not confirmed yet and
-                are not counted above. Confirm them in Check All Records.
-              </Text>
-            ) : null}
-
-            {dashboard.historical && dashboard.historical.orphanEntries > 0 ? (
-              <Text style={[styles.statusText, { color: '#b91c1c' }]}>
-                {dashboard.historical.orphanEntries} entries in Historical Records are outside Check
-                All Records and are not counted. Open Historical Records &gt; Make books match Check
-                All Records.
-              </Text>
-            ) : null}
-
-            {dashboard.baselineMode ? (
-              <Text style={[styles.statusText, { color: '#94a3b8', fontSize: 10 }]}>
-                Source: SQLite historical_migration_drafts, Latest CONFIRMED Intake Only,
-                Members counted: {dashboard.members}
-              </Text>
-            ) : null}
-          </View>
-        </View>
-
-        <View style={styles.navigationSection}>
-          <Text style={styles.sectionTitle}>Group Management</Text>
-
-          <TouchableOpacity
-            style={[styles.actionButton, { backgroundColor: '#b91c1c' }]}
-            onPress={confirmClearOldMeetingData}
-            activeOpacity={0.85}
-          >
-            <Text style={styles.actionButtonText}>Clear Old Meeting Data</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={openAddMembers}
-          >
-            <Text style={styles.actionButtonText}>Add Members</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => navigateWithGroup('HistoricalMigration')}
-          >
-            <Text style={styles.actionButtonText}>
-              Historical Ledger Migration
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => navigateWithGroup('HistoricalRecords')}
-          >
-            <Text style={styles.actionButtonText}>
-              Review Historical Records
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => navigateWithGroup('ShareOutCalculation')}
-          >
-            <Text style={styles.actionButtonText}>
-              Share-out Calculation Preview
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => navigateWithGroup('MemberCollection')}
-          >
-            <Text style={styles.actionButtonText}>
-              Member Collection
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => navigateWithGroup('MiscellaneousTransactions')}
-          >
-            <Text style={styles.actionButtonText}>
-              Miscellaneous Transactions (Expenditure & Income)
-            </Text>
-          </TouchableOpacity>
-        </View>
+        <TouchableOpacity
+          style={styles.groupManagementButton}
+          onPress={openGroupManagement}
+          activeOpacity={0.85}
+        >
+          <Text style={styles.groupManagementButtonTitle}>Group Management</Text>
+          <Text style={styles.groupManagementButtonSubtitle}>
+            Manage members, historical records, backup, and group data
+          </Text>
+        </TouchableOpacity>
       </ScrollView>
 
       <Modal
@@ -1317,5 +1027,25 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
     textAlign: 'center',
+  },
+  groupManagementButton: {
+    marginTop: 18,
+    borderRadius: 12,
+    paddingVertical: 16,
+    paddingHorizontal: 16,
+    backgroundColor: '#166534',
+  },
+  groupManagementButtonTitle: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  groupManagementButtonSubtitle: {
+    color: '#dcfce7',
+    fontSize: 12,
+    lineHeight: 18,
+    textAlign: 'center',
+    marginTop: 5,
   },
 });
