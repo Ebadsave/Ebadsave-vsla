@@ -19,19 +19,17 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../../App';
 
 import {
-  clearHistoricalMigrationAndOtherFunds,
-  clearOldMeetingTransactions,
+  deleteHistoricalRecordsPermanently,
+  deleteMeetingRecordsPermanently,
   getGroupById,
   getGroupOnboardingLock,
   getMembersByGroupId,
   getOpenMeeting,
   getHomeDashboardSummary,
   verifyHistoricalChairpersonPin,
-  verifyMemberPasscode,
 } from '../database/database';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'GroupManagement'>;
-type ClearOption = 'meetings' | 'historical';
 type MemberForApproval = {
   id: number;
   full_name: string;
@@ -55,16 +53,12 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
   const [onboardingMode, setOnboardingMode] = useState<'new' | 'existing'>('new');
   const [onboardingLocked, setOnboardingLocked] = useState(false);
 
-  const [clearSheetVisible, setClearSheetVisible] = useState(false);
-  const [clearStep, setClearStep] = useState<'choose' | 'verify'>('choose');
-  const [clearOption, setClearOption] = useState<ClearOption | null>(null);
+  const [deleteSheetVisible, setDeleteSheetVisible] = useState(false);
+  const [deleteAction, setDeleteAction] = useState<'historical' | 'meetings'>('historical');
   const [chairperson, setChairperson] = useState<MemberForApproval | null>(null);
-  const [executiveApprover, setExecutiveApprover] = useState<MemberForApproval | null>(null);
   const [chairpersonPin, setChairpersonPin] = useState('');
-  const [executivePin, setExecutivePin] = useState('');
   const [showChairpersonPin, setShowChairpersonPin] = useState(false);
-  const [showExecutivePin, setShowExecutivePin] = useState(false);
-  const [clearing, setClearing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const loadManagementState = useCallback(async () => {
     try {
@@ -129,86 +123,76 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
 
 
 
-  const closeClearSheet = () => {
-    setClearSheetVisible(false);
-    setClearStep('choose');
-    setClearOption(null);
+  const closeDeleteSheet = () => {
+    setDeleteSheetVisible(false);
+    setChairperson(null);
     setChairpersonPin('');
-    setExecutivePin('');
     setShowChairpersonPin(false);
-    setShowExecutivePin(false);
   };
 
-  const chooseClearOption = async (option: ClearOption) => {
+  const openDeleteSheet = async (action: 'historical' | 'meetings') => {
     try {
       const members = await getMembersByGroupId(groupId);
       const chair = members.find((member) => {
         const roles = memberRoles(member);
         return roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
       });
-      const secretaryOrTreasurer = members.find((member) => {
-        const roles = memberRoles(member);
-        return member.id !== chair?.id && roles.includes('secretary');
-      }) || members.find((member) =>
-        member.id !== chair?.id && memberRoles(member).includes('treasurer'),
-      );
-
       if (!chair) {
-        Alert.alert('Chairperson Required', 'No active Chairperson is assigned to this group. No data was cleared.');
+        Alert.alert('Chairperson Required', 'Assign an active Chairperson before deleting old financial data. Nothing was deleted.');
         return;
       }
-      if (!secretaryOrTreasurer) {
-        Alert.alert('Secretary or Treasurer Required', 'No active Secretary or Treasurer is assigned to this group. No data was cleared.');
-        return;
-      }
+      setDeleteAction(action);
       setChairperson({ id: chair.id, full_name: chair.full_name, role: chair.role, assigned_roles: chair.assigned_roles });
-      setExecutiveApprover({ id: secretaryOrTreasurer.id, full_name: secretaryOrTreasurer.full_name, role: secretaryOrTreasurer.role, assigned_roles: secretaryOrTreasurer.assigned_roles });
-      setClearOption(option);
       setChairpersonPin('');
-      setExecutivePin('');
-      setClearStep('verify');
+      setDeleteSheetVisible(true);
     } catch (error) {
-      Alert.alert('Unable to Continue', error instanceof Error ? error.message : 'Could not load the group approvers.');
+      Alert.alert('Unable to Continue', error instanceof Error ? error.message : 'Could not load the Chairperson.');
     }
   };
 
-  const verifyAndClear = async () => {
-    if (!clearOption || !chairperson || !executiveApprover) return;
-    if (!chairpersonPin.trim() || !executivePin.trim()) {
-      Alert.alert('Both PINs Required', 'Enter the Chairperson PIN and the Secretary or Treasurer PIN.');
+  const verifyAndDelete = async () => {
+    if (!chairperson) return;
+    if (!chairpersonPin.trim()) {
+      Alert.alert('PIN Required', 'Enter the Chairperson PIN to permanently delete the selected records.');
       return;
     }
-    setClearing(true);
+    Alert.alert(
+      deleteAction === 'historical' ? 'Permanently Delete Historical Records?' : 'Permanently Delete Meeting Records?',
+      deleteAction === 'historical'
+        ? 'This removes old posted historical transactions and their Home/ledger balances. Historical imports and drafts stay in the approval pipeline. Previously approved drafts are returned to awaiting verification so the Chairperson and Secretary or Treasurer can approve and post them again. This cannot be undone.'
+        : 'This permanently removes meeting records, meeting transactions, meeting loans and their Home/ledger balances. Historical imports and approval-pipeline records are preserved. This cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'DELETE PERMANENTLY', style: 'destructive', onPress: () => { void performDelete(); } },
+      ],
+    );
+  };
+
+  const performDelete = async () => {
+    if (!chairperson) return;
+    setDeleting(true);
     try {
-      const chairResult = await verifyHistoricalChairpersonPin(groupId, chairperson.id, chairpersonPin.trim());
-      const executiveResult = await verifyMemberPasscode(executiveApprover.id, groupId, executivePin.trim(), { requirePhone: false });
-      if (!chairResult.success || !executiveResult.success) {
-        Alert.alert('Verification Failed', 'One PIN is wrong, not cleared.');
+      const verification = await verifyHistoricalChairpersonPin(groupId, chairperson.id, chairpersonPin.trim());
+      if (!verification.success) {
+        Alert.alert('Verification Failed', 'The Chairperson PIN is incorrect or the Chairperson is not authorised. Nothing was deleted.');
         return;
       }
-
-      if (clearOption === 'meetings') {
-        const result = await clearOldMeetingTransactions(groupId);
-        if (result.already_cleared) {
-          Alert.alert('Already Cleared', 'Old meeting data has already been cleared once for this group.');
-        } else {
-          Alert.alert('Clear Completed', `${result.transactions_reversed} meeting transactions reversed and ${result.loans_cancelled} loans cancelled. Audit records were retained.`);
-        }
-      } else {
-        const result = await clearHistoricalMigrationAndOtherFunds(groupId);
-        if (result.already_cleared) {
-          Alert.alert('Already Cleared', 'Historical migration and other fund records have already been cleared once for this group.');
-        } else {
-          Alert.alert('Clear Completed', `${result.transactions_reversed} financial transactions reversed and ${result.loans_cancelled} loans cancelled. Members, group details and setup rules were kept.`);
-        }
-      }
-      closeClearSheet();
+      const result = deleteAction === 'historical'
+        ? await deleteHistoricalRecordsPermanently(groupId)
+        : await deleteMeetingRecordsPermanently(groupId);
+      closeDeleteSheet();
       await loadManagementState();
+      Alert.alert(
+        'Deletion Complete',
+        deleteAction === 'historical'
+          ? `Historical postings deleted. ${result.reset_historical_drafts || 0} approved records returned to the approval pipeline. Home totals have been refreshed.`
+          : 'Meeting records and their posted balances have been permanently deleted. Historical approval-pipeline records remain. Home totals have been refreshed.',
+      );
     } catch (error) {
-      console.error('Group data clear failed:', error);
-      Alert.alert('Clear Failed', error instanceof Error ? error.message : 'The records were not cleared.');
+      console.error('Permanent old-data deletion failed:', error);
+      Alert.alert('Delete Failed', error instanceof Error ? error.message : 'The database could not complete the deletion. No partial deletion was committed.');
     } finally {
-      setClearing(false);
+      setDeleting(false);
     }
   };
 
@@ -282,13 +266,24 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
         <Text style={styles.sectionHeading}>Group Management</Text>
 
         <TouchableOpacity
-          style={styles.clearOldDataButton}
-          onPress={() => { setClearStep('choose'); setClearSheetVisible(true); }}
+          style={styles.deleteOldDataButton}
+          onPress={() => { void openDeleteSheet('historical'); }}
           activeOpacity={0.85}
         >
-          <Text style={styles.clearOldDataTitle}>Clear Old Data</Text>
-          <Text style={styles.clearOldDataDescription}>
-            Choose which old records to clear. Chairperson and Secretary/Treasurer PINs are both required.
+          <Text style={styles.deleteOldDataTitle}>DELETE HISTORICAL RECORDS</Text>
+          <Text style={styles.deleteOldDataDescription}>
+            Remove old posted historical data and Home totals. Keep all historical imports and drafts in the approval pipeline so they can be approved and posted again. Chairperson PIN required.
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.deleteOldDataButton, styles.deleteMeetingDataButton]}
+          onPress={() => { void openDeleteSheet('meetings'); }}
+          activeOpacity={0.85}
+        >
+          <Text style={styles.deleteOldDataTitle}>DELETE MEETING RECORDS</Text>
+          <Text style={styles.deleteOldDataDescription}>
+            Remove meeting transactions, meeting loans and their Home totals. Historical imports and approval-pipeline records remain. Chairperson PIN required.
           </Text>
         </TouchableOpacity>
 
@@ -360,48 +355,40 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
         </TouchableOpacity>
       </ScrollView>
 
-      <Modal visible={clearSheetVisible} transparent animationType="slide" onRequestClose={closeClearSheet}>
+      <Modal visible={deleteSheetVisible} transparent animationType="slide" onRequestClose={closeDeleteSheet}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
           <View style={styles.clearSheet}>
             <View style={styles.sheetHandle} />
             <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetContent}>
-              {clearStep === 'choose' ? (
-                <>
-                  <Text style={styles.sheetTitle}>Clear Old Data</Text>
-                  <Text style={styles.sheetDescription}>Choose one action. Nothing will be cleared until both authorised PINs are verified.</Text>
-                  <TouchableOpacity style={styles.optionButton} onPress={() => chooseClearOption('meetings')}>
-                    <Text style={styles.optionTitle}>Clear Old Meeting Data</Text>
-                    <Text style={styles.optionDescription}>Reverse old meeting transactions only. Historical Migration records are kept.</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.optionButtonDanger} onPress={() => chooseClearOption('historical')}>
-                    <Text style={styles.optionTitle}>Clear Historical Migration Data</Text>
-                    <Text style={styles.optionDescription}>Reverse all group financial transactions, clear historical and other fund effects, and zero opening balances. Members and setup rules remain.</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.cancelButton} onPress={closeClearSheet}><Text style={styles.cancelButtonText}>Cancel</Text></TouchableOpacity>
-                </>
-              ) : (
-                <>
-                  <Text style={styles.sheetTitle}>Verify Both PINs</Text>
-                  <Text style={styles.sheetDescription}>
-                    {clearOption === 'meetings' ? 'Clear Old Meeting Data' : 'Clear Historical Migration Data'}
-                  </Text>
-                  <Text style={styles.approverLabel}>Chairperson: {chairperson?.full_name || 'Not assigned'}</Text>
-                  <View style={styles.pinRow}>
-                    <TextInput style={styles.pinInput} value={chairpersonPin} onChangeText={setChairpersonPin} placeholder="Chairperson PIN" keyboardType="number-pad" secureTextEntry={!showChairpersonPin} maxLength={12} />
-                    <TouchableOpacity style={styles.eyeButton} onPress={() => setShowChairpersonPin((value) => !value)}><Text style={styles.eyeText}>{showChairpersonPin ? 'Hide' : 'Show'}</Text></TouchableOpacity>
-                  </View>
-                  <Text style={styles.approverLabel}>{(executiveApprover ? memberRoles(executiveApprover).includes('treasurer') : false) ? 'Treasurer' : 'Secretary'}: {executiveApprover?.full_name || 'Not assigned'}</Text>
-                  <View style={styles.pinRow}>
-                    <TextInput style={styles.pinInput} value={executivePin} onChangeText={setExecutivePin} placeholder="Secretary / Treasurer PIN" keyboardType="number-pad" secureTextEntry={!showExecutivePin} maxLength={12} />
-                    <TouchableOpacity style={styles.eyeButton} onPress={() => setShowExecutivePin((value) => !value)}><Text style={styles.eyeText}>{showExecutivePin ? 'Hide' : 'Show'}</Text></TouchableOpacity>
-                  </View>
-                  <Text style={styles.warningText}>If either PIN is incorrect, no records will be cleared.</Text>
-                  <TouchableOpacity style={[styles.verifyButton, clearing && styles.disabledVerifyButton]} onPress={verifyAndClear} disabled={clearing}>
-                    {clearing ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.verifyButtonText}>VERIFY &amp; CLEAR</Text>}
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.cancelButton} onPress={() => { setClearStep('choose'); setChairpersonPin(''); setExecutivePin(''); }} disabled={clearing}><Text style={styles.cancelButtonText}>Back to Options</Text></TouchableOpacity>
-                </>
-              )}
+              <Text style={styles.sheetTitle}>{deleteAction === 'historical' ? 'Delete Historical Records' : 'Delete Meeting Records'}</Text>
+              <Text style={styles.sheetDescription}>
+                {deleteAction === 'historical'
+                  ? 'Permanently delete old historical postings and the duplicate records blocking re-approval. Historical imports and drafts remain. Approved drafts return to awaiting verification so the Chairperson and Secretary or Treasurer can approve and post them again.'
+                  : 'Permanently delete meeting transactions, meetings, loans and their related Home/ledger balances. Historical imports, drafts and their approval pipeline are not deleted.'}
+                {' '}The group, member names/numbers, roles, PIN credentials and setup rules remain. This cannot be undone.
+              </Text>
+              <Text style={styles.approverLabel}>Chairperson: {chairperson?.full_name || 'Not assigned'}</Text>
+              <View style={styles.pinRow}>
+                <TextInput
+                  style={styles.pinInput}
+                  value={chairpersonPin}
+                  onChangeText={setChairpersonPin}
+                  placeholder="Chairperson PIN"
+                  keyboardType="number-pad"
+                  secureTextEntry={!showChairpersonPin}
+                  maxLength={12}
+                />
+                <TouchableOpacity style={styles.eyeButton} onPress={() => setShowChairpersonPin((value) => !value)}>
+                  <Text style={styles.eyeText}>{showChairpersonPin ? 'Hide' : 'Show'}</Text>
+                </TouchableOpacity>
+              </View>
+              <Text style={styles.warningText}>This cannot be undone. Only the Chairperson's correct PIN can authorise deletion.</Text>
+              <TouchableOpacity style={[styles.permanentDeleteButton, deleting && styles.disabledVerifyButton]} onPress={verifyAndDelete} disabled={deleting}>
+                {deleting ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.verifyButtonText}>{deleteAction === 'historical' ? 'VERIFY PIN & DELETE HISTORICAL' : 'VERIFY PIN & DELETE MEETINGS'}</Text>}
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.cancelButton} onPress={closeDeleteSheet} disabled={deleting}>
+                <Text style={styles.cancelButtonText}>Cancel</Text>
+              </TouchableOpacity>
             </ScrollView>
           </View>
         </KeyboardAvoidingView>
@@ -453,9 +440,11 @@ const styles = StyleSheet.create({
   menuTitle: { color: '#111827', fontSize: 17, fontWeight: '700' },
   menuDescription: { marginTop: 3, color: '#6b7280', fontSize: 13, lineHeight: 18 },
   arrow: { marginLeft: 8, color: '#16a34a', fontSize: 30, fontWeight: '400' },
-  clearOldDataButton: { borderRadius: 12, padding: 16, marginTop: 2, marginBottom: 12, backgroundColor: '#fff7ed', borderWidth: 1, borderColor: '#fed7aa' },
-  clearOldDataTitle: { color: '#9a3412', fontSize: 17, fontWeight: '800' },
-  clearOldDataDescription: { color: '#7c2d12', fontSize: 13, lineHeight: 19, marginTop: 4 },
+  deleteOldDataButton: { borderRadius: 12, padding: 18, marginTop: 2, marginBottom: 14, backgroundColor: '#b91c1c', borderWidth: 2, borderColor: '#991b1b', alignItems: 'center' },
+  deleteOldDataTitle: { color: '#ffffff', fontSize: 17, fontWeight: '900', textAlign: 'center' },
+  deleteMeetingDataButton: { backgroundColor: '#7f1d1d', borderColor: '#7f1d1d' },
+  deleteOldDataDescription: { color: '#fee2e2', fontSize: 13, lineHeight: 19, marginTop: 7, textAlign: 'center' },
+  permanentDeleteButton: { backgroundColor: '#b91c1c', borderRadius: 10, paddingVertical: 15, paddingHorizontal: 10, alignItems: 'center', justifyContent: 'center' },
   rulesCard: { marginTop: 8, borderRadius: 12, backgroundColor: '#f9fafb', padding: 15 },
   rulesTitle: { color: '#111827', fontSize: 16, fontWeight: '700', marginBottom: 8 },
   rule: { color: '#4b5563', fontSize: 13, lineHeight: 20, marginTop: 3 },
