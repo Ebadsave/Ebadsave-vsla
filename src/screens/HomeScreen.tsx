@@ -1,4 +1,6 @@
 import React, { useCallback, useState } from 'react';
+import * as FileSystem from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
 import {
   Alert,
   Modal,
@@ -14,6 +16,8 @@ import { useFocusEffect } from '@react-navigation/native';
 
 import {
   getAllGroups,
+  clearOldMeetingTransactions,
+  getAppDatabase,
   getHomeDashboardSummary,
   getLastConcludedMeeting,
   getMembersByGroupId,
@@ -102,6 +106,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const [lastMeetingNumber, setLastMeetingNumber] = useState<number | null>(null);
   const [currentMeetingNumber, setCurrentMeetingNumber] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exportingDatabase, setExportingDatabase] = useState(false);
 
   const loadHome = useCallback(async (preferredGroupId?: number) => {
     try {
@@ -379,6 +384,101 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     navigation.navigate('CloudHome');
   };
 
+  const confirmClearOldMeetingData = () => {
+    if (!activeGroup) {
+      Alert.alert('No group selected', 'Select an active group first.');
+      return;
+    }
+
+    const groupId = activeGroup.id;
+
+    Alert.alert(
+      'Clear Old Meeting Data?',
+      'This will reverse old meeting financial transactions and cancel old loan records, repayment schedules and interest charges. The original rows will remain for audit. Members, Historical Migration records, opening balances, setup rules and passbook history will NOT be deleted. This action can only be run once for this group; new meetings recorded afterward will be kept.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear Old Meeting Data',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              const result = await clearOldMeetingTransactions(groupId);
+              await loadHome(groupId);
+              if (result.already_cleared) {
+                Alert.alert(
+                  'Already cleared',
+                  'Old meeting data was already cleared for this group. New meeting records have not been changed.',
+                );
+                return;
+              }
+              Alert.alert(
+                'Old Meeting Data Cleared',
+                `${result.transactions_reversed} financial transaction(s) reversed and ${result.loans_cancelled} old loan record(s) cancelled. Original records remain available for audit.`,
+              );
+            } catch (error) {
+              Alert.alert(
+                'Clear failed',
+                error instanceof Error ? error.message : 'Unable to clear old meeting data.',
+              );
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  const exportDatabaseForAudit = async () => {
+    if (exportingDatabase) return;
+
+    try {
+      setExportingDatabase(true);
+
+      const available = await Sharing.isAvailableAsync();
+      if (!available) {
+        Alert.alert(
+          'Sharing unavailable',
+          'File sharing is not available on this device.',
+        );
+        return;
+      }
+
+      // Use the app's existing initialized SQLite connection. Checkpoint WAL
+      // first so committed transactions are included in the shared DB file.
+      const db = await getAppDatabase();
+      await db.execAsync('PRAGMA wal_checkpoint(FULL);');
+
+      const sourcePath = db.databasePath;
+      if (!sourcePath) {
+        throw new Error('SQLite did not provide the active database file path.');
+      }
+
+      const cacheDirectory = FileSystem.cacheDirectory;
+      if (!cacheDirectory) {
+        throw new Error('The temporary file directory is unavailable.');
+      }
+
+      const exportUri = `${cacheDirectory}ebadsave_vsla_audit_${Date.now()}.db`;
+      await FileSystem.copyAsync({ from: sourcePath, to: exportUri });
+
+      await Sharing.shareAsync(exportUri, {
+        mimeType: 'application/x-sqlite3',
+        dialogTitle: 'Export Database for Audit',
+        UTI: 'public.database',
+      });
+    } catch (error) {
+      console.error('Database audit export failed:', error);
+      Alert.alert(
+        'Database export failed',
+        error instanceof Error
+          ? error.message
+          : 'Unable to export the SQLite database. Please try again.',
+      );
+    } finally {
+      setExportingDatabase(false);
+    }
+  };
+
+
   // Home shows CONFIRMED old-book totals only. Until every record is confirmed: PENDING.
   const pending = dashboard.historicalPending;
   const shown = (value: number) =>
@@ -550,6 +650,22 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
               ]}
             >
               Secure group cloud backup
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Export database for audit"
+            style={[styles.backupProviderButton, styles.auditExportButton]}
+            onPress={exportDatabaseForAudit}
+            disabled={exportingDatabase}
+            activeOpacity={0.85}
+          >
+            <Text style={[styles.backupProviderTitle, styles.auditExportTitle]}>
+              {exportingDatabase ? 'Preparing Database…' : 'Export Database for Audit'}
+            </Text>
+            <Text style={[styles.backupProviderSubtitle, styles.auditExportTitle]}>
+              Share SQLite file to WhatsApp, Email or Drive
             </Text>
           </TouchableOpacity>
         </View>
@@ -731,6 +847,14 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
         <View style={styles.navigationSection}>
           <Text style={styles.sectionTitle}>Group Management</Text>
+
+          <TouchableOpacity
+            style={[styles.actionButton, { backgroundColor: '#b91c1c' }]}
+            onPress={confirmClearOldMeetingData}
+            activeOpacity={0.85}
+          >
+            <Text style={styles.actionButtonText}>Clear Old Meeting Data</Text>
+          </TouchableOpacity>
 
           <TouchableOpacity
             style={styles.actionButton}
@@ -1075,6 +1199,14 @@ const styles = StyleSheet.create({
   },
   cloudflareButtonTitle: {
     color: '#9a3412',
+  },
+  auditExportButton: {
+    backgroundColor: '#f0fdf4',
+    borderWidth: 1,
+    borderColor: '#16a34a',
+  },
+  auditExportTitle: {
+    color: '#166534',
   },
   cardsGrid: {
     flexDirection: 'row',
