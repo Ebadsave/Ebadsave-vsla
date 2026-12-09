@@ -2410,6 +2410,17 @@ status TEXT NOT NULL DEFAULT 'active',
     'reversed',
     'INTEGER NOT NULL DEFAULT 0',
   );
+  await addColumnIfMissing(db, 'financial_transactions', 'reversal_reason', "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(db, 'loan_repayment_schedule', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_interest_schedule_dates', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_contract_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'meeting_loan_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  // Store the one-time cleanup marker on groups so it is preserved by the
+  // existing group backup/restore flow without changing backup code.
+  await addColumnIfMissing(db, 'groups', 'old_meeting_data_cleared_at', 'TEXT');
+  await addColumnIfMissing(db, 'groups', 'old_meeting_data_clear_transactions', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'groups', 'old_meeting_data_clear_loans', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'is_deleted', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_at', 'TEXT');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_by_member_id', 'INTEGER');
@@ -5252,14 +5263,14 @@ export async function applyMeetingDayLoanInterest(
         if (!Number.isFinite(rate) || rate <= 0) continue;
 
         const alreadyCharged = await db.getFirstAsync<{ id: number }>(
-          `SELECT id FROM loan_contract_interest_charges WHERE loan_id = ? AND meeting_id = ? LIMIT 1`,
+          `SELECT id FROM loan_contract_interest_charges WHERE loan_id = ? AND meeting_id = ? AND is_voided = 0 LIMIT 1`,
           loan.id, meetingId,
         );
         if (alreadyCharged) continue;
 
         let scheduledInterestDate: string | null = null;
         const explicitDateCount = await db.getFirstAsync<{ count: number }>(
-          `SELECT COUNT(*) AS count FROM loan_interest_schedule_dates WHERE loan_id = ?`, loan.id,
+          `SELECT COUNT(*) AS count FROM loan_interest_schedule_dates WHERE loan_id = ? AND is_voided = 0`, loan.id,
         );
         if (Number(explicitDateCount?.count ?? 0) > 0) {
           // Period 1 interest is included in the Day-1 disbursement amount.
@@ -5267,11 +5278,11 @@ export async function applyMeetingDayLoanInterest(
           const nextSavedDate = await db.getFirstAsync<{ scheduled_date: string }>(
             `SELECT d.scheduled_date
              FROM loan_interest_schedule_dates d
-             WHERE d.loan_id = ? AND d.period_number > 1
+             WHERE d.loan_id = ? AND d.is_voided = 0 AND d.period_number > 1
                AND d.scheduled_date <= ?
                AND NOT EXISTS (
                  SELECT 1 FROM loan_contract_interest_charges c
-                 WHERE c.loan_id = d.loan_id AND c.scheduled_interest_date = d.scheduled_date
+                 WHERE c.loan_id = d.loan_id AND c.scheduled_interest_date = d.scheduled_date AND c.is_voided = 0
                )
              ORDER BY d.period_number ASC LIMIT 1`,
             loan.id, dateOnly(loan.due_date) ?? loan.due_date,
@@ -5286,7 +5297,7 @@ export async function applyMeetingDayLoanInterest(
             const latestScheduled = await db.getFirstAsync<{ scheduled_interest_date: string | null }>(
               `SELECT MAX(scheduled_interest_date) AS scheduled_interest_date
                FROM loan_contract_interest_charges
-               WHERE loan_id = ? AND scheduled_interest_date IS NOT NULL`,
+               WHERE loan_id = ? AND scheduled_interest_date IS NOT NULL AND is_voided = 0`,
               loan.id,
             );
             const lastScheduledDate = dateOnly(latestScheduled?.scheduled_interest_date);
@@ -5297,7 +5308,7 @@ export async function applyMeetingDayLoanInterest(
             if (meetingDate < scheduledInterestDate) continue;
             const alreadyForScheduledDate = await db.getFirstAsync<{ id: number }>(
               `SELECT id FROM loan_contract_interest_charges
-               WHERE loan_id = ? AND scheduled_interest_date = ? LIMIT 1`,
+               WHERE loan_id = ? AND scheduled_interest_date = ? AND is_voided = 0 LIMIT 1`,
               loan.id, scheduledInterestDate,
             );
             if (alreadyForScheduledDate) continue;
@@ -5306,7 +5317,7 @@ export async function applyMeetingDayLoanInterest(
           // prior 27–35 day cadence; the selected-date rule applies to new loans.
           const priorCharge = await db.getFirstAsync<{ charge_date: string | null }>(
             `SELECT MAX(charge_date) AS charge_date
-             FROM loan_contract_interest_charges WHERE loan_id = ?`,
+             FROM loan_contract_interest_charges WHERE loan_id = ? AND is_voided = 0`,
             loan.id,
           );
           const referenceDate = dateOnly(priorCharge?.charge_date) ?? dateOnly(loan.issue_date);
@@ -5320,7 +5331,7 @@ export async function applyMeetingDayLoanInterest(
           `SELECT COALESCE(SUM(
               MAX(0, principal_due - principal_paid) + MAX(0, interest_due - interest_paid)
             ), 0) AS balance
-           FROM loan_repayment_schedule WHERE loan_id = ?`,
+           FROM loan_repayment_schedule WHERE loan_id = ? AND is_voided = 0`,
           loan.id,
         );
         const outstandingBalance = Math.max(0, Number(outstanding?.balance ?? 0));
@@ -5337,7 +5348,7 @@ export async function applyMeetingDayLoanInterest(
 
         const nextInstallment = await db.getFirstAsync<{ id: number; interest_due: number }>(
           `SELECT id, interest_due FROM loan_repayment_schedule
-           WHERE loan_id = ?
+           WHERE loan_id = ? AND is_voided = 0
              AND (principal_paid + 0.000001 < principal_due OR interest_paid + 0.000001 < interest_due)
            ORDER BY due_date ASC, installment_number ASC LIMIT 1`,
           loan.id,
@@ -5388,7 +5399,7 @@ export async function applyMeetingDayLoanInterest(
     // Keep compatibility for old loans without a saved loan contract.
     if (legacyPeriod !== 'per month' || !Number.isFinite(legacyPercentage) || legacyPercentage <= 0) continue;
     const alreadyForMeeting = await db.getFirstAsync<{ id: number }>(
-      `SELECT id FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND meeting_id = ? LIMIT 1`,
+      `SELECT id FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND meeting_id = ? AND is_voided = 0 LIMIT 1`,
       groupId, member.id, meetingId,
     );
     if (alreadyForMeeting) continue;
@@ -5412,11 +5423,11 @@ export async function applyMeetingDayLoanInterest(
     checkedMembers += 1;
 
     const priorLegacyCharge = await db.getFirstAsync<{ charge_date: string | null }>(
-      `SELECT MAX(substr(created_at, 1, 10)) AS charge_date FROM loan_interest_charges WHERE group_id = ? AND member_id = ?`,
+      `SELECT MAX(substr(created_at, 1, 10)) AS charge_date FROM loan_interest_charges WHERE group_id = ? AND member_id = ? AND is_voided = 0`,
       groupId, member.id,
     );
     const priorMeetingCharge = await db.getFirstAsync<{ charge_date: string | null }>(
-      `SELECT MAX(charge_date) AS charge_date FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ?`,
+      `SELECT MAX(charge_date) AS charge_date FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND is_voided = 0`,
       groupId, member.id,
     );
     const referenceDates = [
@@ -5435,9 +5446,9 @@ export async function applyMeetingDayLoanInterest(
       const anyPriorInterest = await db.getFirstAsync<{ count: number }>(
         `SELECT
            (SELECT COUNT(*) FROM loan_interest_charges
-             WHERE group_id = ? AND member_id = ? AND substr(created_at, 1, 10) >= ?)
+             WHERE group_id = ? AND member_id = ? AND is_voided = 0 AND substr(created_at, 1, 10) >= ?)
            + (SELECT COUNT(*) FROM meeting_loan_interest_charges
-             WHERE group_id = ? AND member_id = ? AND charge_date >= ?)
+             WHERE group_id = ? AND member_id = ? AND is_voided = 0 AND charge_date >= ?)
            AS count`,
         groupId, member.id, dateOnly(issued?.latest_date) ?? meetingDate,
         groupId, member.id, dateOnly(issued?.latest_date) ?? meetingDate,
@@ -5447,7 +5458,7 @@ export async function applyMeetingDayLoanInterest(
 
     const accumulatedMeetingInterest = await db.getFirstAsync<{ total: number }>(
       `SELECT COALESCE(SUM(interest_amount), 0) AS total
-       FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ?`,
+       FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND is_voided = 0`,
       groupId, member.id,
     );
     const compoundBalance = outstandingPrincipal + Number(accumulatedMeetingInterest?.total ?? 0);
@@ -5555,7 +5566,7 @@ export async function applyMonthlyLoanInterest(
       `SELECT id
        FROM loan_interest_charges
        WHERE group_id = ?
-       AND member_id = ?
+       AND member_id = ? AND is_voided = 0
        AND loan_month = ?
        LIMIT 1`,
       groupId,
@@ -6830,6 +6841,228 @@ export type HomeDashboardSummary = FinancialSummary & {
   fundBreakdown: FundBreakdown | null;
 };
 
+/**
+ * One-time, audit-preserving cleanup of meeting activity that existed before
+ * the group's fresh migration cycle. Rows are retained; financial transactions
+ * are reversed and old loan records/schedules/interest are marked void.
+ * The per-group log prevents a second tap from voiding future meetings.
+ */
+export type ClearOldMeetingDataResult = {
+  already_cleared: boolean;
+  transactions_reversed: number;
+  loans_cancelled: number;
+};
+
+export async function clearOldMeetingTransactions(
+  groupId: number,
+): Promise<ClearOldMeetingDataResult> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>(
+    'SELECT id FROM groups WHERE id = ? LIMIT 1', groupId,
+  );
+  if (!group) throw new Error('Group not found.');
+
+  const previous = await db.getFirstAsync<{
+    old_meeting_data_cleared_at: string | null;
+    old_meeting_data_clear_transactions: number;
+    old_meeting_data_clear_loans: number;
+  }>(
+    `SELECT old_meeting_data_cleared_at, old_meeting_data_clear_transactions,
+            old_meeting_data_clear_loans FROM groups WHERE id = ? LIMIT 1`,
+    groupId,
+  );
+  if (previous?.old_meeting_data_cleared_at) {
+    return {
+      already_cleared: true,
+      transactions_reversed: Number(previous.old_meeting_data_clear_transactions) || 0,
+      loans_cancelled: Number(previous.old_meeting_data_clear_loans) || 0,
+    };
+  }
+
+  const timestamp = now();
+  const reversalReason = 'Cleared old meeting data before fresh migration';
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    // Re-check inside the transaction so the action remains one-time per group.
+    const raced = await db.getFirstAsync<{
+      old_meeting_data_cleared_at: string | null;
+      old_meeting_data_clear_transactions: number;
+      old_meeting_data_clear_loans: number;
+    }>(
+      `SELECT old_meeting_data_cleared_at, old_meeting_data_clear_transactions,
+              old_meeting_data_clear_loans FROM groups WHERE id = ? LIMIT 1`,
+      groupId,
+    );
+    if (raced?.old_meeting_data_cleared_at) {
+      await db.execAsync('COMMIT;');
+      return {
+        already_cleared: true,
+        transactions_reversed: Number(raced.old_meeting_data_clear_transactions) || 0,
+        loans_cancelled: Number(raced.old_meeting_data_clear_loans) || 0,
+      };
+    }
+
+    // Historical migration postings and historical fine/insurance entries are
+    // explicitly excluded, even if a legacy row happens to carry a meeting_id.
+    const transactionCount = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count
+       FROM financial_transactions ft
+       WHERE ft.group_id = ? AND ft.meeting_id IS NOT NULL AND ft.reversed = 0
+         AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = ft.id)`,
+      groupId,
+    );
+    const loanCount = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count
+       FROM loan_records lr
+       WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_transaction_imports h
+           WHERE h.transaction_id = lr.disbursement_transaction_id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_approvals a
+           WHERE a.posted_transaction_id = lr.disbursement_transaction_id
+         )`,
+      groupId,
+    );
+
+    await db.runAsync(
+      `UPDATE financial_transactions AS ft
+       SET reversed = 1, reversal_reason = ?
+       WHERE ft.group_id = ? AND ft.meeting_id IS NOT NULL AND ft.reversed = 0
+         AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = ft.id)`,
+      reversalReason, groupId,
+    );
+
+    await db.runAsync(
+      `UPDATE loan_records
+       SET status = 'cancelled', updated_at = ?
+       WHERE group_id = ? AND meeting_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_transaction_imports h
+           WHERE h.transaction_id = loan_records.disbursement_transaction_id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_approvals a
+           WHERE a.posted_transaction_id = loan_records.disbursement_transaction_id
+         )`,
+      timestamp, groupId,
+    );
+
+    // Keep schedule and interest rows for audit, but prevent them being used by
+    // future repayment and interest calculations.
+    await db.runAsync(
+      `UPDATE loan_repayment_schedule SET is_voided = 1, updated_at = ?
+       WHERE loan_id IN (
+         SELECT lr.id FROM loan_records lr
+         WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = lr.disbursement_transaction_id)
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = lr.disbursement_transaction_id)
+       )`,
+      timestamp, groupId,
+    );
+    await db.runAsync(
+      `UPDATE loan_interest_schedule_dates SET is_voided = 1
+       WHERE loan_id IN (
+         SELECT lr.id FROM loan_records lr
+         WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = lr.disbursement_transaction_id)
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = lr.disbursement_transaction_id)
+       )`,
+      groupId,
+    );
+    await db.runAsync(
+      `UPDATE loan_contract_interest_charges SET is_voided = 1
+       WHERE group_id = ? AND loan_id IN (
+         SELECT lr.id FROM loan_records lr
+         WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = lr.disbursement_transaction_id)
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = lr.disbursement_transaction_id)
+       )`,
+      groupId, groupId,
+    );
+    // This table has meeting_id/member_id but no loan_id. Void only charges
+    // whose meeting and member match a qualifying cancelled old meeting loan.
+    // Historical loan disbursements are excluded by the same checks used above.
+    await db.runAsync(
+      `UPDATE meeting_loan_interest_charges AS mic
+       SET is_voided = 1
+       WHERE mic.group_id = ?
+         AND EXISTS (
+           SELECT 1
+           FROM loan_records lr
+           WHERE lr.group_id = mic.group_id
+             AND lr.meeting_id = mic.meeting_id
+             AND lr.member_id = mic.member_id
+             AND lr.meeting_id IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_transaction_imports h
+               WHERE h.transaction_id = lr.disbursement_transaction_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_migration_approvals a
+               WHERE a.posted_transaction_id = lr.disbursement_transaction_id
+             )
+         )`,
+      groupId,
+    );
+
+    // This legacy monthly table has no loan_id or meeting_id. Match by member
+    // and the loan's issue/due month window, and exclude historical loans.
+    await db.runAsync(
+      `UPDATE loan_interest_charges AS lic
+       SET is_voided = 1
+       WHERE lic.group_id = ?
+         AND EXISTS (
+           SELECT 1
+           FROM loan_records lr
+           WHERE lr.group_id = lic.group_id
+             AND lr.member_id = lic.member_id
+             AND lr.meeting_id IS NOT NULL
+             AND lic.loan_month >= substr(lr.issue_date, 1, 7)
+             AND lic.loan_month <= substr(lr.due_date, 1, 7)
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_transaction_imports h
+               WHERE h.transaction_id = lr.disbursement_transaction_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_migration_approvals a
+               WHERE a.posted_transaction_id = lr.disbursement_transaction_id
+             )
+         )`,
+      groupId,
+    );
+
+    const transactionsReversed = Number(transactionCount?.count) || 0;
+    const loansCancelled = Number(loanCount?.count) || 0;
+    await db.runAsync(
+      `UPDATE groups
+       SET old_meeting_data_cleared_at = ?,
+           old_meeting_data_clear_transactions = ?,
+           old_meeting_data_clear_loans = ?
+       WHERE id = ?`,
+      timestamp, transactionsReversed, loansCancelled, groupId,
+    );
+
+    // Rebuild account balances from active transactions plus eligible opening
+    // savings. getHomeDashboardSummary then reads the same canonical totals.
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+    return {
+      already_cleared: false,
+      transactions_reversed: transactionsReversed,
+      loans_cancelled: loansCancelled,
+    };
+  } catch (error) {
+    await db.execAsync('ROLLBACK;');
+    throw error;
+  }
+}
+
 export async function getHomeDashboardSummary(
   groupId: number,
 ): Promise<HomeDashboardSummary> {
@@ -6844,7 +7077,10 @@ export async function getHomeDashboardSummary(
   const closed = await getLastConcludedMeeting(groupId);
 
   // Old-book totals come from the SAME function as Check All Records,
-  // and count CONFIRMED records only.
+  // and count CONFIRMED records only. Live Home balances are recalculated by
+  // getFinancialSummary/getTotalFund from financial_transactions WHERE
+  // reversed = 0, plus eligible member_opening_balances. Reversed old-meeting
+  // rows remain stored for audit but cannot contribute to Home totals.
   const historical = await getHistoricalChecklistTotals(groupId);
   const meetingRow = await db.getFirstAsync<{ c: number }>(
     'SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?', groupId,
@@ -8892,7 +9128,7 @@ export async function getLoanContract(loanId: number): Promise<LoanContractRecor
 
 export async function getLoanRepaymentSchedule(loanId: number): Promise<Array<Record<string, unknown>>> {
   const db = await getDatabase();
-  return db.getAllAsync(`SELECT * FROM loan_repayment_schedule WHERE loan_id = ? ORDER BY installment_number`, loanId);
+  return db.getAllAsync(`SELECT * FROM loan_repayment_schedule WHERE loan_id = ? AND is_voided = 0 ORDER BY installment_number`, loanId);
 }
 
 export async function saveLoanBorrowerSignature(
@@ -9254,7 +9490,7 @@ export async function recordLoanRepayment(
               lr.repayment_amount_mode
        FROM loan_repayment_schedule s
        JOIN loan_records lr ON lr.id = s.loan_id
-       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active'
+       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active' AND s.is_voided = 0
          AND (s.principal_paid + 0.000001 < s.principal_due OR s.interest_paid + 0.000001 < s.interest_due)
        ORDER BY s.due_date ASC, lr.issue_date ASC, s.installment_number ASC
        LIMIT 1`,
@@ -9296,7 +9532,7 @@ export async function recordLoanRepayment(
       `SELECT s.id, s.loan_id, s.interest_due, s.interest_paid, s.principal_due, s.principal_paid, s.due_date, s.installment_number
        FROM loan_repayment_schedule s
        JOIN loan_records lr ON lr.id = s.loan_id
-       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active'
+       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active' AND s.is_voided = 0
          AND (s.interest_paid < s.interest_due OR s.principal_paid < s.principal_due)
        ORDER BY s.due_date ASC, lr.issue_date ASC, s.installment_number ASC`,
       groupId, memberId,
@@ -9326,7 +9562,7 @@ export async function recordLoanRepayment(
     for (const loanId of affectedLoanIds) {
       const unpaid = await db.getFirstAsync<{ count: number }>(
         `SELECT COUNT(*) AS count FROM loan_repayment_schedule
-         WHERE loan_id = ? AND (interest_paid + 0.000001 < interest_due OR principal_paid + 0.000001 < principal_due)`, loanId,
+         WHERE loan_id = ? AND is_voided = 0 AND (interest_paid + 0.000001 < interest_due OR principal_paid + 0.000001 < principal_due)`, loanId,
       );
       if (Number(unpaid?.count ?? 0) === 0) {
         await db.runAsync(`UPDATE loan_records SET status = 'paid', updated_at = ? WHERE id = ? AND status = 'active'`, timestamp, loanId);
@@ -9518,13 +9754,13 @@ export async function getMemberLoanBalance(
     const interestAfter = await db.getFirstAsync<{ total: number }>(
       `SELECT
          COALESCE((SELECT SUM(lic.interest_amount) FROM loan_interest_charges lic
-           WHERE lic.group_id = ? AND lic.member_id = ? AND substr(lic.created_at, 1, 10) > ?), 0)
+           WHERE lic.group_id = ? AND lic.member_id = ? AND lic.is_voided = 0 AND substr(lic.created_at, 1, 10) > ?), 0)
          + COALESCE((SELECT SUM(lr.total_interest) FROM loan_records lr
            JOIN financial_transactions lft ON lft.id = lr.disbursement_transaction_id
            WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status != 'cancelled'
              AND lft.reversed = 0 AND lr.issue_date > ?), 0)
          + COALESCE((SELECT SUM(mlic.interest_amount) FROM meeting_loan_interest_charges mlic
-           WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.charge_date > ?), 0)
+           WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.is_voided = 0 AND mlic.charge_date > ?), 0)
          + COALESCE((SELECT SUM(hi.historical_interest) FROM historical_transaction_imports hi
            WHERE hi.group_id = ? AND hi.member_id = ? AND hi.historical_type = 'loan_disbursement'
              AND COALESCE(hi.is_deleted, 0) = 0 AND hi.transaction_date > ?), 0) AS total`,
@@ -9567,12 +9803,12 @@ export async function getMemberLoanBalance(
     await db.getFirstAsync<{ total: number }>(
       `SELECT
          COALESCE((SELECT SUM(lic.interest_amount) FROM loan_interest_charges lic
-           WHERE lic.group_id = ? AND lic.member_id = ?), 0)
+           WHERE lic.group_id = ? AND lic.member_id = ? AND lic.is_voided = 0), 0)
          + COALESCE((SELECT SUM(lr.total_interest) FROM loan_records lr
            JOIN financial_transactions lft ON lft.id = lr.disbursement_transaction_id
            WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status != 'cancelled' AND lft.reversed = 0), 0)
          + COALESCE((SELECT SUM(mlic.interest_amount) FROM meeting_loan_interest_charges mlic
-           WHERE mlic.group_id = ? AND mlic.member_id = ?), 0)
+           WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.is_voided = 0), 0)
          + COALESCE((SELECT SUM(hi.historical_interest) FROM historical_transaction_imports hi
            WHERE hi.group_id = ? AND hi.member_id = ? AND hi.historical_type = 'loan_disbursement' AND COALESCE(hi.is_deleted, 0) = 0), 0)
          AS total`,
