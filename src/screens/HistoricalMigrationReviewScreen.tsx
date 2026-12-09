@@ -3,7 +3,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
-  FlatList,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -75,8 +74,6 @@ type MemberSummary = {
 
 type CorrectionMode = 'edit' | 'delete';
 type FormField = 'savings' | 'previous_loan' | 'current_loan' | 'fines' | 'insurance';
-
-const LOAD_TIMEOUT_MS = 8000;
 
 const formatDDMMYYYY = (iso: string) => {
   if (!iso || iso.length < 10) return iso;
@@ -203,8 +200,6 @@ export default function HistoricalMigrationReviewScreen({
 }: Props) {
   const { groupId, executiveMemberId, bookName } = route.params;
 
-  const [loading, setLoading] = useState(true);
-  const [slowLoad, setSlowLoad] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
   const [drafts, setDrafts] = useState<HistoricalMigrationDraft[]>([]);
   const [totals, setTotals] = useState<HistoricalChecklistTotals>(EMPTY_TOTALS);
@@ -227,6 +222,7 @@ export default function HistoricalMigrationReviewScreen({
     mode: CorrectionMode; member: Member; stage: 'pin' | 'form' | 'deleted';
   }>(null);
   const [corrPin, setCorrPin] = useState('');
+  const [corrPinVisible, setCorrPinVisible] = useState(false);
   const [corrBusy, setCorrBusy] = useState(false);
   const [fields, setFields] = useState<Record<FormField, string>>({
     savings: '', previous_loan: '', current_loan: '', fines: '', insurance: '',
@@ -239,26 +235,19 @@ export default function HistoricalMigrationReviewScreen({
   const [entering, setEntering] = useState(false);
   const [newValue, setNewValue] = useState('');
   const [newDue, setNewDue] = useState('');
-  const [searchText, setSearchText] = useState('');
-  const [jumpLetter, setJumpLetter] = useState('A');
   const [selectedDraftIds, setSelectedDraftIds] = useState<number[]>([]);
   const [deletedQueue, setDeletedQueue] = useState<Array<{ entry: DeletedHistoricalEntry; draftId: number }>>([]);
   const [correctionIndex, setCorrectionIndex] = useState(0);
-  const [topVisible, setTopVisible] = useState(false);
-  const listRef = useRef<FlatList<Member>>(null);
-  const memberPositions = useRef<Record<number, number>>({});
 
   const loadToken = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const loadStartedRef = useRef(false);
   const TRUST_MINUTES = 2;
 
   const load = useCallback(async () => {
+    if (loadStartedRef.current) return;
+    loadStartedRef.current = true;
     const token = ++loadToken.current;
-    setLoading(true);
-    setSlowLoad(false);
-    // Never leave the person on an endless spinner: after 8 seconds offer Retry.
-    const timer = setTimeout(() => {
-      if (token === loadToken.current) setSlowLoad(true);
-    }, LOAD_TIMEOUT_MS);
     try {
       // Everything is fetched ONCE, together, then kept in state.
       const [loadedMembers, loadedImports, groupTotals, trust, log] = await Promise.all([
@@ -275,23 +264,23 @@ export default function HistoricalMigrationReviewScreen({
       const sorted = (loadedMembers as Member[]).slice().sort((a, b) => a.full_name.localeCompare(b.full_name));
       if (token !== loadToken.current) return;
       setMembers(sorted);
+      hasLoadedRef.current = true;
       setDrafts(allDrafts);
       setTotals(groupTotals);
       setLogs(log);
       setTrustUntil(trust ? trust.trusted_until : null);
     } catch (e: any) {
+      hasLoadedRef.current = false;
       Alert.alert('Could not load', e && e.message ? e.message : 'Try again.');
     } finally {
-      clearTimeout(timer);
-      if (token === loadToken.current) {
-        setLoading(false);
-        setSlowLoad(false);
-      }
+      loadStartedRef.current = false;
     }
   }, [groupId]);
 
-  // Refetch only when the screen gains focus (not on every render).
-  useFocusEffect(useCallback(() => { void load(); }, [load]));
+  // Load once. Returning from another screen reuses the cached member list and totals.
+  useFocusEffect(useCallback(() => {
+    if (!hasLoadedRef.current) void load();
+  }, [load]));
 
   // Clear the 2-minute trust banner automatically when it expires.
   useEffect(() => {
@@ -322,16 +311,6 @@ export default function HistoricalMigrationReviewScreen({
     return map;
   }, [members, draftsByMember, summaryOverrides]);
 
-  const filteredMembers = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
-    return members.filter((m) => {
-      const matches = !q || m.full_name.toLowerCase().includes(q) || String(m.member_number).toLowerCase().includes(q);
-      const starts = !jumpLetter || m.full_name.trim().toUpperCase().startsWith(jumpLetter);
-      return matches && starts;
-    });
-  }, [members, searchText, jumpLetter]);
-
-  const letters = useMemo(() => Array.from(new Set(members.map((m) => m.full_name.trim().charAt(0).toUpperCase()).filter(Boolean))).sort(), [members]);
 
   const logsByMember = useMemo(() => {
     const map = new Map<number, HistoricalCorrectionLogRow[]>();
@@ -508,6 +487,7 @@ export default function HistoricalMigrationReviewScreen({
     setNewValue('');
     setNewDue('');
     setCorrPin('');
+    setCorrPinVisible(false);
     setCorr({ mode, member, stage: trustActive() ? 'form' : 'pin' });
   };
 
@@ -515,6 +495,7 @@ export default function HistoricalMigrationReviewScreen({
     if (corrBusy) return;
     setCorr(null);
     setCorrPin('');
+    setCorrPinVisible(false);
     setDeletedQueue([]);
     setDeleted(null);
     setEntering(false);
@@ -762,23 +743,6 @@ export default function HistoricalMigrationReviewScreen({
     }
   };
 
-  if (loading) {
-    return (
-      <SafeAreaView style={styles.center}>
-        <ActivityIndicator size="large" color="#16a34a" />
-        <Text style={styles.help}>Loading {members.length > 0 ? members.length : ''} members...</Text>
-        {slowLoad && (
-          <>
-            <Text style={styles.help}>Still loading? Tap Retry.</Text>
-            <TouchableOpacity style={styles.retryButton} onPress={() => { void load(); }}>
-              <Text style={styles.retryText}>Retry</Text>
-            </TouchableOpacity>
-          </>
-        )}
-      </SafeAreaView>
-    );
-  }
-
   const maxBar = Math.max(view.savings, view.previousLoan, view.currentLoan, view.paid, 1);
   const bar = (label: string, value: number, color: string) => (
     <View style={styles.barRow} key={label}>
@@ -927,28 +891,9 @@ export default function HistoricalMigrationReviewScreen({
         <Text style={styles.grandTotalLabel}>Grand Total Savings · {totals.members} Members</Text>
         <Text style={styles.grandTotalValue}>{cur()} {view.savings.toLocaleString()}</Text>
       </View>
-      {!showPin ? (
-        <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: pendingCount === 0 ? '#94a3b8' : '#16a34a' }]}>
-          <Text style={styles.primaryText}>{pendingCount === 0 ? 'ALL RECORDS CONFIRMED' : 'CONFIRM ' + pendingCount + ' RECORD(S)'}</Text>
-        </TouchableOpacity>
-      ) : (
-        <View style={styles.pinCard}>
-          <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Chairperson PIN required to edit' : 'Chairperson PIN required to confirm'}</Text>
-          <Text style={styles.label}>Chairperson PIN (6–12 digits)</Text>
-          <View style={styles.pinInputRow}>
-            <TextInput value={pin} onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))} style={styles.pinInput} placeholder="Enter Chairperson PIN" placeholderTextColor="#94a3b8" keyboardType="number-pad" secureTextEntry={!pinVisible} maxLength={12} editable={!verifying} autoCorrect={false} />
-            <TouchableOpacity onPress={() => setPinVisible(!pinVisible)} style={styles.eyeButton} disabled={verifying}>
-              <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
-            </TouchableOpacity>
-          </View>
-          <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
-            {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{pendingAction === 'edit' ? 'UNLOCK EDITING' : 'CONFIRM WITH PIN'}</Text>}
-          </TouchableOpacity>
-          <TouchableOpacity disabled={verifying} onPress={() => { setShowPin(false); setPin(''); setPinVisible(false); }} style={styles.secondary}>
-            <Text style={styles.secondaryText}>Cancel</Text>
-          </TouchableOpacity>
-        </View>
-      )}
+      <TouchableOpacity onPress={onConfirmPress} style={[styles.primary, { backgroundColor: pendingCount === 0 ? '#94a3b8' : '#16a34a' }]}>
+        <Text style={styles.primaryText}>{pendingCount === 0 ? 'ALL RECORDS CONFIRMED' : 'CONFIRM ' + pendingCount + ' RECORD(S)'}</Text>
+      </TouchableOpacity>
       <Text style={styles.sourceFooter}>
         Source: SQLite historical_migration_drafts, Latest Intake Only, Members counted: {totals.members}
         {cardsAddUp ? '' : ' | WARNING: member cards do not add up to the totals'}
@@ -1174,25 +1119,30 @@ export default function HistoricalMigrationReviewScreen({
   const correctionModal = (
     <Modal visible={!!corr} transparent animationType="slide" onRequestClose={closeCorrection}>
       <View style={styles.modalOverlay}>
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalWrap}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} keyboardVerticalOffset={Platform.OS === 'ios' ? 24 : 0} style={styles.modalWrap}>
           <View style={styles.modalCard}>
-            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={true}>
+            <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalScrollContent} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" showsVerticalScrollIndicator={true} nestedScrollEnabled>
               {corr && corr.stage === 'pin' && (
                 <View>
                   <Text style={styles.modalTitle}>Correction Requires Chairperson Approval</Text>
                   <Text style={styles.label}>Enter Chairperson PIN (6-12 digits)</Text>
-                  <TextInput
-                    value={corrPin}
-                    onChangeText={(v) => setCorrPin(v.replace(/[^0-9]/g, '').slice(0, 12))}
-                    style={styles.modalInput}
-                    placeholder="Chairperson PIN"
-                    placeholderTextColor="#94a3b8"
-                    keyboardType="number-pad"
-                    secureTextEntry
-                    maxLength={12}
-                    editable={!corrBusy}
-                    autoCorrect={false}
-                  />
+                  <View style={styles.modalPinRow}>
+                    <TextInput
+                      value={corrPin}
+                      onChangeText={(v) => setCorrPin(v.replace(/[^0-9]/g, '').slice(0, 12))}
+                      style={[styles.modalInput, styles.modalPinInput]}
+                      placeholder="Chairperson PIN"
+                      placeholderTextColor="#94a3b8"
+                      keyboardType="number-pad"
+                      secureTextEntry={!corrPinVisible}
+                      maxLength={12}
+                      editable={!corrBusy}
+                      autoCorrect={false}
+                    />
+                    <TouchableOpacity onPress={() => setCorrPinVisible((v) => !v)} style={styles.eyeButton} disabled={corrBusy}>
+                      <Text style={styles.eyeText}>{corrPinVisible ? '🙈 Hide' : '👁 Show'}</Text>
+                    </TouchableOpacity>
+                  </View>
                   <TouchableOpacity disabled={corrBusy} onPress={() => { void verifyCorrectionPin(); }} style={[styles.primary, corrBusy && styles.disabled]}>
                     {corrBusy ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>VERIFY CHAIRPERSON PIN</Text>}
                   </TouchableOpacity>
@@ -1221,82 +1171,81 @@ export default function HistoricalMigrationReviewScreen({
     </Modal>
   );
 
-  return (
-    <SafeAreaView style={styles.safe}>
-      <KeyboardAvoidingView style={styles.keyboardArea} behavior={Platform.OS === 'ios' ? 'padding' : 'height'} keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}>
-        <View style={styles.fixedTools}>
-          <Text style={styles.stickyTitle}>Check All Records · {bookName || 'Old Book'}</Text>
-          <View style={styles.stickyTotals}>
-            <Text style={styles.stickyTotalsTitle}>Group Totals · {totals.allConfirmed ? 'CONFIRMED' : 'POSTED'}</Text>
-            <Text style={styles.stickyTotalsLine}>Members {totals.members} · Savings {cur()} {view.savings.toLocaleString()} · Previous Loan {cur()} {view.previousLoan.toLocaleString()}</Text>
-            <Text style={styles.stickyTotalsLine}>Current Loan {cur()} {view.currentLoan.toLocaleString()} · Paid {cur()} {view.paid.toLocaleString()} · Fines {cur()} {view.fines.toLocaleString()} · Insurance {cur()} {view.insurance.toLocaleString()}</Text>
-          </View>
-          <View style={styles.searchRow}>
-            <TextInput
-              value={searchText}
-              onChangeText={setSearchText}
-              placeholder="Search member by name..."
-              placeholderTextColor="#94a3b8"
-              style={styles.searchInput}
-              autoCorrect={false}
-            />
-            {!!searchText && <TouchableOpacity onPress={() => setSearchText('')} style={styles.clearSearch}><Text style={styles.clearSearchText}>×</Text></TouchableOpacity>}
-          </View>
-          <View style={styles.jumpRow}>
-            <Text style={styles.jumpLabel}>Jump A-Z</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-              <TouchableOpacity onPress={() => setJumpLetter('')} style={[styles.letterButton, !jumpLetter && styles.letterButtonOn]}><Text style={styles.letterText}>ALL</Text></TouchableOpacity>
-              {letters.map((letter) => <TouchableOpacity key={letter} onPress={() => setJumpLetter(letter)} style={[styles.letterButton, jumpLetter === letter && styles.letterButtonOn]}><Text style={styles.letterText}>{letter}</Text></TouchableOpacity>)}
+  const pinModal = (
+    <Modal visible={showPin} transparent animationType="slide" onRequestClose={() => {
+      if (!verifying) { setShowPin(false); setPin(''); setPinVisible(false); }
+    }}>
+      <View style={styles.modalOverlay}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 24 : 0}
+          style={styles.modalWrap}
+        >
+          <View style={styles.pinModalCard}>
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+              contentContainerStyle={styles.pinModalContent}
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={styles.pinTitle}>{pendingAction === 'edit' ? 'Chairperson PIN required to edit' : 'Chairperson PIN required to confirm'}</Text>
+              <Text style={styles.label}>Chairperson PIN (6–12 digits)</Text>
+              <View style={styles.pinInputRow}>
+                <TextInput
+                  value={pin}
+                  onChangeText={(value) => setPin(value.replace(/[^0-9]/g, '').slice(0, 12))}
+                  style={styles.pinInput}
+                  placeholder="Enter Chairperson PIN"
+                  placeholderTextColor="#94a3b8"
+                  keyboardType="number-pad"
+                  secureTextEntry={!pinVisible}
+                  maxLength={12}
+                  editable={!verifying}
+                  autoCorrect={false}
+                  autoFocus
+                />
+                <TouchableOpacity onPress={() => setPinVisible((visible) => !visible)} style={styles.eyeButton} disabled={verifying}>
+                  <Text style={styles.eyeText}>{pinVisible ? '🙈 Hide' : '👁 Show'}</Text>
+                </TouchableOpacity>
+              </View>
+              <TouchableOpacity disabled={verifying} onPress={() => { void confirmWithPin(); }} style={[styles.primary, verifying && styles.disabled]}>
+                {verifying ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.primaryText}>{pendingAction === 'edit' ? 'UNLOCK EDITING' : 'VERIFY CHAIRPERSON PIN'}</Text>}
+              </TouchableOpacity>
+              <TouchableOpacity disabled={verifying} onPress={() => { setShowPin(false); setPin(''); setPinVisible(false); }} style={styles.secondary}>
+                <Text style={styles.secondaryText}>Cancel</Text>
+              </TouchableOpacity>
             </ScrollView>
           </View>
-        </View>
-        <FlatList
-          ref={listRef}
-          data={filteredMembers}
-          keyExtractor={(m) => String(m.id)}
-          renderItem={renderMember}
-          extraData={{ expandedMembers, summaries, draftsByMember, logsByMember, view, filteredMembers }}
-          ListHeaderComponent={header}
-          ListFooterComponent={footer}
-          onScroll={(event) => setTopVisible(event.nativeEvent.contentOffset.y > 300)}
-          scrollEventThrottle={16}
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-          showsVerticalScrollIndicator={true}
-          initialNumToRender={15}
-          maxToRenderPerBatch={15}
-          windowSize={10}
-          removeClippedSubviews={true}
-        />
-      </KeyboardAvoidingView>
+        </KeyboardAvoidingView>
+      </View>
+    </Modal>
+  );
+
+  return (
+    <SafeAreaView style={styles.safe}>
+      <ScrollView
+        style={styles.mainScroll}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        showsVerticalScrollIndicator={true}
+      >
+        {header}
+        {members.map((member) => (
+          <View key={member.id}>{renderMember({ item: member })}</View>
+        ))}
+        {footer}
+      </ScrollView>
+      {pinModal}
       {correctionModal}
-      {topVisible && <TouchableOpacity style={styles.topButton} onPress={() => listRef.current?.scrollToOffset({ offset: 0, animated: true })}><Text style={styles.topButtonText}>↑ Top</Text></TouchableOpacity>}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#f3f6f4' },
-  keyboardArea: { flex: 1 },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
+  mainScroll: { flex: 1 },
   content: { flexGrow: 1, padding: 13, paddingBottom: 110 },
-  fixedTools: { backgroundColor: '#f3f6f4', paddingHorizontal: 13, paddingTop: 8, paddingBottom: 6, zIndex: 5 },
-  stickyTitle: { color: '#14532d', fontSize: 14, fontWeight: '800', marginBottom: 6 },
-  stickyTotals: { backgroundColor: '#eff6ff', borderWidth: 1, borderColor: '#93c5fd', borderRadius: 9, padding: 8, marginBottom: 7 },
-  stickyTotalsTitle: { color: '#1e3a8a', fontSize: 11, fontWeight: '800' },
-  stickyTotalsLine: { color: '#334155', fontSize: 10, marginTop: 3 },
-  searchRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10, minHeight: 46 },
-  searchInput: { flex: 1, paddingHorizontal: 12, color: '#111827', fontSize: 14, minHeight: 44 },
-  clearSearch: { paddingHorizontal: 14, paddingVertical: 8 },
-  clearSearchText: { fontSize: 23, color: '#64748b' },
-  jumpRow: { flexDirection: 'row', alignItems: 'center', marginTop: 7, gap: 8 },
-  jumpLabel: { fontSize: 11, color: '#475569', fontWeight: '700' },
-  letterButton: { minWidth: 30, paddingHorizontal: 8, paddingVertical: 6, marginRight: 4, borderRadius: 7, backgroundColor: '#e2e8f0', alignItems: 'center' },
-  letterButtonOn: { backgroundColor: '#166534' },
-  letterText: { fontSize: 11, color: '#fff', fontWeight: '800' },
-  topButton: { position: 'absolute', right: 18, bottom: 24, backgroundColor: '#14532d', paddingHorizontal: 17, paddingVertical: 12, borderRadius: 24, elevation: 5 },
-  topButtonText: { color: '#fff', fontWeight: '800' },
   back: { paddingVertical: 10 },
   backText: { color: '#166534', fontWeight: '500', fontSize: 13 },
   header: { backgroundColor: '#14532d', borderRadius: 16, padding: 17, marginBottom: 16 },
@@ -1365,8 +1314,6 @@ const styles = StyleSheet.create({
   barValue: { width: 92, fontSize: 11, fontWeight: '600', color: '#111827', textAlign: 'right' },
   graphCaption: { fontSize: 12, fontWeight: '700', color: '#166534', marginTop: 12, lineHeight: 18 },
   sourceFooter: { fontSize: 10, color: '#94a3b8', textAlign: 'center', marginTop: 14 },
-  retryButton: { marginTop: 14, backgroundColor: '#16a34a', borderRadius: 10, paddingHorizontal: 22, paddingVertical: 12 },
-  retryText: { color: '#fff', fontWeight: '700', fontSize: 14 },
   manualButton: { minHeight: 46, backgroundColor: '#fff', borderWidth: 1.5, borderColor: '#16a34a', borderRadius: 10, alignItems: 'center', justifyContent: 'center', marginTop: 12, paddingHorizontal: 12, paddingVertical: 10 },
   manualButtonText: { color: '#166534', fontSize: 13, fontWeight: '700', textAlign: 'center' },
   grandTotalCard: { backgroundColor: '#14532d', borderRadius: 12, padding: 14, marginTop: 14 },
@@ -1383,12 +1330,18 @@ const styles = StyleSheet.create({
   deletePrimary: { backgroundColor: '#b91c1c' },
   correctionNote: { fontSize: 10, color: '#94a3b8', marginTop: 6, lineHeight: 14 },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.6)', justifyContent: 'flex-end' },
-  modalWrap: { maxHeight: '92%' },
-  modalCard: { backgroundColor: '#fff', borderTopLeftRadius: 18, borderTopRightRadius: 18, padding: 16, maxHeight: '100%' },
+  modalWrap: { width: '100%', maxHeight: '88%', flexShrink: 1, justifyContent: 'flex-end' },
+  modalCard: { backgroundColor: '#fff', borderTopLeftRadius: 18, borderTopRightRadius: 18, padding: 16, maxHeight: '100%', flexShrink: 1 },
+  modalScroll: { flexShrink: 1 },
+  modalScrollContent: { paddingBottom: 24 },
+  pinModalCard: { backgroundColor: '#fff', borderTopLeftRadius: 18, borderTopRightRadius: 18, padding: 18, maxHeight: '100%' },
+  pinModalContent: { paddingBottom: 18 },
   modalTitle: { fontSize: 17, fontWeight: '800', color: '#14532d' },
   modalSub: { fontSize: 13, fontWeight: '700', color: '#111827', marginTop: 6 },
   trustLine: { fontSize: 11, color: '#166534', marginTop: 4, fontWeight: '600' },
   modalInput: { borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 15, color: '#111827', backgroundColor: '#fff' },
+  modalPinRow: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10, backgroundColor: '#fff', marginTop: 4 },
+  modalPinInput: { flex: 1, minWidth: 0, borderWidth: 0 },
   modalMultiline: { minHeight: 70, textAlignVertical: 'top', marginTop: 8 },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   chip: { borderWidth: 1, borderColor: '#16a34a', borderRadius: 16, paddingHorizontal: 10, paddingVertical: 6 },
