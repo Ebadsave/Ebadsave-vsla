@@ -444,25 +444,22 @@ jobs:
 
           ./gradlew \
             -I "$RUNNER_TEMP/ebadsave-gradle.init.gradle" \
-            assembleRelease bundleRelease \
+            assembleRelease \
             --no-daemon \
             --stacktrace
 
-      - name: Verify APK and AAB, signatures, architectures, and size
+      - name: Verify 32-bit APK, signature, architecture, and size
         shell: bash
         run: |
           set -euo pipefail
 
           APK="android/app/build/outputs/apk/release/app-release.apk"
-          AAB="android/app/build/outputs/bundle/release/app-release.aab"
 
-          for FILE in "$APK" "$AAB"; do
-            if [ ! -f "$FILE" ]; then
-              echo "ERROR: Expected release artifact was not created: $FILE"
-              find android/app/build/outputs -type f \( -name "*.apk" -o -name "*.aab" \) || true
-              exit 1
-            fi
-          done
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Expected release APK was not created: $APK"
+            find android/app/build/outputs -type f -name "*.apk" || true
+            exit 1
+          fi
 
           APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
@@ -507,39 +504,35 @@ jobs:
           echo "SUCCESS: APK package name is $PACKAGE_NAME."
 
           unzip -Z1 "$APK" > "$RUNNER_TEMP/ebadsave-apk-entries.txt"
-          unzip -Z1 "$AAB" > "$RUNNER_TEMP/ebadsave-aab-entries.txt"
 
-          for ABI in arm64-v8a armeabi-v7a; do
-            if ! grep -q "^lib/$ABI/" "$RUNNER_TEMP/ebadsave-apk-entries.txt"; then
-              echo "ERROR: APK is missing required ABI: $ABI"
-              exit 1
-            fi
-            if ! grep -q "^base/lib/$ABI/" "$RUNNER_TEMP/ebadsave-aab-entries.txt"; then
-              echo "ERROR: AAB is missing required ABI: $ABI"
-              exit 1
-            fi
-            echo "SUCCESS: APK and AAB both contain $ABI."
-          done
+          if ! grep -q "^lib/armeabi-v7a/" "$RUNNER_TEMP/ebadsave-apk-entries.txt"; then
+            echo "ERROR: APK is missing the required 32-bit ABI: armeabi-v7a"
+            exit 1
+          fi
+
+          if grep -q "^lib/arm64-v8a/" "$RUNNER_TEMP/ebadsave-apk-entries.txt"; then
+            echo "ERROR: APK unexpectedly contains arm64-v8a; this build must be 32-bit only."
+            exit 1
+          fi
+
+          echo "SUCCESS: APK contains armeabi-v7a only."
 
           LIMIT=30000000
-          for FILE in "$APK" "$AAB"; do
-            SIZE=$(stat -c%s "$FILE")
-            SIZE_MB=$(awk -v size="$SIZE" 'BEGIN { printf "%.2f", size / 1000000 }')
-            echo "$(basename "$FILE") size: ${SIZE_MB} MB (${SIZE} bytes)"
-            if [ "$SIZE" -gt "$LIMIT" ]; then
-              echo "ERROR: $(basename "$FILE") exceeds the 30,000,000-byte maximum."
-              exit 1
-            fi
-          done
+          SIZE=$(stat -c%s "$APK")
+          SIZE_MB=$(awk -v size="$SIZE" 'BEGIN { printf "%.2f", size / 1000000 }')
+          echo "$(basename "$APK") size: ${SIZE_MB} MB (${SIZE} bytes)"
 
-          echo "SUCCESS: APK and AAB are each within the 30,000,000-byte maximum."
+          if [ "$SIZE" -gt "$LIMIT" ]; then
+            echo "ERROR: app-release.apk exceeds the 30,000,000-byte maximum."
+            exit 1
+          fi
 
-      - name: Upload Google Play AAB and release APK
+          echo "SUCCESS: 32-bit APK is within the 30,000,000-byte maximum."
+
+      - name: Upload 32-bit release APK
         uses: actions/upload-artifact@v4
         with:
-          name: Ebadsave-vsla-google-play-release
-          path: |
-            android/app/build/outputs/apk/release/app-release.apk
-            android/app/build/outputs/bundle/release/app-release.aab
+          name: Ebadsave-vsla-32bit-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
