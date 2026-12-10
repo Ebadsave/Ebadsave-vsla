@@ -92,6 +92,7 @@ export type VSLASetupRuleRecord = {
   allow_social_fund_for_loans: number;
   allow_external_fund_for_loans: number;
   allow_fines_for_loans: number;
+  allow_other_income_for_loans: number;
   meeting_frequency: string;
   meeting_start_date: string | null;
   cycle_duration_months: number;
@@ -293,6 +294,7 @@ export type VSLASetupRuleUpdates = {
   allowSocialFundForLoans?: boolean | number;
   allowExternalFundForLoans?: boolean | number;
   allowFinesForLoans?: boolean | number;
+  allowOtherIncomeForLoans?: boolean | number;
   meetingFrequency?: string;
   meetingStartDate?: string | null;
   cycleDurationMonths?: number;
@@ -365,6 +367,7 @@ export type MeetingTransactionSummary = {
   loanRepayment: number;
   socialFund: number;
   externalFund: number;
+  otherIncome: number;
   directLoanFundIncome: number;
   loanDisbursement: number;
   loanFundCollections: number;
@@ -622,6 +625,7 @@ function isFinancialAccountType(
 export type TotalFundBreakdown = {
   previousBox: number;
   cashInBox: number;
+  loanFund: number;
   loansOut: number;
   totalFund: number;
   hasPreviousBoxCount: boolean;
@@ -630,10 +634,9 @@ export type TotalFundBreakdown = {
 /**
  * Canonical group fund formula used by Home and Financial Summary.
  *
- * Cash in Box = previous box count + savings + loan repayments (principal
- * and interest) + paid fines + other income + eligible social fund
- * - principal issued - expenditure.
- *
+ * Cash in Box = physical cash, including funds the group has chosen to keep
+ * separate, less loan principal issued and expenditure.
+ * Loan Fund = the portion eligible for lending under the group's Setup Rules.
  * Total Fund = Cash in Box + outstanding loans (principal + interest).
  * Insurance is deliberately excluded.
  */
@@ -715,6 +718,18 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
     Number(setup?.allow_social_fund_for_loans ?? 0) === 1
       ? accounts.social_fund || 0
       : 0;
+  const externalFundForLoans =
+    Number(setup?.allow_external_fund_for_loans ?? 0) === 1
+      ? accounts.external_fund || 0
+      : 0;
+  const finesForLoans =
+    Number(setup?.allow_fines_for_loans ?? 1) === 1
+      ? Number(paidFinesRow?.total) || 0
+      : 0;
+  const otherIncomeForLoans =
+    Number(setup?.allow_other_income_for_loans ?? 1) === 1
+      ? manual.other_income || 0
+      : 0;
 
   // Each member's outstanding balance is principal + accrued interest -
   // repayments. Keep interest in Loans Out: it is owed by the member and is
@@ -748,13 +763,31 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
     repayments +
     paidFines +
     income +
-    socialFundForLoans -
+    (accounts.social_fund || 0) -
     loanIssuedPrincipal -
     expenditure;
+
+  // Loan Fund is the portion of the group's cash eligible for lending.
+  // Separate fines, social fund, external funds and other income remain in
+  // Cash in Box / Total Fund but are excluded from the lending pool.
+  const loanFund = Math.max(
+    0,
+    previousBox +
+      savings +
+      repayments +
+      finesForLoans +
+      socialFundForLoans +
+      externalFundForLoans +
+      otherIncomeForLoans +
+      (Number(directIncomeRow?.total) || 0) -
+      loanIssuedPrincipal -
+      expenditure,
+  );
 
   return {
     previousBox,
     cashInBox,
+    loanFund,
     loansOut,
     totalFund: cashInBox + loansOut,
     hasPreviousBoxCount: boxRow !== null,
@@ -1278,6 +1311,7 @@ status TEXT NOT NULL DEFAULT 'active',
       allow_social_fund_for_loans INTEGER NOT NULL DEFAULT 0,
       allow_external_fund_for_loans INTEGER NOT NULL DEFAULT 0,
       allow_fines_for_loans INTEGER NOT NULL DEFAULT 1,
+      allow_other_income_for_loans INTEGER NOT NULL DEFAULT 1,
       meeting_frequency TEXT NOT NULL DEFAULT 'weekly',
       meeting_start_date TEXT,
       cycle_duration_months INTEGER NOT NULL DEFAULT 12,
@@ -2328,6 +2362,13 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(
     db,
     'vsla_setup_rules',
+    'allow_other_income_for_loans',
+    'INTEGER NOT NULL DEFAULT 1',
+  );
+
+  await addColumnIfMissing(
+    db,
+    'vsla_setup_rules',
     'share_out_methodology',
     "TEXT NOT NULL DEFAULT 'savings_based'",
   );
@@ -2884,7 +2925,7 @@ export type FundBreakdown = {
   externalLoan: number;           // external loans received (old book / entered)
   expenditure: number;            // manual expenditure + confirmed old-book "money spent"
   usedBox: number;                // shown for information, NOT part of the formula
-  loanFund: number | null;        // = cash counted in the box. Expenditure is NOT taken off it.
+  loanFund: number | null;        // eligible lending pool after Setup Rules and expenditure.
   currentLoan: number;
   finesFund: number;
   insuranceFund: number;          // kept SEPARATE: it is not part of Fund Balance
@@ -2930,7 +2971,7 @@ export async function getFundBreakdown(
   const pending = !totalFund.hasPreviousBoxCount;
   return {
     loanFundPending: pending, cashInBox, income, externalLoan, expenditure, usedBox,
-    loanFund: cashInBox, currentLoan: totalFund.loansOut, finesFund: hist.fines,
+    loanFund: totalFund.loanFund, currentLoan: totalFund.loansOut, finesFund: hist.fines,
     insuranceFund: hist.insurance, fundBalance: totalFund.totalFund,
   };
 }
@@ -5737,6 +5778,11 @@ export async function updateVSLASetupRules(
       ? Number(current.allow_fines_for_loans ?? 1)
       : data.allowFinesForLoans ? 1 : 0;
 
+  const allowOtherIncomeForLoans =
+    data.allowOtherIncomeForLoans === undefined
+      ? Number(current.allow_other_income_for_loans ?? 1)
+      : data.allowOtherIncomeForLoans ? 1 : 0;
+
   const meetingFrequency =
     normalizeText(
       data.meetingFrequency ??
@@ -5985,6 +6031,7 @@ export async function updateVSLASetupRules(
        allow_social_fund_for_loans = ?,
        allow_external_fund_for_loans = ?,
        allow_fines_for_loans = ?,
+       allow_other_income_for_loans = ?,
        meeting_frequency = ?,
        meeting_start_date = ?,
        cycle_duration_months = ?,
@@ -6014,6 +6061,7 @@ export async function updateVSLASetupRules(
     allowSocialFundForLoans,
     allowExternalFundForLoans,
     allowFinesForLoans,
+    allowOtherIncomeForLoans,
     meetingFrequency,
     meetingStartDate,
     cycleDurationMonths,
@@ -7319,7 +7367,7 @@ export async function getHomeDashboardSummary(
     const loanFundPending = breakdown.loanFundPending;
     return {
       savings: financial.savings,
-      loanFund: totalFund.cashInBox,
+      loanFund: totalFund.loanFund,
       loanRepayment: financial.loanRepayment,
       socialFund: financial.socialFund,
       fines: financial.fines,
@@ -7352,7 +7400,7 @@ export async function getHomeDashboardSummary(
     ...financial,
     // One canonical formula shared with Financial Summary.
     fundBalance: totalFund.totalFund,
-    loanFund: totalFund.cashInBox,
+    loanFund: totalFund.loanFund,
     loansOut,
     outstandingFines,
     ...common,
@@ -10927,6 +10975,8 @@ export async function getMeetingTransactionSummary(
     Number(setup?.allow_external_fund_for_loans ?? 0) === 1;
   const allowFinesForLoans =
     Number(setup?.allow_fines_for_loans ?? 1) === 1;
+  const allowOtherIncomeForLoans =
+    Number(setup?.allow_other_income_for_loans ?? 1) === 1;
 
   const rows = await db.getAllAsync<{
     account_type: string;
@@ -10954,11 +11004,22 @@ export async function getMeetingTransactionSummary(
   let loanRepayment = 0;
   let socialFund = 0;
   let externalFund = 0;
+  const otherIncomeRow = meeting
+    ? await db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total
+         FROM manual_fund_entries
+         WHERE meeting_id = ? AND group_id = ? AND is_deleted = 0
+           AND category = 'other_income'`,
+        meetingId,
+        meeting.group_id,
+      )
+    : null;
+  const otherIncome = Number(otherIncomeRow?.total) || 0;
   let directLoanFundIncome = 0;
   let loanDisbursement = 0;
   let miscellaneousExpense = 0;
   let insuranceFund = 0;
-  let totalCollected = 0;
+  let totalCollected = otherIncome;
 
   for (const row of rows) {
     const amount = Number(row.amount) || 0;
@@ -11041,6 +11102,7 @@ export async function getMeetingTransactionSummary(
     loanRepayment +
     (allowSocialFundForLoans ? socialFund : 0) +
     (allowExternalFundForLoans ? externalFund : 0) +
+    (allowOtherIncomeForLoans ? otherIncome : 0) +
     directLoanFundIncome;
   const loanFund = Math.max(0, loanFundCollections - loanDisbursement);
 
@@ -11050,6 +11112,7 @@ export async function getMeetingTransactionSummary(
     loanRepayment,
     socialFund,
     externalFund,
+    otherIncome,
     directLoanFundIncome,
     loanDisbursement,
     loanFundCollections,
@@ -11157,6 +11220,15 @@ async function recalculateFinancialAccountsForGroup(
     Number(setup?.allow_external_fund_for_loans ?? 0) === 1;
   const allowFinesForLoans =
     Number(setup?.allow_fines_for_loans ?? 1) === 1;
+  const allowOtherIncomeForLoans =
+    Number(setup?.allow_other_income_for_loans ?? 1) === 1;
+  const otherIncomeRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category = 'other_income'`,
+    groupId,
+  );
+  const otherIncome = Number(otherIncomeRow?.total) || 0;
 
   balances.loan_fund = Math.max(
     0,
@@ -11164,6 +11236,7 @@ async function recalculateFinancialAccountsForGroup(
       (allowFinesForLoans ? balances.fines : 0) +
       (allowSocialFundForLoans ? balances.social_fund : 0) +
       (allowExternalFundForLoans ? balances.external_fund : 0) +
+      (allowOtherIncomeForLoans ? otherIncome : 0) +
       balances.loan_fund +
       balances.loan_repayment -
       issuedAmount,
@@ -11237,7 +11310,7 @@ export async function getFinancialSummary(
   const totalFund = await getTotalFund(groupId);
   return {
     ...partial,
-    loanFund: totalFund.cashInBox,
+    loanFund: totalFund.loanFund,
     fundBalance: totalFund.totalFund,
   };
 }
