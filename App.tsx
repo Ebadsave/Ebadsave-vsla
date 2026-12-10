@@ -333,6 +333,9 @@ export default function App() {
         initialRouteName="Onboarding"
         screenOptions={{
           headerShown: false,
+          // Avoid spending time on long stack animations when moving
+          // between the app's working screens.
+          animation: 'none',
         }}
       >
         <Stack.Screen name="Onboarding" component={OnboardingScreen} />
