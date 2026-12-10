@@ -20,8 +20,6 @@ import {
   getMemberFines,
   getMemberSavings,
   getMeetingAttendanceStatuses,
-  getHomeDashboardSummary,
-  getFinancialTransactions,
   getUndoableMeetingTransactions,
   reverseFinancialTransaction,
   getMemberLoanBalance,
@@ -124,6 +122,7 @@ export default function FinancialTransactionsScreen() {
   const [groupMemberCount, setGroupMemberCount] = useState(0);
   const [listScrollOffset, setListScrollOffset] = useState(0);
   const listScrollRef = React.useRef<ScrollView>(null);
+  const memberFinancialLoadRequest = React.useRef(0);
 
   const [shares, setShares] = useState('');
   const [loanRepayment, setLoanRepayment] = useState('');
@@ -226,21 +225,16 @@ export default function FinancialTransactionsScreen() {
 
   const loadMemberFinancialData = useCallback(
     async (memberId: number) => {
+      const requestId = ++memberFinancialLoadRequest.current;
       const [loan, fines] = await Promise.all([
-        getMemberLoanBalance(
-          groupId,
-          memberId,
-        ),
-        getMemberFines(
-          groupId,
-          memberId,
-        ),
+        getMemberLoanBalance(groupId, memberId),
+        getMemberFines(groupId, memberId),
       ]);
 
-      setLoanBalance(
-        Number(loan.balance) || 0,
-      );
+      // Do not let an earlier member's slower query overwrite the new selection.
+      if (requestId !== memberFinancialLoadRequest.current) return;
 
+      setLoanBalance(Number(loan.balance) || 0);
       setMemberFines(fines);
     },
     [groupId],
@@ -272,16 +266,10 @@ export default function FinancialTransactionsScreen() {
         );
       }
 
-      const [
-        memberRows,
-        rules,
-        attendanceRows,
-        dashboardSummary,
-      ] = await Promise.all([
+      const [memberRows, rules, attendanceRows] = await Promise.all([
         getMembersByGroupId(groupId),
         getVSLASetupRules(groupId),
         getMeetingAttendanceStatuses(activeMeetingId),
-        getHomeDashboardSummary(groupId),
       ]);
 
       const activeMembers =
@@ -308,9 +296,8 @@ export default function FinancialTransactionsScreen() {
           String(attendance.attendance_status || '').toLowerCase();
       }
 
-      const [savingsRows, allTransactions, undoableTransactions] = await Promise.all([
+      const [savingsRows, undoableTransactions] = await Promise.all([
         Promise.all(activeMembers.map(async (member) => [member.id, await getMemberSavings(groupId, member.id)] as const)),
-        getFinancialTransactions(groupId),
         getUndoableMeetingTransactions(activeMeetingId),
       ]);
 
@@ -330,12 +317,11 @@ export default function FinancialTransactionsScreen() {
       setDoneMemberIds(transactionDoneUpdates);
 
       const today = new Date();
-      const localToday = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
       const savingsByMember: Record<number, { total: number; today: number }> = {};
       for (const [memberId, total] of savingsRows) {
         savingsByMember[memberId] = { total: Number(total) || 0, today: 0 };
       }
-      for (const transaction of allTransactions as any[]) {
+      for (const transaction of undoableTransactions as any[]) {
         if (
           Number(transaction.meeting_id) === Number(activeMeetingId) &&
           transaction.account_type === 'savings' &&
@@ -355,16 +341,12 @@ export default function FinancialTransactionsScreen() {
       setMembers(activeMembers);
       setSetupRules(rules);
       setAttendanceStatuses(nextAttendance);
-      setGroupSavings(Number(dashboardSummary.savings) || 0);
-      setGroupMemberCount(Number(dashboardSummary.members) || activeMembers.length);
+      // Group savings is the sum of the already-loaded member savings values.
+      // This avoids running the full Home dashboard/loan-balance calculation
+      // just to open the collection screen.
+      setGroupSavings(savingsRows.reduce((sum, [, total]) => sum + (Number(total) || 0), 0));
+      setGroupMemberCount(activeMembers.length);
 
-      if (
-        selectedMemberId !== null &&
-        !activeMembers.some((member) => member.id === selectedMemberId)
-      ) {
-        setSelectedMemberId(null);
-        setScreen('list');
-      }
     } catch (error) {
       Alert.alert(
         'Financial Transactions',
@@ -377,7 +359,6 @@ export default function FinancialTransactionsScreen() {
     }
   }, [
     groupId,
-    selectedMemberId,
     suppliedMeetingId,
   ]);
 
@@ -393,6 +374,8 @@ export default function FinancialTransactionsScreen() {
     setSocialFund('');
     setInsurance('');
     setFinePayment('');
+    setLoanBalance(0);
+    setMemberFines([]);
 
     if (meetingId) {
       try {
@@ -694,10 +677,56 @@ export default function FinancialTransactionsScreen() {
         }
       }
 
-      try {
-        await loadData();
-      } catch {
-        // Keep the saved transaction even if refreshing the screen fails.
+      // Update this member and the group totals locally. A full loadData()
+      // here re-queries every member, the dashboard and the group's entire
+      // transaction history after every single payment.
+      const savedMemberId = Number(selectedMemberId);
+      const savedSavings = successfulPayments.includes('Savings');
+      const savedRepayment = successfulPayments.includes('Loan repayment');
+      const savedFine = successfulPayments.includes('Fine payment');
+
+      if (savedSavings) {
+        setMemberSavings((current) => {
+          const previous = current[savedMemberId] ?? { total: 0, today: 0 };
+          return {
+            ...current,
+            [savedMemberId]: {
+              // Financial collection rows are stored as negative amounts;
+              // keep the same sign convention as getMemberSavings().
+              total: previous.total - savingsAmount,
+              today: previous.today - savingsAmount,
+            },
+          };
+        });
+        setGroupSavings((current) => current - savingsAmount);
+      }
+      if (savedRepayment) {
+        setLoanBalance((current) => Math.max(0, current - loanAmount));
+      }
+      if (savedFine) {
+        setMemberFines((current) => {
+          let remaining = finePaymentAmount;
+          return current.map((fine) => {
+            const outstanding = Math.max(0, Number(fine.outstanding_amount) || 0);
+            const applied = Math.min(outstanding, remaining);
+            remaining -= applied;
+            return {
+              ...fine,
+              outstanding_amount: outstanding - applied,
+              amount_paid: (Number(fine.amount_paid) || 0) + applied,
+            };
+          });
+        });
+      }
+
+      if (successfulPayments.length > 0) {
+        setDoneMemberIds((current) => ({ ...current, [savedMemberId]: true }));
+        try {
+          const currentMeetingTransactions = await getUndoableMeetingTransactions(meetingId);
+          setMeetingTransactions(currentMeetingTransactions as any[]);
+        } catch (refreshError) {
+          console.warn('Could not refresh current meeting transaction list:', refreshError);
+        }
       }
 
       setSaving(false);
@@ -720,11 +749,9 @@ export default function FinancialTransactionsScreen() {
         return;
       }
 
-      const savedMemberId = selectedMemberId;
       const savedAttendance = attendanceStatuses[Number(savedMemberId)] || '';
       const isCourtesyPayment = savedAttendance !== 'present' && savedAttendance !== 'late';
       const savedIndex = presentMembers.findIndex((member) => member.id === savedMemberId);
-      setDoneMemberIds((current) => ({ ...current, [Number(savedMemberId)]: true }));
 
       // Courtesy payments never change Roll Call and return to the list for the secretary
       // to choose the next member. Present/Late members keep the automatic next-member flow.

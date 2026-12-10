@@ -110,7 +110,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
       Alert.alert('No Current Meeting', 'Start a meeting before collecting member savings.');
       return;
     }
-    navigation.navigate('Savings', { groupId, executiveMemberId, meetingId: meeting.id });
+    navigation.navigate('FinancialTransactions', { groupId, meetingId: meeting.id, executiveMemberId });
   };
 
   const openMiscellaneousTransactions = () => {
