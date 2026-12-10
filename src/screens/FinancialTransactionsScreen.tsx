@@ -113,6 +113,8 @@ export default function FinancialTransactionsScreen() {
   const [endingMeeting, setEndingMeeting] = useState(false);
   const [memberSavings, setMemberSavings] = useState<Record<number, { total: number; today: number }>>({});
   const [meetingTransactions, setMeetingTransactions] = useState<any[]>([]);
+  const [undoingTransactionIds, setUndoingTransactionIds] = useState<number[]>([]);
+  const undoInFlightRef = React.useRef<Set<number>>(new Set());
 
   const [screen, setScreen] = useState<'list' | 'member' | 'totals'>('list');
   const [searchText, setSearchText] = useState('');
@@ -677,9 +679,10 @@ export default function FinancialTransactionsScreen() {
         }
       }
 
-      // Update this member and the group totals locally. A full loadData()
-      // here re-queries every member, the dashboard and the group's entire
-      // transaction history after every single payment.
+      // Update this member and the group totals locally. Savings transactions
+      // are recorded by recordFinancialIncome() as POSITIVE amounts, and
+      // getMemberSavings() sums those positive amounts. Add the saved amount
+      // to both displayed totals immediately; do not subtract it.
       const savedMemberId = Number(selectedMemberId);
       const savedSavings = successfulPayments.includes('Savings');
       const savedRepayment = successfulPayments.includes('Loan repayment');
@@ -691,14 +694,14 @@ export default function FinancialTransactionsScreen() {
           return {
             ...current,
             [savedMemberId]: {
-              // Financial collection rows are stored as negative amounts;
-              // keep the same sign convention as getMemberSavings().
-              total: previous.total - savingsAmount,
-              today: previous.today - savingsAmount,
+              // recordFinancialIncome() stores savings as positive amounts,
+              // matching the SUM(amount) used by getMemberSavings().
+              total: previous.total + savingsAmount,
+              today: previous.today + savingsAmount,
             },
           };
         });
-        setGroupSavings((current) => current - savingsAmount);
+        setGroupSavings((current) => current + savingsAmount);
       }
       if (savedRepayment) {
         setLoanBalance((current) => Math.max(0, current - loanAmount));
@@ -832,25 +835,86 @@ export default function FinancialTransactionsScreen() {
   };
 
   const handleUndoTransaction = (transaction: any) => {
+    const transactionId = Number(transaction.id);
+    if (!Number.isInteger(transactionId) || transactionId <= 0 || undoInFlightRef.current.has(transactionId)) {
+      return;
+    }
+
     Alert.alert(
       'Undo transaction?',
-      `Reverse ${transaction.transaction_type.replace(/_/g, ' ')} of ${currency} ${formatMoney(Math.abs(Number(transaction.amount) || 0))}? The original record will remain in the audit history.`,
+      `Reverse ${String(transaction.transaction_type || 'transaction').replace(/_/g, ' ')} of ${currency} ${formatMoney(Math.abs(Number(transaction.amount) || 0))}? The original record will remain in the audit history.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Undo',
           style: 'destructive',
           onPress: async () => {
+            // Lock synchronously before starting the async database operation.
+            // This prevents rapid taps or duplicate alert callbacks undoing twice.
+            if (undoInFlightRef.current.has(transactionId)) return;
+            undoInFlightRef.current.add(transactionId);
+            setUndoingTransactionIds((current) => [...current, transactionId]);
+
             try {
               await reverseFinancialTransaction(
-                Number(transaction.id),
+                transactionId,
                 'Transaction reversed by group executive through Financial Transactions',
                 null,
               );
-              await loadData();
-              Alert.alert('Transaction reversed', 'The transaction was reversed and the balances were refreshed.');
+
+              const reversedAmount = Math.abs(Number(transaction.amount) || 0);
+              const memberId = transaction.member_id == null ? null : Number(transaction.member_id);
+              const isSavings = transaction.account_type === 'savings' && transaction.transaction_type === 'savings_contribution';
+              const transactionDate = typeof transaction.created_at === 'string' ? new Date(transaction.created_at) : null;
+              const isToday = !!transactionDate && !Number.isNaN(transactionDate.getTime()) && transactionDate.toDateString() === new Date().toDateString();
+
+              // One successful reversal changes each displayed savings total once.
+              // The database reversal marks the original transaction reversed;
+              // do not apply another deduction after refreshing the screen.
+              if (isSavings && memberId !== null) {
+                setMemberSavings((current) => {
+                  const previous = current[memberId] ?? { total: 0, today: 0 };
+                  return {
+                    ...current,
+                    [memberId]: {
+                      total: Math.max(0, previous.total - reversedAmount),
+                      today: isToday ? Math.max(0, previous.today - reversedAmount) : previous.today,
+                    },
+                  };
+                });
+                setGroupSavings((current) => Math.max(0, current - reversedAmount));
+              }
+
+              const remainingTransactions = meetingTransactions.filter((item) => Number(item.id) !== transactionId);
+              setMeetingTransactions(remainingTransactions);
+              if (memberId !== null) {
+                const stillHasPayment = remainingTransactions.some((item) =>
+                  Number(item.member_id) === memberId && /(savings|repayment|social|insurance|fine_payment)/i.test(String(item.transaction_type || '')),
+                );
+                if (!stillHasPayment) {
+                  setDoneMemberIds((current) => {
+                    const next = { ...current };
+                    delete next[memberId];
+                    return next;
+                  });
+                }
+              }
+
+              // Refresh only this meeting's undo list; do not reload member totals
+              // and deduct the same amount a second time.
+              try {
+                const refreshedTransactions = await getUndoableMeetingTransactions(Number(meetingId));
+                setMeetingTransactions(refreshedTransactions as any[]);
+              } catch {
+                // The successful reversal and local totals remain applied even
+                // if refreshing the optional undo list fails.
+              }
+              Alert.alert('Transaction reversed', 'The transaction was reversed. Member and group savings were reduced once.');
             } catch (error) {
               Alert.alert('Unable to undo', error instanceof Error ? error.message : 'The transaction could not be reversed.');
+            } finally {
+              undoInFlightRef.current.delete(transactionId);
+              setUndoingTransactionIds((current) => current.filter((id) => id !== transactionId));
             }
           },
         },
@@ -1036,7 +1100,7 @@ export default function FinancialTransactionsScreen() {
                           <Text style={styles.memberSavingsNumber} numberOfLines={2}>{String(transaction.transaction_type).replace(/_/g, ' ')}</Text>
                           <Text style={styles.transactionAmount}>{currency} {formatMoney(Math.abs(Number(transaction.amount) || 0))}</Text>
                         </View>
-                        <TouchableOpacity style={styles.undoButton} onPress={() => handleUndoTransaction(transaction)} disabled={saving || endingMeeting}>
+                        <TouchableOpacity style={styles.undoButton} onPress={() => handleUndoTransaction(transaction)} disabled={saving || endingMeeting || undoingTransactionIds.includes(Number(transaction.id))}>
                           <Text style={styles.undoButtonText}>Undo</Text>
                         </TouchableOpacity>
                       </View>
