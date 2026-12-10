@@ -139,6 +139,7 @@ insuranceContributionAmount: 0,
 allowSocialFundForLoans: false,
 allowExternalFundForLoans: false,
 allowFinesForLoans: true,
+allowOtherIncomeForLoans: true,
 meetingFrequency: 'weekly',
 meetingStartDate: toLocalDateString(getNextFirstMonday(new Date())),
 cycleDurationMonths: 12,
@@ -249,6 +250,7 @@ const current = await getVSLASetupRules(groupId);
     allowSocialFundForLoans: Boolean(current.allow_social_fund_for_loans),
     allowExternalFundForLoans: Boolean(current.allow_external_fund_for_loans),
     allowFinesForLoans: Number(current.allow_fines_for_loans ?? 1) === 1,
+    allowOtherIncomeForLoans: Number(current.allow_other_income_for_loans ?? 1) === 1,
     meetingFrequency: current.meeting_frequency,
     meetingStartDate: storedMeetingDate,
     cycleDurationMonths:  
@@ -364,6 +366,7 @@ try {
     allowSocialFundForLoans: Boolean(rules.allowSocialFundForLoans),
     allowExternalFundForLoans: Boolean(rules.allowExternalFundForLoans),
     allowFinesForLoans: Boolean(rules.allowFinesForLoans),
+    allowOtherIncomeForLoans: Boolean(rules.allowOtherIncomeForLoans),
     cycleDurationMonths:  
       Number(rules.cycleDurationMonths),  
     leadershipTermMonths:  
@@ -737,6 +740,37 @@ Setup Rules
         </Text>
         <Text style={[styles.methodOptionDescription, !Boolean(rules.allowFinesForLoans) && styles.methodOptionTitleActive]}>
           Paid fines remain in the separate Fines Fund and do not finance loans.
+        </Text>
+      </TouchableOpacity>
+    </View>
+
+    <Text style={styles.label}>Other Income Allocation (Members' Agreement)</Text>
+    <Text style={styles.description}>
+      Choose whether other income collected by the group can finance loans or must remain separate until share-out.
+    </Text>
+    <View style={styles.methodOptions}>
+      <TouchableOpacity
+        style={[styles.methodOption, Boolean(rules.allowOtherIncomeForLoans) && styles.methodOptionActive]}
+        onPress={() => updateRule('allowOtherIncomeForLoans', true)}
+        disabled={saving}
+      >
+        <Text style={[styles.methodOptionTitle, Boolean(rules.allowOtherIncomeForLoans) && styles.methodOptionTitleActive]}>
+          Add Other Income to Loan Fund
+        </Text>
+        <Text style={[styles.methodOptionDescription, Boolean(rules.allowOtherIncomeForLoans) && styles.methodOptionTitleActive]}>
+          Other income increases the money available for lending.
+        </Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={[styles.methodOption, !Boolean(rules.allowOtherIncomeForLoans) && styles.methodOptionActive]}
+        onPress={() => updateRule('allowOtherIncomeForLoans', false)}
+        disabled={saving}
+      >
+        <Text style={[styles.methodOptionTitle, !Boolean(rules.allowOtherIncomeForLoans) && styles.methodOptionTitleActive]}>
+          Keep Other Income Separate Until Share-out
+        </Text>
+        <Text style={[styles.methodOptionDescription, !Boolean(rules.allowOtherIncomeForLoans) && styles.methodOptionTitleActive]}>
+          Other income stays separate and is not used to finance loans.
         </Text>
       </TouchableOpacity>
     </View>
