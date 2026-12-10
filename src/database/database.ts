@@ -10739,128 +10739,149 @@ export async function reverseFinancialTransaction(
     );
   }
 
-  const original =
-    await db.getFirstAsync<FinancialTransactionRecord>(
-      `SELECT *
-       FROM financial_transactions
-       WHERE id = ?
-       LIMIT 1`,
+  // Serialize undo operations. A second tap waits for the first operation,
+  // then sees that the original transaction has already been reversed.
+  await db.execAsync('BEGIN IMMEDIATE;');
+
+  try {
+    const original =
+      await db.getFirstAsync<FinancialTransactionRecord>(
+        `SELECT *
+         FROM financial_transactions
+         WHERE id = ?
+         LIMIT 1`,
+        transactionId,
+      );
+
+    if (!original) {
+      throw new Error(
+        'Financial transaction not found.',
+      );
+    }
+
+    if (Number(original.reversed) === 1) {
+      throw new Error(
+        'This transaction has already been reversed.',
+      );
+    }
+
+    const existing =
+      await db.getFirstAsync<{ id: number }>(
+        `SELECT id
+         FROM financial_transaction_reversals
+         WHERE original_transaction_id = ?
+         LIMIT 1`,
+        transactionId,
+      );
+
+    if (existing) {
+      throw new Error(
+        'This transaction already has a reversal.',
+      );
+    }
+
+    const timestamp = now();
+
+    // The original row is marked reversed below. The paired reversal row is
+    // an audit/passbook record only, so it must also be excluded from active
+    // financial totals. Otherwise summaries count the inverse a second time.
+    const reversal =
+      await db.runAsync(
+        `INSERT INTO financial_transactions (
+          group_id,
+          account_type,
+          amount,
+          reason,
+          member_id,
+          meeting_id,
+          collection_id,
+          transaction_type,
+          reversed_transaction_id,
+          reversed,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'reversal', ?, 1, ?)`,
+        original.group_id,
+        original.account_type,
+        -Number(original.amount),
+        normalizeText(reason),
+        original.member_id,
+        original.meeting_id,
+        original.collection_id ?? null,
+        transactionId,
+        timestamp,
+      );
+
+    const reversalId = reversal.lastInsertRowId;
+
+    const updateOriginal = await db.runAsync(
+      `UPDATE financial_transactions
+       SET reversed = 1
+       WHERE id = ? AND reversed = 0`,
       transactionId,
     );
 
-  if (!original) {
-    throw new Error(
-      'Financial transaction not found.',
-    );
-  }
+    if (Number(updateOriginal.changes ?? 0) !== 1) {
+      throw new Error(
+        'This transaction has already been reversed.',
+      );
+    }
 
-  if (original.reversed === 1) {
-    throw new Error(
-      'This transaction has already been reversed.',
-    );
-  }
-
-  const existing =
-    await db.getFirstAsync<{ id: number }>(
-      `SELECT id
-       FROM financial_transaction_reversals
-       WHERE original_transaction_id = ?
-       LIMIT 1`,
-      transactionId,
-    );
-
-  if (existing) {
-    throw new Error(
-      'This transaction already has a reversal.',
-    );
-  }
-
-  const timestamp = now();
-
-  const reversal =
+    // Update the live account exactly once. Recalculation also excludes both
+    // rows (original + audit reversal), so this adjustment is not repeated.
     await db.runAsync(
-      `INSERT INTO financial_transactions (
-        group_id,
-        account_type,
-        amount,
-        reason,
-        member_id,
-        meeting_id,
-        collection_id,
-        transaction_type,
-        reversed_transaction_id,
-        reversed,
-        created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'reversal', ?, 0, ?)`,
+      `UPDATE financial_accounts
+       SET balance = balance - ?,
+           updated_at = ?
+       WHERE group_id = ?
+         AND account_type = ?`,
+      Number(original.amount),
+      timestamp,
       original.group_id,
       original.account_type,
-      -original.amount,
-      normalizeText(reason),
-      original.member_id,
-      original.meeting_id,
-      original.collection_id ?? null,
+    );
+
+    await db.runAsync(
+      `INSERT INTO financial_transaction_reversals (
+        original_transaction_id,
+        reversal_transaction_id,
+        reason,
+        reversed_by,
+        created_at
+      )
+      VALUES (?, ?, ?, ?, ?)`,
       transactionId,
+      reversalId,
+      normalizeText(reason),
+      reversedByMemberId,
       timestamp,
     );
 
-  const reversalId =
-    reversal.lastInsertRowId;
+    if (original.member_id !== null) {
+      await addPassbookEntry(
+        db,
+        original.group_id,
+        original.member_id,
+        original.meeting_id,
+        reversalId,
+        'reversal',
+        -Number(original.amount),
+        reason,
+      );
+    }
 
-  await db.runAsync(
-    `UPDATE financial_accounts
-     SET
-       balance = balance + ?,
-       updated_at = ?
-     WHERE group_id = ?
-     AND account_type = ?`,
-    -original.amount,
-    timestamp,
-    original.group_id,
-    original.account_type,
-  );
+    await recordGroupActivity(original.group_id);
 
-  await db.runAsync(
-    `UPDATE financial_transactions
-     SET reversed = 1
-     WHERE id = ?`,
-    transactionId,
-  );
-
-  await db.runAsync(
-    `INSERT INTO financial_transaction_reversals (
-      original_transaction_id,
-      reversal_transaction_id,
-      reason,
-      reversed_by,
-      created_at
-    )
-    VALUES (?, ?, ?, ?, ?)`,
-    transactionId,
-    reversalId,
-    normalizeText(reason),
-    reversedByMemberId,
-    timestamp,
-  );
-
-  if (original.member_id !== null) {
-    await addPassbookEntry(
-      db,
-      original.group_id,
-      original.member_id,
-      original.meeting_id,
-      reversalId,
-      'reversal',
-      -original.amount,
-      reason,
-    );
+    await db.execAsync('COMMIT;');
+    return reversalId;
+  } catch (error) {
+    try {
+      await db.execAsync('ROLLBACK;');
+    } catch {
+      // Preserve the original failure if rollback itself is unavailable.
+    }
+    throw error;
   }
-
-  await recordGroupActivity(
-    original.group_id,
-  );
-
-  return reversalId;
 }
 
 export async function undoFinancialTransaction(
@@ -11045,6 +11066,19 @@ async function recalculateFinancialAccountsForGroup(
   groupId: number,
 ): Promise<void> {
   await ensureFinancialAccountsForGroup(db, groupId);
+
+  // Older app versions left reversal rows active (reversed = 0). The original
+  // transaction was already marked reversed, so counting that inverse row
+  // applied a second deduction. Reversal rows are audit/passbook records and
+  // must never be included as active financial transactions.
+  await db.runAsync(
+    `UPDATE financial_transactions
+     SET reversed = 1
+     WHERE group_id = ?
+       AND transaction_type = 'reversal'
+       AND reversed = 0`,
+    groupId,
+  );
 
   const totals = await db.getAllAsync<{
     account_type: string;
