@@ -97,8 +97,9 @@ export type VSLASetupRuleRecord = {
   meeting_start_date: string | null;
   cycle_duration_months: number;
   leadership_term_months: number;
-  share_out_enabled: number;
-  share_out_methodology: 'savings_based' | 'share_based';
+  share_out_enabled: number; // Legacy field retained for compatibility; no longer controlled in Setup Rules.
+  share_out_date: string | null;
+  share_out_methodology: 'by_shares' | 'equal' | 'hybrid';
   created_at: string;
   updated_at: string;
 };
@@ -299,8 +300,8 @@ export type VSLASetupRuleUpdates = {
   meetingStartDate?: string | null;
   cycleDurationMonths?: number;
   leadershipTermMonths?: number;
-  shareOutEnabled?: boolean | number;
-  shareOutMethodology?: 'savings_based' | 'share_based';
+  shareOutDate?: string | null;
+  shareOutMethodology?: 'by_shares' | 'equal' | 'hybrid';
 };
 export type SyncQueueRecord = {
   id: number;
@@ -955,7 +956,7 @@ async function createDefaultVSLASetupRules(
     12,
     12,
     1,
-    'savings_based',
+    'by_shares',
     timestamp,
     timestamp,
   );
@@ -1317,7 +1318,8 @@ status TEXT NOT NULL DEFAULT 'active',
       cycle_duration_months INTEGER NOT NULL DEFAULT 12,
       leadership_term_months INTEGER NOT NULL DEFAULT 12,
       share_out_enabled INTEGER NOT NULL DEFAULT 1,
-      share_out_methodology TEXT NOT NULL DEFAULT 'savings_based',
+      share_out_date TEXT,
+      share_out_methodology TEXT NOT NULL DEFAULT 'by_shares',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (group_id) REFERENCES groups(id)
@@ -2370,7 +2372,14 @@ status TEXT NOT NULL DEFAULT 'active',
     db,
     'vsla_setup_rules',
     'share_out_methodology',
-    "TEXT NOT NULL DEFAULT 'savings_based'",
+    "TEXT NOT NULL DEFAULT 'by_shares'",
+  );
+
+  await addColumnIfMissing(
+    db,
+    'vsla_setup_rules',
+    'share_out_date',
+    'TEXT',
   );
 
   // Persist the group's selected interest method without changing existing loan contracts.
@@ -5802,23 +5811,30 @@ export async function updateVSLASetupRules(
     data.leadershipTermMonths ??
     current.leadership_term_months;
 
-  const shareOutEnabled =
-    data.shareOutEnabled === undefined
-      ? current.share_out_enabled
-      : data.shareOutEnabled
-        ? 1
-        : 0;
+  const shareOutDate =
+    data.shareOutDate !== undefined
+      ? data.shareOutDate
+      : current.share_out_date;
 
   const shareOutMethodology =
     data.shareOutMethodology ??
-    current.share_out_methodology ??
-    'savings_based';
+    (['by_shares', 'equal', 'hybrid'].includes(current.share_out_methodology)
+      ? current.share_out_methodology
+      : 'by_shares');
 
-  if (
-    shareOutMethodology !== 'savings_based' &&
-    shareOutMethodology !== 'share_based'
-  ) {
+  if (!['by_shares', 'equal', 'hybrid'].includes(shareOutMethodology)) {
     throw new Error('Select a valid share-out methodology.');
+  }
+
+  if (shareOutDate !== null && shareOutDate !== undefined) {
+    const dateMatch = String(shareOutDate).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const year = dateMatch ? Number(dateMatch[1]) : 0;
+    const month = dateMatch ? Number(dateMatch[2]) : 0;
+    const day = dateMatch ? Number(dateMatch[3]) : 0;
+    const parsed = dateMatch ? new Date(year, month - 1, day) : new Date(Number.NaN);
+    if (!dateMatch || Number.isNaN(parsed.getTime()) || parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) {
+      throw new Error('Share-Out Day must be a valid calendar date in YYYY-MM-DD format.');
+    }
   }
 
   if (
@@ -6036,7 +6052,7 @@ export async function updateVSLASetupRules(
        meeting_start_date = ?,
        cycle_duration_months = ?,
        leadership_term_months = ?,
-       share_out_enabled = ?,
+       share_out_date = ?,
        share_out_methodology = ?,
        updated_at = ?
      WHERE group_id = ?`,
@@ -6066,7 +6082,7 @@ export async function updateVSLASetupRules(
     meetingStartDate,
     cycleDurationMonths,
     leadershipTermMonths,
-    shareOutEnabled,
+    shareOutDate ?? null,
     shareOutMethodology,
     timestamp,
     groupId,
