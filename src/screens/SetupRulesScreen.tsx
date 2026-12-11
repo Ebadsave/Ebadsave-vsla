@@ -144,8 +144,8 @@ meetingFrequency: 'weekly',
 meetingStartDate: toLocalDateString(getNextFirstMonday(new Date())),
 cycleDurationMonths: 12,
 leadershipTermMonths: 12,
-shareOutEnabled: true,
-shareOutMethodology: 'savings_based',
+shareOutDate: '',
+shareOutMethodology: 'by_shares',
 };
 
 export default function SetupRulesScreen({
@@ -257,9 +257,8 @@ const current = await getVSLASetupRules(groupId);
       current.cycle_duration_months,  
     leadershipTermMonths:  
       current.leadership_term_months,  
-    shareOutEnabled:  
-      Boolean(current.share_out_enabled),  
-    shareOutMethodology: current.share_out_methodology === 'share_based' ? 'share_based' : 'savings_based',
+    shareOutDate: current.share_out_date ?? '',
+    shareOutMethodology: ['by_shares', 'equal', 'hybrid'].includes(current.share_out_methodology) ? current.share_out_methodology : 'by_shares',
   });  
 } catch (error) {  
   Alert.alert(  
@@ -306,6 +305,17 @@ if (
   Number(rules.maximumSharesPerMeeting)
 ) {
   Alert.alert('Invalid Shares', 'Minimum shares cannot be greater than maximum shares.');
+  return;
+}
+
+const shareOutDate = String(rules.shareOutDate ?? '').trim();
+if (!/^\d{4}-\d{2}-\d{2}$/.test(shareOutDate)) {
+  Alert.alert('Share-Out Day Required', 'Select the exact Share-Out Day using YYYY-MM-DD.');
+  return;
+}
+const parsedShareOutDate = new Date(`${shareOutDate}T00:00:00`);
+if (Number.isNaN(parsedShareOutDate.getTime()) || toLocalDateString(parsedShareOutDate) !== shareOutDate) {
+  Alert.alert('Invalid Share-Out Day', 'Enter a real calendar date in YYYY-MM-DD format.');
   return;
 }
 
@@ -371,9 +381,8 @@ try {
       Number(rules.cycleDurationMonths),  
     leadershipTermMonths:  
       Number(rules.leadershipTermMonths),  
-    shareOutEnabled:  
-      Boolean(rules.shareOutEnabled),  
-    shareOutMethodology: rules.shareOutMethodology === 'share_based' ? 'share_based' : 'savings_based',
+    shareOutDate: rules.shareOutDate ?? '',
+    shareOutMethodology: rules.shareOutMethodology ?? 'by_shares',
   });  
 
   await loadRules();  
@@ -949,55 +958,46 @@ Setup Rules
       placeholder="12"  
     />  
 
+    <Text style={styles.label}>Share-Out Day</Text>
+    <Text style={styles.description}>Choose the exact calendar date when this group is scheduled for share-out. The app must not enable share-out on other dates.</Text>
+    <TextInput
+      style={styles.input}
+      value={String(rules.shareOutDate ?? '')}
+      onChangeText={(value) => updateRule('shareOutDate', value.trim())}
+      placeholder="YYYY-MM-DD (e.g. 2026-12-31)"
+      keyboardType="numbers-and-punctuation"
+      editable={!saving}
+      maxLength={10}
+    />
+
     <Text style={styles.label}>Share-Out Methodology</Text>
-    <Text style={styles.description}>Choose how the member's savings portion is estimated. This estimate does not include group profits or approved deductions.</Text>
+    <Text style={styles.description}>The actual amount is calculated from each member's savings and allocated profit. Savings + Profit = Total to Take.</Text>
     <View style={styles.methodOptions}>
       <TouchableOpacity
-        style={[styles.methodOption, rules.shareOutMethodology === 'savings_based' && styles.methodOptionActive]}
-        onPress={() => updateRule('shareOutMethodology', 'savings_based')}
+        style={[styles.methodOption, rules.shareOutMethodology === 'by_shares' && styles.methodOptionActive]}
+        onPress={() => updateRule('shareOutMethodology', 'by_shares')}
         disabled={saving}
       >
-        <Text style={[styles.methodOptionTitle, rules.shareOutMethodology === 'savings_based' && styles.methodOptionTitleActive]}>Savings-based</Text>
-        <Text style={[styles.methodOptionDescription, rules.shareOutMethodology === 'savings_based' && styles.methodOptionTitleActive]}>Uses the member's recorded savings as the principal estimate.</Text>
+        <Text style={[styles.methodOptionTitle, rules.shareOutMethodology === 'by_shares' && styles.methodOptionTitleActive]}>BY SHARES</Text>
+        <Text style={[styles.methodOptionDescription, rules.shareOutMethodology === 'by_shares' && styles.methodOptionTitleActive]}>Your Shares / Total Shares × Total Profit.</Text>
       </TouchableOpacity>
       <TouchableOpacity
-        style={[styles.methodOption, rules.shareOutMethodology === 'share_based' && styles.methodOptionActive]}
-        onPress={() => updateRule('shareOutMethodology', 'share_based')}
+        style={[styles.methodOption, rules.shareOutMethodology === 'equal' && styles.methodOptionActive]}
+        onPress={() => updateRule('shareOutMethodology', 'equal')}
         disabled={saving}
       >
-        <Text style={[styles.methodOptionTitle, rules.shareOutMethodology === 'share_based' && styles.methodOptionTitleActive]}>Share-based</Text>
-        <Text style={[styles.methodOptionDescription, rules.shareOutMethodology === 'share_based' && styles.methodOptionTitleActive]}>Uses whole shares estimated from the configured share value.</Text>
+        <Text style={[styles.methodOptionTitle, rules.shareOutMethodology === 'equal' && styles.methodOptionTitleActive]}>EQUAL TO EVERYONE</Text>
+        <Text style={[styles.methodOptionDescription, rules.shareOutMethodology === 'equal' && styles.methodOptionTitleActive]}>Total Profit / Number of Members.</Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={[styles.methodOption, rules.shareOutMethodology === 'hybrid' && styles.methodOptionActive]}
+        onPress={() => updateRule('shareOutMethodology', 'hybrid')}
+        disabled={saving}
+      >
+        <Text style={[styles.methodOptionTitle, rules.shareOutMethodology === 'hybrid' && styles.methodOptionTitleActive]}>HYBRID</Text>
+        <Text style={[styles.methodOptionDescription, rules.shareOutMethodology === 'hybrid' && styles.methodOptionTitleActive]}>50% of profit by shares + 50% by interest paid on loans.</Text>
       </TouchableOpacity>
     </View>
-
-    <View style={styles.row}>  
-      <View style={styles.rowText}>  
-        <Text style={styles.label}>  
-          Share-Out Enabled  
-        </Text>  
-
-        <Text style={styles.description}>  
-          Allow the group to perform share-out.  
-        </Text>  
-      </View>  
-
-      <Switch  
-        value={Boolean(  
-          rules.shareOutEnabled,  
-        )}  
-        onValueChange={(value) =>  
-          updateRule(  
-            'shareOutEnabled',  
-            value,  
-          )  
-        }  
-        trackColor={{  
-          false: '#d1d5db',  
-          true: '#86efac',  
-        }}  
-        thumbColor="#16a34a"  
-      />  
-    </View>  
   </View>  
 
   <View style={styles.navigationButtons}>
