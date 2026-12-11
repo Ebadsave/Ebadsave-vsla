@@ -102,10 +102,10 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
 
   useFocusEffect(useCallback(() => { void loadData(); }, [loadData]));
 
-  const methodology = rules?.share_out_methodology === 'share_based' ? 'share_based' : 'savings_based';
-  const basisLabel = methodology === 'share_based' ? 'Shares' : 'Recorded savings';
+  const methodology = rules?.share_out_methodology ?? 'by_shares';
+  const basisLabel = methodology === 'by_shares' ? 'Shares' : 'Recorded savings';
   const totalBasis = useMemo(
-    () => rows.reduce((sum, row) => sum + (methodology === 'share_based' ? row.shares : row.savings), 0),
+    () => rows.reduce((sum, row) => sum + (methodology === 'by_shares' ? row.shares : row.savings), 0),
     [rows, methodology],
   );
   const currency = group?.currency || getActiveCurrency();
@@ -132,11 +132,11 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
     }
     const weighted = rows.map((row) => ({
       ...row,
-      basis: methodology === 'share_based' ? row.shares : row.savings,
+      basis: methodology === 'by_shares' ? row.shares : row.savings,
     }));
     const basisTotal = weighted.reduce((sum, row) => sum + row.basis, 0);
     if (basisTotal <= 0) {
-      Alert.alert('No share-out basis', methodology === 'share_based'
+      Alert.alert('No share-out basis', methodology === 'by_shares'
         ? 'No historical or estimated member shares are available. Import the share counts or enter verified opening shares first.'
         : 'No recorded savings are available. Import historical savings or enter verified opening savings first.');
       return;
@@ -168,7 +168,7 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
     setPreview(null);
   };
 
-  const shownRows = preview ?? rows.map((row) => ({ ...row, basis: methodology === 'share_based' ? row.shares : row.savings }));
+  const shownRows = preview ?? rows.map((row) => ({ ...row, basis: methodology === 'by_shares' ? row.shares : row.savings }));
   const totalPayout = preview?.reduce((sum, row) => sum + Number(row.payout ?? 0), 0) ?? 0;
 
   if (loading && !group) {
@@ -188,10 +188,12 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
 
           <View style={styles.methodCard}>
             <Text style={styles.methodLabel}>Configured methodology</Text>
-            <Text style={styles.methodName}>{methodology === 'share_based' ? 'Share-based' : 'Savings-based'}</Text>
-            <Text style={styles.methodHelp}>{methodology === 'share_based'
-              ? 'Allocation is proportional to recorded or estimated whole shares.'
-              : 'Allocation is proportional to each member’s recorded savings.'}</Text>
+            <Text style={styles.methodName}>{methodology === 'by_shares' ? 'By Shares' : methodology === 'equal' ? 'Equal to Everyone' : 'Hybrid'}</Text>
+            <Text style={styles.methodHelp}>{methodology === 'by_shares'
+              ? 'Allocation is proportional to each member’s recorded or estimated shares.'
+              : methodology === 'equal'
+                ? 'Each registered member receives an equal allocation.'
+                : 'Hybrid allocation: 50% by shares and 50% by interest paid on loans.'}</Text>
             {!canCalculate ? <Text style={styles.disabledNotice}>Share-out is currently disabled in Setup Rules.</Text> : null}
           </View>
 
@@ -238,7 +240,7 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
               </View>
               <View style={styles.detailRow}><Text style={styles.detailLabel}>Total recorded savings</Text><Text style={styles.detailValue}>{money(currency, row.savings)}</Text></View>
               <View style={styles.detailRow}><Text style={styles.detailLabel}>Share count</Text><Text style={styles.detailValue}>{Number(row.shares).toLocaleString()}{row.sharesEstimated ? ' (estimated for app-entered savings)' : ''}</Text></View>
-              <View style={styles.detailRow}><Text style={styles.detailLabel}>{basisLabel} used</Text><Text style={styles.detailValue}>{methodology === 'share_based' ? Number(row.basis).toLocaleString() : money(currency, row.basis)}</Text></View>
+              <View style={styles.detailRow}><Text style={styles.detailLabel}>{basisLabel} used</Text><Text style={styles.detailValue}>{methodology === 'by_shares' ? Number(row.basis).toLocaleString() : money(currency, row.basis)}</Text></View>
               <View style={styles.detailRow}><Text style={styles.detailLabel}>Outstanding loan balance</Text><Text style={[styles.detailValue, row.loanBalance > 0 && styles.loanBalance]}>{money(currency, row.loanBalance)}</Text></View>
               <View style={styles.detailRow}><Text style={styles.detailLabel}>Loan due date</Text><Text style={styles.detailValue}>{row.loanDueDate || 'Not recorded'}</Text></View>
             </View>
