@@ -10010,7 +10010,25 @@ export async function getMemberLoanBalance(
     groupId, memberId,
   );
   if (snapshot) {
-    const snapshotDate = snapshot.transaction_date;
+    // The old book's "Current Loan" is posted to the ledger as a loan_issued row
+    // (via Historical Migration approval). It is what the member STILL OWES
+    // (Previous Loan - amount already paid), not a new loan, so it must replace
+    // the Previous Loan snapshot instead of being added on top of it.
+    const bookCurrent = await db.getFirstAsync<{ total: number; last_date: string | null }>(
+      `SELECT COALESCE(SUM(ABS(ft.amount)), 0) AS total, MAX(substr(ft.created_at, 1, 10)) AS last_date
+       FROM financial_transactions ft
+       JOIN historical_migration_approvals a ON a.posted_transaction_id = ft.id AND a.group_id = ft.group_id
+       JOIN historical_migration_drafts d ON d.id = a.draft_id
+       WHERE ft.group_id = ? AND ft.member_id = ? AND ft.account_type = 'loan_fund'
+         AND ft.transaction_type = 'loan_issued' AND ft.reversed = 0
+         AND d.category = 'loan_issued'`,
+      groupId, memberId,
+    );
+    const hasBookCurrent = Number(bookCurrent?.total || 0) > 0 && !!bookCurrent?.last_date;
+    const snapshotDate = hasBookCurrent && (bookCurrent!.last_date as string) > snapshot.transaction_date
+      ? (bookCurrent!.last_date as string)
+      : snapshot.transaction_date;
+    const baseBalance = hasBookCurrent ? Number(bookCurrent!.total) : Number(snapshot.balance || 0);
     const issuedAfter = await db.getFirstAsync<{ total: number }>(
       `SELECT COALESCE(SUM(ABS(amount)), 0) AS total
        FROM financial_transactions
@@ -10045,7 +10063,7 @@ export async function getMemberLoanBalance(
       groupId, memberId, snapshotDate,
       groupId, memberId, snapshotDate,
     );
-    const principal = Number(snapshot.balance || 0) + Number(issuedAfter?.total || 0);
+    const principal = baseBalance + Number(issuedAfter?.total || 0);
     const interest = Number(interestAfter?.total || 0);
     const paid = Number(repaymentsAfter?.total || 0);
     return { principal, interest, balance: Math.max(0, principal + interest - paid) };
