@@ -1,5 +1,5 @@
 import { cur } from '../utils/currency';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator, Alert, RefreshControl, SafeAreaView, ScrollView,
   StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
@@ -21,6 +21,65 @@ function dateLabel(value: string | null | undefined) {
 }
 function transactionLabel(item: RemotePassbookTransaction) {
   return item.description?.trim() || item.transactionType.replace(/_/g, ' ');
+}
+
+// Transactions are grouped by their type name, as synced by the group
+// administrator. Only this member's own rows ever reach this screen.
+function isSavings(item: RemotePassbookTransaction) {
+  return /saving/i.test(item.transactionType);
+}
+function isRepayment(item: RemotePassbookTransaction) {
+  return /repay/i.test(item.transactionType);
+}
+function isProfitShare(item: RemotePassbookTransaction) {
+  return (
+    /(share|profit|dividend)/i.test(item.transactionType) &&
+    !/(repay|loan)/i.test(item.transactionType)
+  );
+}
+function sumOf(items: RemotePassbookTransaction[]) {
+  return items.reduce(
+    (total, item) => total + (Number.isFinite(item.amountUgx) ? item.amountUgx : 0),
+    0,
+  );
+}
+
+function TransactionList({
+  items,
+  emptyText,
+}: {
+  items: RemotePassbookTransaction[];
+  emptyText: string;
+}) {
+  return (
+    <View style={styles.historyCard}>
+      {items.length === 0 ? (
+        <Text style={styles.empty}>{emptyText}</Text>
+      ) : (
+        items.map((item, index) => (
+          <View
+            key={`${item.transactionId}-${index}`}
+            style={[styles.transaction, index > 0 && styles.transactionBorder]}
+          >
+            <View style={styles.transactionText}>
+              <Text style={styles.transactionTitle}>{transactionLabel(item)}</Text>
+              <Text style={styles.transactionDate}>{dateLabel(item.transactionDate)}</Text>
+            </View>
+            <Text style={styles.transactionAmount}>{money(item.amountUgx)}</Text>
+          </View>
+        ))
+      )}
+    </View>
+  );
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.dateRow}>
+      <Text style={styles.dateLabel}>{label}</Text>
+      <Text style={styles.dateValue}>{value}</Text>
+    </View>
+  );
 }
 
 export default function MemberPassbookScreen({ navigation }: Props) {
@@ -62,6 +121,21 @@ export default function MemberPassbookScreen({ navigation }: Props) {
     navigation.replace('MemberPassbookLogin');
   };
 
+  const sections = useMemo(() => {
+    const all = data?.transactions ?? [];
+    const savings = all.filter(isSavings);
+    const repayments = all.filter(isRepayment);
+    const profitShare = all.filter(isProfitShare);
+    return {
+      all,
+      savings,
+      repayments,
+      profitShare,
+      totalRepaid: sumOf(repayments),
+      totalProfitShare: sumOf(profitShare),
+    };
+  }, [data]);
+
   if (loading && !data) {
     return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.loadingText}>Loading your remote passbook…</Text></SafeAreaView>;
   }
@@ -72,6 +146,8 @@ export default function MemberPassbookScreen({ navigation }: Props) {
       <TouchableOpacity onPress={() => void signOut()}><Text style={styles.backText}>Sign out</Text></TouchableOpacity>
     </SafeAreaView>;
   }
+
+  const group = data.groupSummary ?? null;
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -84,36 +160,67 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           <Text style={styles.tagline}>My remote personal passbook</Text>
           <Text adjustsFontSizeToFit numberOfLines={2} minimumFontScale={0.72} style={[styles.memberName, compact && styles.memberNameCompact]}>{data.memberName}</Text>
           <Text style={styles.memberMeta}>Member No. {data.memberNumber}</Text>
+          {group ? <Text style={styles.memberMeta}>{group.groupName}</Text> : null}
         </View>
 
-        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My financial records</Text>
+        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My financial summary</Text>
         <View style={[styles.amountCard, compact && styles.compactCard]}>
           <Text style={styles.cardLabel}>My Total Savings</Text>
           <Text style={[styles.cardValue, { color: '#166534' }]}>{money(data.totalSavingsUgx)}</Text>
         </View>
         <View style={[styles.amountCard, compact && styles.compactCard]}>
+          <Text style={styles.cardLabel}>My Profit / Share Received</Text>
+          <Text style={[styles.cardValue, { color: '#166534' }]}>{money(sections.totalProfitShare)}</Text>
+        </View>
+        <View style={[styles.amountCard, compact && styles.compactCard]}>
           <Text style={styles.cardLabel}>My Unpaid Loan Balance</Text>
           <Text style={[styles.cardValue, { color: '#b91c1c' }]}>{money(data.loanBalanceUgx)}</Text>
+        </View>
+        <View style={[styles.amountCard, compact && styles.compactCard]}>
+          <Text style={styles.cardLabel}>My Loan Repayments Made</Text>
+          <Text style={[styles.cardValue, { color: '#0f172a' }]}>{money(sections.totalRepaid)}</Text>
         </View>
 
         <View style={[styles.datesCard, compact && styles.compactCard]}>
           <Text style={styles.sectionTitleInside}>My loan due date</Text>
-          <View style={styles.dateRow}><Text style={styles.dateLabel}>Loan due date</Text><Text style={styles.dateValue}>{dateLabel(data.loanDueDate)}</Text></View>
+          <Row label="Loan due date" value={dateLabel(data.loanDueDate)} />
         </View>
 
-        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My transaction history</Text>
-        <View style={styles.historyCard}>
-          {data.transactions.length === 0 ? <Text style={styles.empty}>No remote transactions have been synced yet.</Text> : data.transactions.map((item, index) => (
-            <View key={`${item.transactionId}-${index}`} style={[styles.transaction, index > 0 && styles.transactionBorder]}>
-              <View style={styles.transactionText}>
-                <Text style={styles.transactionTitle}>{transactionLabel(item)}</Text>
-                <Text style={styles.transactionDate}>{dateLabel(item.transactionDate)}</Text>
-              </View>
-              <Text style={styles.transactionAmount}>{money(item.amountUgx)}</Text>
-            </View>
-          ))}
-        </View>
-        <Text style={styles.footerNote}>This passbook is retrieved from Ebadsave Cloudflare. Pull down to refresh. Only figures currently supplied by the remote passbook service are displayed.</Text>
+        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My savings history</Text>
+        <TransactionList items={sections.savings} emptyText="No savings have been synced yet." />
+
+        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My loan repayments</Text>
+        <TransactionList items={sections.repayments} emptyText="No loan repayments have been synced yet." />
+
+        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My profit / share-out</Text>
+        <TransactionList items={sections.profitShare} emptyText="No profit or share-out has been synced yet." />
+
+        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>Everything I paid in meetings</Text>
+        <TransactionList items={sections.all} emptyText="No remote transactions have been synced yet." />
+
+        <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>Group totals</Text>
+        {group ? (
+          <View style={[styles.datesCard, compact && styles.compactCard]}>
+            <Text style={styles.sectionTitleInside}>
+              {group.groupName} · {group.reportingPeriod}
+            </Text>
+            <Row label="Total group savings" value={money(group.totalSavingsUgx)} />
+            <Row label="Money available in the group box (loan fund)" value={money(group.availableLoanFundUgx)} />
+            <Row label="Loans currently out" value={money(group.outstandingLoansUgx)} />
+            <Row label="Insurance fund" value={money(group.insuranceFundUgx)} />
+            <Row label="Fines fund" value={money(group.finesFundUgx)} />
+            <Row label="Group expenditure" value={money(group.totalExpenditureUgx)} />
+            <Row label="Registered members" value={String(group.registeredMembers)} />
+            <Row label="Active members" value={String(group.activeMembers)} />
+            <Text style={styles.updated}>Group figures updated: {dateLabel(group.updatedAt)}</Text>
+          </View>
+        ) : (
+          <View style={styles.historyCard}>
+            <Text style={styles.empty}>Group totals have not been synced by the administrator yet.</Text>
+          </View>
+        )}
+
+        <Text style={styles.footerNote}>This passbook is retrieved from Ebadsave Cloudflare. Pull down to refresh. It shows only your own records and the group totals; other members' details are never shown.</Text>
         <Text style={styles.updated}>Last updated: {dateLabel(data.updatedAt)}</Text>
       </ScrollView>
     </SafeAreaView>
