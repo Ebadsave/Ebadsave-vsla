@@ -650,7 +650,7 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
       db.getFirstAsync<{ amount: number }>(
         `SELECT amount FROM manual_fund_entries
          WHERE group_id = ? AND is_deleted = 0 AND category = 'cash_in_box_count'
-         ORDER BY id ASC LIMIT 1`,
+         ORDER BY id DESC LIMIT 1`,
         groupId,
       ),
       db.getAllAsync<{ category: string; total: number }>(
@@ -666,10 +666,11 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
         groupId,
       ),
       db.getFirstAsync<{ total: number }>(
-        `SELECT COALESCE(SUM(ABS(amount)), 0) AS total
-         FROM financial_transactions
-         WHERE group_id = ? AND account_type = 'loan_fund'
-           AND transaction_type = 'loan_issued' AND reversed = 0`,
+        `SELECT COALESCE(SUM(ABS(ft.amount)), 0) AS total
+         FROM financial_transactions ft
+         WHERE ft.group_id = ? AND ft.account_type = 'loan_fund'
+           AND ft.transaction_type = 'loan_issued' AND ft.reversed = 0
+           AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
         groupId,
       ),
       db.getFirstAsync<{ total: number }>(
@@ -700,11 +701,12 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
            AND CASE WHEN ft.transaction_type = 'reversal'
                     THEN COALESCE(original.transaction_type, 'reversal')
                     ELSE ft.transaction_type END = 'fine_payment'
-           AND ft.reversed = 0`,
+           AND ft.reversed = 0
+           AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
         groupId,
       ),
       db.getAllAsync<{ id: number }>(
-        `SELECT id FROM members WHERE group_id = ? AND status = 'active'`,
+        `SELECT id FROM members WHERE group_id = ?`,
         groupId,
       ),
     ]);
@@ -2764,7 +2766,7 @@ export type HistoricalFinancialSummary = {
   fines: number;
   insurance: number;
   externalLoans: number;
-  /** Previous Loan total, taken from the cumulative historical checklist. */
+  /** Previous Loan total, taken from the latest confirmed historical rows. */
   loanBalances?: number;
 };
 
@@ -2774,9 +2776,9 @@ export type HistoricalAmounts = {
 };
 
 /**
- * Old-book totals. The top-level amounts are the cumulative CONFIRMED figures
- * (status 'approved'); `posted` also counts entries that are typed in but not yet
- * confirmed. Voided / deleted rows (status 'rejected') are never counted.
+ * Old-book totals. The top-level amounts use the latest CONFIRMED row per
+ * member/category (status 'approved'); `posted` uses the latest non-rejected
+ * row, including entries not yet confirmed. Voided/deleted rows are never counted.
  */
 export type HistoricalChecklistTotals = HistoricalAmounts & {
   members: number;
@@ -2801,23 +2803,33 @@ export type HistoricalChecklistTotals = HistoricalAmounts & {
 type TotalsScope = 'confirmed' | 'posted';
 
 /**
- * CUMULATIVE historical totals. Every non-rejected draft in the selected
- * scope contributes, across every import. A later import must ADD to earlier
- * approved imports; it must never supersede them. Total Paid is calculated
- * from the cumulative Previous Loan and Current Loan totals.
+ * For each member and historical category, count only that member's latest
+ * row in the selected scope. Confirmed totals use approved rows only; posted
+ * totals also include the latest row still awaiting confirmation. Rejected
+ * rows are void and can never win the latest-row selection.
  */
-async function sumCumulativeHistoricalDrafts(
+async function sumLatestHistoricalDrafts(
   db: SQLite.SQLiteDatabase, groupId: number, scope: TotalsScope,
 ): Promise<HistoricalAmounts> {
   const inScope = scope === 'confirmed' ? "d.status = 'approved'" : "d.status <> 'rejected'";
+  const newerInScope = scope === 'confirmed' ? "newer.status = 'approved'" : "newer.status <> 'rejected'";
   const rows = await db.getAllAsync<{ category: string; total: number }>(
     `SELECT d.category AS category, COALESCE(SUM(d.amount), 0) AS total
      FROM historical_migration_drafts d
      JOIN members m
-       ON m.id = d.member_id AND m.group_id = ? AND m.status = 'active'
+       ON m.id = d.member_id AND m.group_id = ?
      WHERE d.group_id = ? AND d.member_id IS NOT NULL
        AND d.category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
        AND ${inScope}
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_drafts newer
+         WHERE newer.group_id = d.group_id
+           AND newer.member_id = d.member_id
+           AND newer.category = d.category
+           AND ${newerInScope}
+           AND (newer.import_id > d.import_id
+             OR (newer.import_id = d.import_id AND newer.id > d.id))
+       )
      GROUP BY d.category`,
     groupId, groupId,
   );
@@ -2837,8 +2849,8 @@ async function sumCumulativeHistoricalDrafts(
 
 export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
   const db = await getDatabase();
-  const confirmed = await sumCumulativeHistoricalDrafts(db, groupId, 'confirmed');
-  const posted = await sumCumulativeHistoricalDrafts(db, groupId, 'posted');
+  const confirmed = await sumLatestHistoricalDrafts(db, groupId, 'confirmed');
+  const posted = await sumLatestHistoricalDrafts(db, groupId, 'posted');
   const memberRow = await db.getFirstAsync<{ c: number }>(
     `SELECT COUNT(*) AS c FROM members WHERE group_id = ? AND status = 'active'`, groupId,
   );
@@ -3091,6 +3103,32 @@ const CATEGORY_LABEL: Record<string, string> = {
   savings: 'Savings', previous_loan_balance: 'Previous Loan', loan_issued: 'Current Loan',
   fine: 'Fines', insurance: 'Insurance',
 };
+
+/**
+ * Historical migration postings are retained for audit. When a newer row for
+ * the same member/category is approved, only that latest approved row remains
+ * active in calculated financial balances; ordinary live transactions remain
+ * additive and untouched.
+ */
+const HISTORICAL_SUPERSEDED_TRANSACTION_FILTER = `NOT EXISTS (
+  SELECT 1
+  FROM historical_migration_approvals hma
+  JOIN historical_migration_drafts hmd
+    ON hmd.id = hma.draft_id AND hmd.group_id = hma.group_id
+  WHERE hma.group_id = ft.group_id
+    AND hma.posted_transaction_id = ft.id
+    AND hmd.member_id IS NOT NULL
+    AND hmd.category IN ('savings','loan_issued','fine','insurance')
+    AND EXISTS (
+      SELECT 1 FROM historical_migration_drafts newer
+      WHERE newer.group_id = hmd.group_id
+        AND newer.member_id = hmd.member_id
+        AND newer.category = hmd.category
+        AND newer.status = 'approved'
+        AND (newer.import_id > hmd.import_id
+          OR (newer.import_id = hmd.import_id AND newer.id > hmd.id))
+    )
+)`;
 
 async function getApprovalForDraft(db: SQLite.SQLiteDatabase, draftId: number): Promise<CorrectionApprovalRow | null> {
   return db.getFirstAsync<CorrectionApprovalRow>(
@@ -10001,10 +10039,33 @@ export async function getMemberLoanBalance(
   // A historical balance is the final amount owed on that date, not a repayment.
   // It replaces all earlier/opening loan figures; only later digital-cycle activity
   // is added to or deducted from that snapshot.
-  const snapshot = await db.getFirstAsync<{ balance: number; transaction_date: string }>(
+  const migrationSnapshot = await db.getFirstAsync<{ balance: number; transaction_date: string }>(
+    `SELECT b.balance, b.transaction_date
+     FROM historical_member_loan_balances b
+     JOIN historical_migration_approvals a
+       ON a.posted_loan_balance_id = b.id AND a.group_id = b.group_id
+     JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+     WHERE b.group_id = ? AND b.member_id = ? AND b.is_deleted = 0
+       AND d.category = 'previous_loan_balance' AND d.status = 'approved'
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_drafts newer
+         WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+           AND newer.category = 'previous_loan_balance' AND newer.status = 'approved'
+           AND (newer.import_id > d.import_id
+             OR (newer.import_id = d.import_id AND newer.id > d.id))
+       )
+     ORDER BY d.import_id DESC, d.id DESC LIMIT 1`,
+    groupId, memberId,
+  );
+  const snapshot = migrationSnapshot ?? await db.getFirstAsync<{ balance: number; transaction_date: string }>(
     `SELECT balance, transaction_date
      FROM historical_member_loan_balances
      WHERE group_id = ? AND member_id = ? AND is_deleted = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         WHERE a.group_id = historical_member_loan_balances.group_id
+           AND a.posted_loan_balance_id = historical_member_loan_balances.id
+       )
      ORDER BY transaction_date DESC, id DESC
      LIMIT 1`,
     groupId, memberId,
@@ -10021,7 +10082,14 @@ export async function getMemberLoanBalance(
        JOIN historical_migration_drafts d ON d.id = a.draft_id
        WHERE ft.group_id = ? AND ft.member_id = ? AND ft.account_type = 'loan_fund'
          AND ft.transaction_type = 'loan_issued' AND ft.reversed = 0
-         AND d.category = 'loan_issued'`,
+         AND d.category = 'loan_issued'
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_drafts newer
+           WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+             AND newer.category = 'loan_issued' AND newer.status = 'approved'
+             AND (newer.import_id > d.import_id
+               OR (newer.import_id = d.import_id AND newer.id > d.id))
+         )`,
       groupId, memberId,
     );
     const hasBookCurrent = Number(bookCurrent?.total || 0) > 0 && !!bookCurrent?.last_date;
@@ -10034,7 +10102,21 @@ export async function getMemberLoanBalance(
        FROM financial_transactions
        WHERE group_id = ? AND member_id = ? AND account_type = 'loan_fund'
          AND transaction_type = 'loan_issued' AND reversed = 0
-         AND substr(created_at, 1, 10) > ?`,
+         AND substr(created_at, 1, 10) > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_approvals a
+           JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+           WHERE a.group_id = financial_transactions.group_id
+             AND a.posted_transaction_id = financial_transactions.id
+             AND d.category = 'loan_issued'
+             AND EXISTS (
+               SELECT 1 FROM historical_migration_drafts newer
+               WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+                 AND newer.category = 'loan_issued' AND newer.status = 'approved'
+                 AND (newer.import_id > d.import_id
+                   OR (newer.import_id = d.import_id AND newer.id > d.id))
+             )
+         )`,
       groupId, memberId, snapshotDate,
     );
     const repaymentsAfter = await db.getFirstAsync<{ total: number }>(
@@ -10076,7 +10158,21 @@ export async function getMemberLoanBalance(
        AND member_id = ?
        AND account_type = 'loan_fund'
        AND transaction_type = 'loan_issued'
-       AND reversed = 0`,
+       AND reversed = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+         WHERE a.group_id = financial_transactions.group_id
+           AND a.posted_transaction_id = financial_transactions.id
+           AND d.category = 'loan_issued'
+           AND EXISTS (
+             SELECT 1 FROM historical_migration_drafts newer
+             WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+               AND newer.category = 'loan_issued' AND newer.status = 'approved'
+               AND (newer.import_id > d.import_id
+                 OR (newer.import_id = d.import_id AND newer.id > d.id))
+           )
+       )`,
     groupId,
     memberId,
   );
@@ -11182,10 +11278,11 @@ async function recalculateFinancialAccountsForGroup(
     transaction_type: string;
     total: number;
   }>(
-    `SELECT account_type, transaction_type, COALESCE(SUM(amount), 0) AS total
-     FROM financial_transactions
-     WHERE group_id = ? AND reversed = 0
-     GROUP BY account_type, transaction_type`,
+    `SELECT ft.account_type, ft.transaction_type, COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}
+     GROUP BY ft.account_type, ft.transaction_type`,
     groupId,
   );
 
@@ -11229,6 +11326,21 @@ async function recalculateFinancialAccountsForGroup(
          SELECT 1 FROM historical_transaction_imports h
          WHERE h.group_id = o.group_id AND h.member_id = o.member_id
            AND h.historical_type = 'savings' AND COALESCE(h.is_deleted, 0) = 0
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+         WHERE a.group_id = o.group_id AND a.verified_member_id = o.member_id
+           AND a.posting_kind = 'opening_savings_balance'
+           AND d.category = 'savings' AND d.status = 'approved'
+           AND EXISTS (
+             SELECT 1 FROM historical_migration_drafts newer
+             WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+               AND newer.category = 'savings' AND newer.status = 'approved'
+               AND (newer.import_id > d.import_id
+                 OR (newer.import_id = d.import_id AND newer.id > d.id))
+           )
        )`,
     groupId,
   );
