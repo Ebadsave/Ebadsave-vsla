@@ -1,7 +1,21 @@
+
 import React, { useEffect, useRef, useState } from 'react';
-import { AppState, AppStateStatus, InteractionManager, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  AppState,
+  AppStateStatus,
+  InteractionManager,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createNavigationContainerRef, NavigationContainer, NavigationState, PartialState } from '@react-navigation/native';
+import {
+  createNavigationContainerRef,
+  NavigationContainer,
+  NavigationState,
+  PartialState,
+} from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 
 import PreAppAuthorizationScreen from './src/screens/PreAppAuthorizationScreen';
@@ -63,75 +77,32 @@ export type RootStackParamList = {
   CloudflarePassbookSync: undefined;
   MemberPassbookLogin: undefined;
   MemberPassbook: undefined;
-  SetupRules: {
-    groupId: number;
-  };
-  GroupManagement: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  AddMembers: {
-    groupId: number;
-  };
-  NewMeeting: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  CloseMeeting: {
-    groupId: number;
-    executiveMemberId: number;
-    meetingId: number;
-  };
-  MeetingRollCall: {
-    groupId: number;
-    meetingId: number;
-    executiveMemberId: number;
-  };
+  SetupRules: { groupId: number };
+  GroupManagement: { groupId: number; executiveMemberId: number };
+  AddMembers: { groupId: number };
+  NewMeeting: { groupId: number; executiveMemberId: number };
+  CloseMeeting: { groupId: number; executiveMemberId: number; meetingId: number };
+  MeetingRollCall: { groupId: number; meetingId: number; executiveMemberId: number };
   FinancialTransactions: {
     groupId: number;
     meetingId: number;
     executiveMemberId?: number;
     currency?: string;
   };
-  Savings: {
-    groupId: number;
-    executiveMemberId: number;
-    meetingId: number;
-  };
+  Savings: { groupId: number; executiveMemberId: number; meetingId: number };
   LoanDisbursement: {
     groupId: number;
     meetingId: number;
     executiveMemberId?: number;
     currency?: string;
   };
-  Fines: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  Insurance: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  ExternalFunds: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  Repayment: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  Loans: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  MiscellaneousExpense: {
-    groupId: number;
-    executiveMemberId: number;
-  };
-  Expenditure: {
-    groupId: number;
-    meetingId: number;
-  };
+  Fines: { groupId: number; executiveMemberId: number };
+  Insurance: { groupId: number; executiveMemberId: number };
+  ExternalFunds: { groupId: number; executiveMemberId: number };
+  Repayment: { groupId: number; executiveMemberId: number };
+  Loans: { groupId: number; executiveMemberId: number };
+  MiscellaneousExpense: { groupId: number; executiveMemberId: number };
+  Expenditure: { groupId: number; meetingId: number };
   MiscellaneousTransactions: {
     groupId: number;
     executiveMemberId: number;
@@ -142,15 +113,92 @@ export type RootStackParamList = {
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
-// Navigation is restored during ordinary breaks. After 24 hours without app
-// activity, the user must complete the existing group PIN authorization again.
 const NAVIGATION_STATE_KEY = '@ebadsave/navigation-state/v2';
 const LAST_ACTIVE_AT_KEY = '@ebadsave/last-active-at/v1';
 const SESSION_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+
 const AUTH_REQUIRED_STATE = {
   index: 0,
   routes: [{ name: 'PreAppAuthorization' }],
 } as unknown as NavigationState;
+
+function normalizeSavedNavigationState(
+  state: any,
+): NavigationState | PartialState<NavigationState> {
+  if (!state || !Array.isArray(state.routes) || state.routes.length === 0) {
+    return state;
+  }
+
+  const routes = [...state.routes];
+  const hasOnboarding = routes.some((route: any) => route.name === 'Onboarding');
+  const hasWelcome = routes.some((route: any) => route.name === 'Welcome');
+
+  if (hasOnboarding && hasWelcome) {
+    return state;
+  }
+
+  const homeIndex = routes.findIndex((route: any) => route.name === 'Home');
+
+  if (homeIndex >= 0) {
+    const prefix: any[] = [];
+
+    if (!hasOnboarding) {
+      prefix.push({ name: 'Onboarding' });
+    }
+
+    if (!hasWelcome) {
+      prefix.push({ name: 'Welcome' });
+    }
+
+    routes.splice(homeIndex, 0, ...prefix);
+
+    return {
+      ...state,
+      index: Math.min(
+        routes.length - 1,
+        (typeof state.index === 'number' ? state.index : homeIndex) + prefix.length,
+      ),
+      routes,
+    } as NavigationState;
+  }
+
+  const workingScreen = routes.some((route: any) =>
+    [
+      'GroupManagement',
+      'AddMembers',
+      'NewMeeting',
+      'CloseMeeting',
+      'MeetingRollCall',
+      'FinancialTransactions',
+      'Savings',
+      'LoanDisbursement',
+      'Fines',
+      'Insurance',
+      'ExternalFunds',
+      'Repayment',
+      'Loans',
+      'MiscellaneousExpense',
+      'Expenditure',
+      'MiscellaneousTransactions',
+      'SetupRules',
+    ].includes(route.name),
+  );
+
+  if (workingScreen && !hasOnboarding && !hasWelcome) {
+    return {
+      ...state,
+      index: (typeof state.index === 'number' ? state.index : routes.length - 1) + 3,
+      routes: [
+        { name: 'Onboarding' },
+        { name: 'Welcome' },
+        { name: 'Home' },
+        ...routes,
+      ],
+    } as NavigationState;
+  }
+
+  return state;
+}
 
 function WelcomeScreen({ navigation }: { navigation: any }) {
   return (
@@ -163,52 +211,119 @@ function WelcomeScreen({ navigation }: { navigation: any }) {
       <Text style={welcomeStyles.heading}>Welcome</Text>
       <Text style={welcomeStyles.instruction}>Choose how you want to continue.</Text>
 
-      <Pressable style={welcomeStyles.primaryButton} onPress={() => navigation.navigate('PreAppAuthorization')}>
+      <Pressable
+        style={welcomeStyles.primaryButton}
+        onPress={() => navigation.navigate('PreAppAuthorization')}
+      >
         <Text style={welcomeStyles.primaryText}>1. Group login</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.primaryButton} onPress={() => navigation.navigate('CreateGroupStart')}>
+
+      <Pressable
+        style={welcomeStyles.primaryButton}
+        onPress={() => navigation.navigate('CreateGroupStart')}
+      >
         <Text style={welcomeStyles.primaryText}>2. Create new group</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.secondaryButton} onPress={() => navigation.navigate('PersonalAccount')}>
+
+      <Pressable
+        style={welcomeStyles.secondaryButton}
+        onPress={() => navigation.navigate('PersonalAccount')}
+      >
         <Text style={welcomeStyles.secondaryText}>3. Create personal account</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.secondaryButton} onPress={() => navigation.navigate('PersonalLogin')}>
+
+      <Pressable
+        style={welcomeStyles.secondaryButton}
+        onPress={() => navigation.navigate('PersonalLogin')}
+      >
         <Text style={welcomeStyles.secondaryText}>4. Personal login</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.secondaryButton} onPress={() => navigation.navigate('MemberPassbookLogin')}>
+
+      <Pressable
+        style={welcomeStyles.secondaryButton}
+        onPress={() => navigation.navigate('MemberPassbookLogin')}
+      >
         <Text style={welcomeStyles.secondaryText}>5. Member Passbook</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.secondaryButton} onPress={() => navigation.navigate('CloudflareAdminSetup')}>
+
+      <Pressable
+        style={welcomeStyles.secondaryButton}
+        onPress={() => navigation.navigate('CloudflareAdminSetup')}
+      >
         <Text style={welcomeStyles.secondaryText}>Set up this group’s administrator</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.secondaryButton} onPress={() => navigation.navigate('CloudflarePassbookSync')}>
-        <Text style={welcomeStyles.secondaryText}>Administrator: Sync Remote Passbooks</Text>
+
+      <Pressable
+        style={welcomeStyles.secondaryButton}
+        onPress={() => navigation.navigate('CloudflarePassbookSync')}
+      >
+        <Text style={welcomeStyles.secondaryText}>
+          Administrator: Sync Remote Passbooks
+        </Text>
       </Pressable>
 
-      <Text style={welcomeStyles.note}>Group login continues to require the group's pre-app authorization.</Text>
+      <Text style={welcomeStyles.note}>
+        Group login continues to require the group's pre-app authorization.
+      </Text>
     </View>
   );
 }
 
 function EntryFlowScreen({ route, navigation }: { route: any; navigation: any }) {
-  const config: Record<string, { title: string; description: string; action: string; next?: string }> = {
-    CreateGroupStart: { title: 'Create new group', description: 'Start group registration. The constitution opens only after you choose Continue.', action: 'CONTINUE TO GROUP REGISTRATION', next: 'Constitution' },
-    PersonalAccount: { title: 'Create personal account', description: 'Personal accounts require a separate account identity and secure sign-in. That authentication service is not yet configured in this project.', action: 'BACK TO OPTIONS' },
-    PersonalLogin: { title: 'Personal login', description: 'Personal sign-in is not yet connected to an account authentication service. Group login remains available separately.', action: 'BACK TO OPTIONS' },
+  const config: Record<string, {
+    title: string;
+    description: string;
+    action: string;
+    next?: string;
+  }> = {
+    CreateGroupStart: {
+      title: 'Create new group',
+      description:
+        'Start group registration. The constitution opens only after you choose Continue.',
+      action: 'CONTINUE TO GROUP REGISTRATION',
+      next: 'Constitution',
+    },
+    PersonalAccount: {
+      title: 'Create personal account',
+      description:
+        'Personal accounts require a separate account identity and secure sign-in. That authentication service is not yet configured in this project.',
+      action: 'BACK TO OPTIONS',
+    },
+    PersonalLogin: {
+      title: 'Personal login',
+      description:
+        'Personal sign-in is not yet connected to an account authentication service. Group login remains available separately.',
+      action: 'BACK TO OPTIONS',
+    },
   };
+
   const item = config[route.name] || config.CreateGroupStart;
+
   return (
     <View style={welcomeStyles.container}>
       <View style={welcomeStyles.header}>
         <Text style={welcomeStyles.title}>Ebadsave VSLA</Text>
         <Text style={welcomeStyles.subtitle}>Save together, grow together</Text>
       </View>
+
       <Text style={welcomeStyles.heading}>{item.title}</Text>
       <Text style={welcomeStyles.instruction}>{item.description}</Text>
-      <Pressable style={welcomeStyles.primaryButton} onPress={() => item.next ? navigation.navigate(item.next) : navigation.navigate('Welcome')}>
+
+      <Pressable
+        style={welcomeStyles.primaryButton}
+        onPress={() =>
+          item.next
+            ? navigation.navigate(item.next)
+            : navigation.navigate('Welcome')
+        }
+      >
         <Text style={welcomeStyles.primaryText}>{item.action}</Text>
       </Pressable>
-      <Pressable style={welcomeStyles.secondaryButton} onPress={() => navigation.navigate('Welcome')}>
+
+      <Pressable
+        style={welcomeStyles.secondaryButton}
+        onPress={() => navigation.navigate('Welcome')}
+      >
         <Text style={welcomeStyles.secondaryText}>Back to options</Text>
       </Pressable>
     </View>
@@ -216,15 +331,34 @@ function EntryFlowScreen({ route, navigation }: { route: any; navigation: any })
 }
 
 const welcomeStyles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#f8fafc', paddingHorizontal: 24, justifyContent: 'center' },
+  container: {
+    flex: 1,
+    backgroundColor: '#f8fafc',
+    paddingHorizontal: 24,
+    justifyContent: 'center',
+  },
   header: { alignItems: 'center', marginBottom: 36 },
   title: { color: '#16a34a', fontSize: 30, fontWeight: '800' },
   subtitle: { color: '#475569', fontSize: 14, marginTop: 6 },
   heading: { color: '#0f172a', fontSize: 24, fontWeight: '700', marginBottom: 8 },
   instruction: { color: '#475569', fontSize: 15, marginBottom: 22 },
-  primaryButton: { backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 17, paddingHorizontal: 16, marginBottom: 13 },
+  primaryButton: {
+    backgroundColor: '#16a34a',
+    borderRadius: 12,
+    paddingVertical: 17,
+    paddingHorizontal: 16,
+    marginBottom: 13,
+  },
   primaryText: { color: '#ffffff', textAlign: 'center', fontSize: 16, fontWeight: '700' },
-  secondaryButton: { backgroundColor: '#ffffff', borderColor: '#16a34a', borderWidth: 1.5, borderRadius: 12, paddingVertical: 16, paddingHorizontal: 16, marginBottom: 13 },
+  secondaryButton: {
+    backgroundColor: '#ffffff',
+    borderColor: '#16a34a',
+    borderWidth: 1.5,
+    borderRadius: 12,
+    paddingVertical: 16,
+    paddingHorizontal: 16,
+    marginBottom: 13,
+  },
   secondaryText: { color: '#166534', textAlign: 'center', fontSize: 16, fontWeight: '700' },
   note: { color: '#64748b', textAlign: 'center', fontSize: 12, marginTop: 12, lineHeight: 18 },
 });
@@ -233,91 +367,168 @@ export default function App() {
   const [initialNavigationState, setInitialNavigationState] = useState<
     NavigationState | PartialState<NavigationState> | undefined
   >(undefined);
+
   const [navigationStateLoaded, setNavigationStateLoaded] = useState(false);
-  const lastActiveRef = useRef<number>(Date.now());
+  const lastActiveRef = useRef<number>(0);
+  const appWasBackgroundedRef = useRef(false);
 
   useEffect(() => {
     const task = InteractionManager.runAfterInteractions(() => {
       void import('./src/services/backupBackground')
-        .then(({ initializeAutomaticBackupTask }) => initializeAutomaticBackupTask())
+        .then(({ initializeAutomaticBackupTask }) =>
+          initializeAutomaticBackupTask(),
+        )
         .catch((error: unknown) => {
           console.warn('Automatic backup initialization unavailable:', error);
         });
     });
+
     return () => task.cancel();
   }, []);
 
   useEffect(() => {
     let mounted = true;
+
     const restore = async () => {
       try {
         const [savedState, savedLastActive] = await Promise.all([
           AsyncStorage.getItem(NAVIGATION_STATE_KEY),
           AsyncStorage.getItem(LAST_ACTIVE_AT_KEY),
         ]);
+
         const lastActive = savedLastActive ? Number(savedLastActive) : 0;
-        lastActiveRef.current = lastActive;
-        const sessionExpired = !Number.isFinite(lastActive) || lastActive <= 0 || Date.now() - lastActive >= SESSION_TIMEOUT_MS;
-        if (mounted && sessionExpired && savedState) {
+        const hasSavedState = Boolean(savedState);
+
+        const sessionExpired =
+          hasSavedState &&
+          (!Number.isFinite(lastActive) ||
+            lastActive <= 0 ||
+            Date.now() - lastActive >= SESSION_TIMEOUT_MS);
+
+        if (!mounted) return;
+
+        if (sessionExpired) {
           setInitialNavigationState(AUTH_REQUIRED_STATE);
           await AsyncStorage.removeItem(NAVIGATION_STATE_KEY);
-        } else if (mounted && savedState) {
-          const parsed = JSON.parse(savedState);
-          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.routes) && parsed.routes.length > 0) {
-            setInitialNavigationState(parsed);
+        } else if (savedState) {
+          try {
+            const parsed = JSON.parse(savedState);
+
+            if (
+              parsed &&
+              typeof parsed === 'object' &&
+              Array.isArray(parsed.routes) &&
+              parsed.routes.length > 0
+            ) {
+              setInitialNavigationState(
+                normalizeSavedNavigationState(parsed),
+              );
+            }
+          } catch (parseError) {
+            console.warn('Saved navigation state was invalid:', parseError);
+            await AsyncStorage.removeItem(NAVIGATION_STATE_KEY);
           }
         }
+
         lastActiveRef.current = Date.now();
-        await AsyncStorage.setItem(LAST_ACTIVE_AT_KEY, String(lastActiveRef.current));
+        await AsyncStorage.setItem(
+          LAST_ACTIVE_AT_KEY,
+          String(lastActiveRef.current),
+        );
       } catch (error) {
         console.warn('Could not restore navigation/session state:', error);
       } finally {
         if (mounted) setNavigationStateLoaded(true);
       }
     };
+
     void restore();
-    return () => { mounted = false; };
+
+    return () => {
+      mounted = false;
+    };
   }, []);
 
   const persistNavigationState = (state: NavigationState | undefined) => {
     if (!state) return;
+
     const now = Date.now();
     lastActiveRef.current = now;
-    void Promise.all([
-      AsyncStorage.setItem(NAVIGATION_STATE_KEY, JSON.stringify(state)),
-      AsyncStorage.setItem(LAST_ACTIVE_AT_KEY, String(now)),
-    ]).catch((error) => console.warn('Could not save navigation/session state:', error));
+
+    void AsyncStorage.setItem(
+      NAVIGATION_STATE_KEY,
+      JSON.stringify(state),
+    ).catch((error) =>
+      console.warn('Could not save navigation state:', error),
+    );
+
+    void AsyncStorage.setItem(
+      LAST_ACTIVE_AT_KEY,
+      String(now),
+    ).catch((error) =>
+      console.warn('Could not save last active time:', error),
+    );
   };
 
   useEffect(() => {
     if (!navigationStateLoaded) return;
-    const saveActivityTime = (time: number) => {
-      void AsyncStorage.setItem(LAST_ACTIVE_AT_KEY, String(time)).catch((error) =>
-        console.warn('Could not update app activity time:', error),
-      );
-    };
-    const subscription = AppState.addEventListener('change', (nextState: AppStateStatus) => {
-      const now = Date.now();
-      if (nextState === 'active') {
-        const expired = lastActiveRef.current > 0 && now - lastActiveRef.current >= SESSION_TIMEOUT_MS;
-        if (expired && navigationRef.isReady()) {
-          navigationRef.resetRoot(AUTH_REQUIRED_STATE);
-          void AsyncStorage.removeItem(NAVIGATION_STATE_KEY);
+
+    const subscription = AppState.addEventListener(
+      'change',
+      (nextState: AppStateStatus) => {
+        const now = Date.now();
+
+        if (nextState === 'background' || nextState === 'inactive') {
+          // Do not update LAST_ACTIVE_AT here. It must remain the time
+          // the user was last active, so background time counts.
+          appWasBackgroundedRef.current = true;
+          return;
         }
-        lastActiveRef.current = now;
-        saveActivityTime(now);
-      } else if (nextState === 'background' || nextState === 'inactive') {
-        lastActiveRef.current = now;
-        saveActivityTime(now);
-      }
-    });
+
+        if (nextState === 'active' && appWasBackgroundedRef.current) {
+          appWasBackgroundedRef.current = false;
+
+          const lastActive = lastActiveRef.current;
+          const expired =
+            lastActive > 0 && now - lastActive >= SESSION_TIMEOUT_MS;
+
+          if (expired && navigationRef.isReady()) {
+            navigationRef.resetRoot(AUTH_REQUIRED_STATE);
+
+            void AsyncStorage.removeItem(NAVIGATION_STATE_KEY).catch(
+              (error) =>
+                console.warn('Could not clear expired navigation state:', error),
+            );
+          }
+
+          lastActiveRef.current = now;
+
+          void AsyncStorage.setItem(
+            LAST_ACTIVE_AT_KEY,
+            String(now),
+          ).catch((error) =>
+            console.warn('Could not update app activity time:', error),
+          );
+        }
+      },
+    );
+
     return () => subscription.remove();
   }, [navigationStateLoaded]);
 
   if (!navigationStateLoaded) {
     return (
-      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#ffffff' }}>
-        <Text style={{ color: '#16a34a', fontSize: 16, fontWeight: '600' }}>Restoring your last screen...</Text>
+      <View
+        style={{
+          flex: 1,
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: '#ffffff',
+        }}
+      >
+        <Text style={{ color: '#16a34a', fontSize: 16, fontWeight: '600' }}>
+          Restoring your last screen...
+        </Text>
       </View>
     );
   }
@@ -333,8 +544,6 @@ export default function App() {
         initialRouteName="Onboarding"
         screenOptions={{
           headerShown: false,
-          // Avoid spending time on long stack animations when moving
-          // between the app's working screens.
           animation: 'none',
         }}
       >
@@ -346,7 +555,11 @@ export default function App() {
         <Stack.Screen name="MemberPassbookLogin" component={MemberPassbookLoginScreen} />
         <Stack.Screen name="MemberPassbook" component={MemberPassbookScreen} />
         <Stack.Screen name="CloudflareAdminSetup" component={CloudflareAdminSetupScreen} />
-        <Stack.Screen name="CloudflarePassbookSync" component={CloudflarePassbookSyncScreen} options={{ title: 'Remote Passbook Sync' }} />
+        <Stack.Screen
+          name="CloudflarePassbookSync"
+          component={CloudflarePassbookSyncScreen}
+          options={{ title: 'Remote Passbook Sync' }}
+        />
         <Stack.Screen name="ExistingGroupOnboarding" component={ExistingGroupOnboardingScreen} />
         <Stack.Screen name="HistoricalRecords" component={HistoricalRecordsScreen} />
         <Stack.Screen name="HistoricalMigration" component={HistoricalMigrationScreen} />
@@ -387,8 +600,12 @@ export default function App() {
         <Stack.Screen name="Loans" component={LoansScreen} />
         <Stack.Screen name="MiscellaneousExpense" component={MiscellaneousExpenseScreen} />
         <Stack.Screen name="Expenditure" component={ExpenditureScreen} />
-        <Stack.Screen name="MiscellaneousTransactions" component={MiscellaneousTransactionsScreen} options={{ title: 'Miscellaneous Transactions' }} />
+        <Stack.Screen
+          name="MiscellaneousTransactions"
+          component={MiscellaneousTransactionsScreen}
+          options={{ title: 'Miscellaneous Transactions' }}
+        />
       </Stack.Navigator>
     </NavigationContainer>
   );
-  }
+}
