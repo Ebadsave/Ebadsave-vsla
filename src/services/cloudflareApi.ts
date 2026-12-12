@@ -16,6 +16,22 @@ export interface RemotePassbookTransaction {
   transactionDate: string;
 }
 
+export interface RemoteGroupSummary {
+  groupNumber: string;
+  groupName: string;
+  currency: string;
+  totalSavingsUgx: number;
+  availableLoanFundUgx: number;
+  outstandingLoansUgx: number;
+  insuranceFundUgx: number;
+  finesFundUgx: number;
+  registeredMembers: number;
+  activeMembers: number;
+  totalExpenditureUgx: number;
+  reportingPeriod: string;
+  updatedAt: string;
+}
+
 export interface RemoteMemberPassbook {
   memberNumber: string;
   memberName: string;
@@ -24,6 +40,7 @@ export interface RemoteMemberPassbook {
   loanDueDate: string | null;
   updatedAt: string;
   transactions: RemotePassbookTransaction[];
+  groupSummary?: RemoteGroupSummary | null;
 }
 
 export class CloudflareApiError extends Error {
