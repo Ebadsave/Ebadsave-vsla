@@ -227,14 +227,14 @@ function WelcomeScreen({ navigation }: { navigation: any }) {
 
       <Pressable
         style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('PersonalAccount')}
+        onPress={() => navigation.navigate('MemberPassbookLogin')}
       >
         <Text style={welcomeStyles.secondaryText}>3. Create personal account</Text>
       </Pressable>
 
       <Pressable
         style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('PersonalLogin')}
+        onPress={() => navigation.navigate('MemberPassbookLogin')}
       >
         <Text style={welcomeStyles.secondaryText}>4. Personal login</Text>
       </Pressable>
@@ -269,6 +269,18 @@ function WelcomeScreen({ navigation }: { navigation: any }) {
   );
 }
 
+// Personal account / personal login use the member's group credentials
+// (member number + the PIN set at registration), so both open the
+// remote member passbook sign-in. This also covers older saved navigation
+// states that still point at these route names.
+function PersonalRedirectScreen({ navigation }: { navigation: any }) {
+  useEffect(() => {
+    navigation.replace('MemberPassbookLogin');
+  }, [navigation]);
+
+  return null;
+}
+
 function EntryFlowScreen({ route, navigation }: { route: any; navigation: any }) {
   const config: Record<string, {
     title: string;
@@ -282,18 +294,6 @@ function EntryFlowScreen({ route, navigation }: { route: any; navigation: any })
         'Start group registration. The constitution opens only after you choose Continue.',
       action: 'CONTINUE TO GROUP REGISTRATION',
       next: 'Constitution',
-    },
-    PersonalAccount: {
-      title: 'Create personal account',
-      description:
-        'Personal accounts require a separate account identity and secure sign-in. That authentication service is not yet configured in this project.',
-      action: 'BACK TO OPTIONS',
-    },
-    PersonalLogin: {
-      title: 'Personal login',
-      description:
-        'Personal sign-in is not yet connected to an account authentication service. Group login remains available separately.',
-      action: 'BACK TO OPTIONS',
     },
   };
 
@@ -309,16 +309,14 @@ function EntryFlowScreen({ route, navigation }: { route: any; navigation: any })
       <Text style={welcomeStyles.heading}>{item.title}</Text>
       <Text style={welcomeStyles.instruction}>{item.description}</Text>
 
-      <Pressable
-        style={welcomeStyles.primaryButton}
-        onPress={() =>
-          item.next
-            ? navigation.navigate(item.next)
-            : navigation.navigate('Welcome')
-        }
-      >
-        <Text style={welcomeStyles.primaryText}>{item.action}</Text>
-      </Pressable>
+      {item.next ? (
+        <Pressable
+          style={welcomeStyles.primaryButton}
+          onPress={() => navigation.navigate(item.next as string)}
+        >
+          <Text style={welcomeStyles.primaryText}>{item.action}</Text>
+        </Pressable>
+      ) : null}
 
       <Pressable
         style={welcomeStyles.secondaryButton}
@@ -550,8 +548,8 @@ export default function App() {
         <Stack.Screen name="Onboarding" component={OnboardingScreen} />
         <Stack.Screen name="Welcome" component={WelcomeScreen} />
         <Stack.Screen name="CreateGroupStart" component={EntryFlowScreen} />
-        <Stack.Screen name="PersonalAccount" component={EntryFlowScreen} />
-        <Stack.Screen name="PersonalLogin" component={EntryFlowScreen} />
+        <Stack.Screen name="PersonalAccount" component={PersonalRedirectScreen} />
+        <Stack.Screen name="PersonalLogin" component={PersonalRedirectScreen} />
         <Stack.Screen name="MemberPassbookLogin" component={MemberPassbookLoginScreen} />
         <Stack.Screen name="MemberPassbook" component={MemberPassbookScreen} />
         <Stack.Screen name="CloudflareAdminSetup" component={CloudflareAdminSetupScreen} />
