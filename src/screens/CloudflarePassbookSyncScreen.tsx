@@ -12,7 +12,12 @@ import {
   type GroupRecord,
 } from '../database/database';
 import { cloudflareRequest, CloudflareApiError } from '../services/cloudflareApi';
-import { CLOUDFLARE_ENDPOINTS, CLOUDFLARE_STORAGE_KEYS } from '../config/cloudflare';
+import {
+  CLOUDFLARE_ENDPOINTS,
+  CLOUDFLARE_STORAGE_KEYS,
+  CLOUDFLARE_SYNC_BATCH_SIZE,
+  CLOUDFLARE_SYNC_TIMEOUT_MS,
+} from '../config/cloudflare';
 
 type SyncResponse = {
   ok?: boolean;
@@ -24,6 +29,34 @@ type SyncResponse = {
 };
 
 type ActivationState = 'created' | 'exists';
+
+type MemberSyncState =
+  | { status: 'synced' }
+  | { status: 'not_uploaded'; reason: string };
+
+type BatchOutcome = { response: SyncResponse } | { error: unknown };
+
+const NO_PIN_REASON = 'No PIN set';
+const NO_ACCOUNT_REASON = 'No cloud account yet';
+
+const normalizeNumber = (value: string) => value.replace(/\s/g, '').toUpperCase();
+
+/** Timeouts, lost connections and Worker/server errors are worth one more try. */
+const isRetryable = (error: unknown) =>
+  error instanceof CloudflareApiError
+  && (error.code === 'timeout' || error.code === 'network_error' || error.status >= 500);
+
+const isBadRequest = (error: unknown) =>
+  error instanceof CloudflareApiError && error.status === 400;
+
+const describeFailure = (error: unknown): string => {
+  if (error instanceof CloudflareApiError) {
+    if (error.code === 'timeout') return 'Timed out (retried once) — tap Retry';
+    if (error.code === 'network_error') return 'No connection (retried once) — tap Retry';
+    if (error.status === 409 && error.message === 'no_member_has_cloud_account') return NO_ACCOUNT_REASON;
+  }
+  return error instanceof Error ? error.message : 'Upload failed';
+};
 
 const PASSCODE_PROBLEMS: Record<string, string> = {
   invalid_passcode: 'The PIN must contain 6 to 12 digits.',
@@ -46,6 +79,7 @@ export default function CloudflarePassbookSyncScreen() {
   const [pins, setPins] = useState<Record<number, string>>({});
   const [activationState, setActivationState] = useState<Record<number, ActivationState>>({});
   const [activatingId, setActivatingId] = useState<number | null>(null);
+  const [syncResults, setSyncResults] = useState<Record<string, MemberSyncState>>({});
 
   const loadGroups = useCallback(async () => {
     setLoading(true);
@@ -65,6 +99,7 @@ export default function CloudflarePassbookSyncScreen() {
     setMembers([]);
     setPins({});
     setActivationState({});
+    setSyncResults({});
     if (!selectedGroup) return;
     void listMembersForCloudActivation(selectedGroup.id)
       .then((rows) => { if (!cancelled) setMembers(rows); })
@@ -126,6 +161,20 @@ export default function CloudflarePassbookSyncScreen() {
     }
   };
 
+  const withPin = members.filter((member) => member.has_pin);
+  const withoutPin = members.filter((member) => !member.has_pin);
+  const busy = syncing || activatingId !== null;
+
+  const syncedCount = withPin.filter(
+    (member) => syncResults[normalizeNumber(member.member_number)]?.status === 'synced',
+  ).length;
+  const retryableCount = withPin.filter(
+    (member) => syncResults[normalizeNumber(member.member_number)]?.status === 'not_uploaded',
+  ).length;
+  /** After a partial sync only the members that are not uploaded yet are sent again. */
+  const retryOnly = syncedCount > 0 && retryableCount > 0;
+  const hasRun = Object.keys(syncResults).length > 0;
+
   const runSync = async () => {
     if (!selectedGroup || syncing || activatingId !== null) return;
     setSyncing(true);
@@ -135,36 +184,135 @@ export default function CloudflarePassbookSyncScreen() {
 
       const snapshot = await buildRemotePassbookSyncPayload(selectedGroup.id);
       if (!snapshot.members.length) throw new Error('There are no active members to synchronise.');
-      setStatus(`Uploading ${snapshot.members.length} member passbook snapshots…`);
-      const result = await cloudflareRequest<SyncResponse>(CLOUDFLARE_ENDPOINTS.syncPassbook, {
-        method: 'POST', authenticated: true,
-        body: { groupSummary: snapshot.groupSummary, members: snapshot.members },
-      });
-      if (result.ok !== true) throw new Error(result.error || 'Cloudflare did not confirm the synchronisation.');
 
-      const synced = result.membersSynced ?? 0;
-      const skipped = result.skippedMemberNumbers ?? [];
-      const skippedText = skipped.length
-        ? `\n\n${skipped.length} member${skipped.length === 1 ? '' : 's'} without a cloud account ${skipped.length === 1 ? 'was' : 'were'} left out and will see nothing remotely until they get one:\n${skipped.join(', ')}`
-        : '';
-      const message = `${synced} member passbook${synced === 1 ? '' : 's'} uploaded to Cloudflare. The local SQLite ledger was not changed.${skippedText}`;
+      // Members already uploaded earlier (retry mode) keep their tick and are never sent again.
+      const results: Record<string, MemberSyncState> = retryOnly ? { ...syncResults } : {};
+      const hasPinByNumber = new Map<string, boolean>(
+        members.map((m) => [normalizeNumber(m.member_number), m.has_pin] as [string, boolean]),
+      );
+      const queue: Array<Record<string, unknown>> = [];
+      for (const snap of snapshot.members) {
+        const key = normalizeNumber(String(snap.memberNumber));
+        if (hasPinByNumber.get(key) === false) {
+          results[key] = { status: 'not_uploaded', reason: NO_PIN_REASON };
+          continue;
+        }
+        if (results[key]?.status === 'synced') continue;
+        queue.push(snap);
+      }
+      setSyncResults({ ...results });
+
+      if (queue.length === 0) {
+        const nothing = 'Nothing left to upload. Members without a PIN cannot be uploaded until they have one.';
+        setStatus(nothing);
+        Alert.alert('Nothing to upload', nothing);
+        return;
+      }
+
+      const total = queue.length;
+      const checkpoints: string[] = [];
+      const progressText = () => (checkpoints.length
+        ? `Syncing ${checkpoints.length > 6 ? '… ' : ''}${checkpoints.slice(-6).join(', ')}…`
+        : `Syncing 0/${total}…`);
+
+      /** One request for a batch; a timeout or connection failure is retried once automatically. */
+      const sendBatch = async (batch: Array<Record<string, unknown>>): Promise<BatchOutcome> => {
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const response = await cloudflareRequest<SyncResponse>(CLOUDFLARE_ENDPOINTS.syncPassbook, {
+              method: 'POST',
+              authenticated: true,
+              timeoutMs: CLOUDFLARE_SYNC_TIMEOUT_MS,
+              body: { groupSummary: snapshot.groupSummary, members: batch },
+            });
+            if (response.ok !== true) throw new Error(response.error || 'Cloudflare did not confirm the synchronisation.');
+            return { response };
+          } catch (error) {
+            lastError = error;
+            if (!isRetryable(error)) break;
+            if (attempt === 0) setStatus(`${progressText()} Batch failed — retrying it once…`);
+          }
+        }
+        return { error: lastError };
+      };
+
+      const markBatch = (batch: Array<Record<string, unknown>>, outcome: BatchOutcome) => {
+        if ('response' in outcome) {
+          const skipped = new Set((outcome.response.skippedMemberNumbers ?? []).map(normalizeNumber));
+          for (const snap of batch) {
+            const key = normalizeNumber(String(snap.memberNumber));
+            results[key] = skipped.has(key)
+              ? { status: 'not_uploaded', reason: NO_ACCOUNT_REASON }
+              : { status: 'synced' };
+          }
+          return;
+        }
+        const reason = describeFailure(outcome.error);
+        for (const snap of batch) {
+          results[normalizeNumber(String(snap.memberNumber))] = { status: 'not_uploaded', reason };
+        }
+      };
+
+      const stopIfAuthFailure = (outcome: BatchOutcome) => {
+        if ('error' in outcome && outcome.error instanceof CloudflareApiError
+          && (outcome.error.status === 401 || outcome.error.status === 403)) {
+          setSyncResults({ ...results });
+          throw outcome.error;
+        }
+      };
+
+      let processed = 0;
+      setStatus(progressText());
+      for (let start = 0; start < queue.length; start += CLOUDFLARE_SYNC_BATCH_SIZE) {
+        const batch = queue.slice(start, start + CLOUDFLARE_SYNC_BATCH_SIZE);
+        const outcome = await sendBatch(batch);
+        stopIfAuthFailure(outcome);
+
+        if ('error' in outcome && batch.length > 1 && isBadRequest(outcome.error)) {
+          // One bad record must not block its neighbours: send them one by one.
+          for (const single of batch) {
+            const singleOutcome = await sendBatch([single]);
+            stopIfAuthFailure(singleOutcome);
+            markBatch([single], singleOutcome);
+          }
+        } else {
+          markBatch(batch, outcome);
+        }
+
+        // Finished batches are never repeated, whatever happens to later ones.
+        processed += batch.length;
+        checkpoints.push(`${processed}/${total}`);
+        setSyncResults({ ...results });
+        setStatus(progressText());
+      }
+
+      const uploadedNow = queue.filter((snap) => results[normalizeNumber(String(snap.memberNumber))]?.status === 'synced').length;
+      const failedNumbers = queue
+        .filter((snap) => results[normalizeNumber(String(snap.memberNumber))]?.status === 'not_uploaded')
+        .map((snap) => String(snap.memberNumber));
+      const noPinCount = withoutPin.length;
+
+      let message = `${uploadedNow} of ${total} member passbook${total === 1 ? '' : 's'} uploaded to Cloudflare. The local SQLite ledger was not changed.`;
+      if (failedNumbers.length) {
+        message += `\n\n${failedNumbers.length} not uploaded:\n${failedNumbers.join(', ')}\n\nTap “Retry not uploaded” to send only these again. Members already ticked are not sent again.`;
+      }
+      if (noPinCount) {
+        message += `\n\n${noPinCount} member${noPinCount === 1 ? ' has' : 's have'} no PIN and cannot be uploaded until they get one.`;
+      }
       setStatus(message);
-      Alert.alert('Synchronisation complete', message);
+      Alert.alert(failedNumbers.length ? 'Synchronisation partly complete' : 'Synchronisation complete', message);
     } catch (error) {
       let message = error instanceof Error ? error.message : 'Synchronisation failed.';
-      if (error instanceof CloudflareApiError && error.status === 409 && error.message === 'no_member_has_cloud_account') {
-        message = 'None of the members has a cloud account yet, so nothing was uploaded. Create a cloud account for at least one member with a PIN (list above), then synchronise again.';
-      } else if (error instanceof CloudflareApiError && error.status === 403) {
+      if (error instanceof CloudflareApiError && error.status === 403) {
         message = 'Cloudflare rejected this operation. Only an authenticated group administrator can synchronise passbooks.';
+      } else if (error instanceof CloudflareApiError && error.status === 401) {
+        message = 'The Cloudflare administrator session has expired. Sign in again, then use “Retry not uploaded”. Members already ticked were uploaded and will not be sent again.';
       }
       setStatus(message);
       Alert.alert('Synchronisation not completed', message);
     } finally { setSyncing(false); }
   };
-
-  const withPin = members.filter((member) => member.has_pin);
-  const withoutPin = members.filter((member) => !member.has_pin);
-  const busy = syncing || activatingId !== null;
 
   return (
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
@@ -246,9 +394,34 @@ export default function CloudflarePassbookSyncScreen() {
       <View style={styles.card}>
         <Text style={styles.label}>Step 2 — Synchronisation status</Text>
         <Text style={styles.status}>{status}</Text>
+        {hasRun ? (
+          <View style={styles.resultList}>
+            {members.map((member) => {
+              const result: MemberSyncState | undefined = member.has_pin
+                ? syncResults[normalizeNumber(member.member_number)]
+                : { status: 'not_uploaded', reason: NO_PIN_REASON };
+              if (!result) return null;
+              return result.status === 'synced' ? (
+                <Text key={member.id} style={styles.resultOk}>
+                  ✓ {member.full_name} ({member.member_number})
+                </Text>
+              ) : (
+                <Text key={member.id} style={styles.resultFail}>
+                  Not uploaded — {member.full_name} ({member.member_number}): {result.reason}
+                </Text>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
       <TouchableOpacity disabled={!selectedGroup || busy || loading} onPress={() => void runSync()} style={[styles.button, (!selectedGroup || busy || loading) && styles.disabled]}>
-        {syncing ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Synchronise passbooks</Text>}
+        {syncing
+          ? <ActivityIndicator color="#fff" />
+          : <Text style={styles.buttonText}>
+              {retryOnly
+                ? `Retry not uploaded (${retryableCount})`
+                : syncedCount > 0 ? 'Synchronise again' : 'Synchronise passbooks'}
+            </Text>}
       </TouchableOpacity>
       <Text style={styles.warning}>Security: the Worker checks administrator permissions and each member's Cloudflare account. Members without a cloud account are skipped and can see their passbook remotely only after they have an account and the next synchronisation has run.</Text>
     </ScrollView>
@@ -277,5 +450,8 @@ const styles = StyleSheet.create({
   button: { backgroundColor: '#16a34a', borderRadius: 10, padding: 16, alignItems: 'center' },
   disabled: { opacity: 0.5 },
   buttonText: { color: '#fff', fontWeight: '800', fontSize: 16 },
+  resultList: { borderTopWidth: 1, borderTopColor: '#e5e7eb', paddingTop: 8, gap: 6 },
+  resultOk: { color: '#166534', fontWeight: '700' },
+  resultFail: { color: '#b45309', lineHeight: 19 },
   warning: { color: '#92400e', backgroundColor: '#fffbeb', borderRadius: 9, padding: 12, lineHeight: 19, fontSize: 12 },
 });
