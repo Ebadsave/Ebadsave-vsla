@@ -935,6 +935,32 @@ async function syncPassbook(
       return json({ error: 'invalid_member_record' }, 400);
     }
 
+    // Validate every transaction before touching the database, so a bad record
+    // can never leave a member with their old transactions already deleted.
+    for (const tx of item.transactions) {
+      if (
+        !isRecord(tx)
+        || typeof tx.transactionId !== 'string'
+        || !validId(tx.transactionId)
+        || typeof tx.transactionType !== 'string'
+        || tx.transactionType.length < 1
+        || tx.transactionType.length > 60
+        || !Number.isSafeInteger(tx.amountUgx)
+        || (tx.amountUgx as number) < 0
+        || typeof tx.transactionDate !== 'string'
+        || tx.transactionDate.length > 40
+        || (
+          tx.description !== undefined
+          && typeof tx.description !== 'string'
+        )
+      ) {
+        return json(
+          { error: 'invalid_transaction_record', memberNumber },
+          400,
+        );
+      }
+    }
+
     await db.prepare(
       `INSERT INTO passbook_accounts
        (group_id, member_number, member_name, total_savings_ugx,
@@ -958,56 +984,42 @@ async function syncPassbook(
       )
       .run();
 
-    await db.prepare(
-      `DELETE FROM passbook_transactions
-       WHERE group_id = ?
-         AND UPPER(REPLACE(member_number, ' ', '')) = ?`,
-    )
-      .bind(
+    // Replace this member's transactions in D1 batches. A batch is one round
+    // trip to the database (instead of one per transaction), which is what
+    // keeps large passbooks from timing out. The delete goes in the first
+    // batch, so re-sending a member after a failure is always safe.
+    const statements = [
+      db.prepare(
+        `DELETE FROM passbook_transactions
+         WHERE group_id = ?
+           AND UPPER(REPLACE(member_number, ' ', '')) = ?`,
+      ).bind(
         claims.groupId,
         memberNumber.replace(/\s/g, ''),
-      )
-      .run();
+      ),
+    ];
 
-    for (const tx of item.transactions) {
-      if (
-        !isRecord(tx)
-        || typeof tx.transactionId !== 'string'
-        || !validId(tx.transactionId)
-        || typeof tx.transactionType !== 'string'
-        || tx.transactionType.length < 1
-        || tx.transactionType.length > 60
-        || !Number.isSafeInteger(tx.amountUgx)
-        || (tx.amountUgx as number) < 0
-        || typeof tx.transactionDate !== 'string'
-        || tx.transactionDate.length > 40
-        || (
-          tx.description !== undefined
-          && typeof tx.description !== 'string'
-        )
-      ) {
-        return json(
-          { error: 'invalid_transaction_record', memberNumber },
-          400,
-        );
-      }
-
-      await db.prepare(
-        `INSERT INTO passbook_transactions
-         (transaction_id, group_id, member_number, transaction_type,
-          amount_ugx, description, transaction_date)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-        .bind(
+    for (const tx of item.transactions as Array<Record<string, unknown>>) {
+      statements.push(
+        db.prepare(
+          `INSERT INTO passbook_transactions
+           (transaction_id, group_id, member_number, transaction_type,
+            amount_ugx, description, transaction_date)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
           tx.transactionId,
           claims.groupId,
           memberNumber,
           tx.transactionType,
           tx.amountUgx,
-          (tx.description as string | undefined ?? '').slice(0, 240),
+          ((tx.description as string | undefined) ?? '').slice(0, 240),
           tx.transactionDate,
-        )
-        .run();
+        ),
+      );
+    }
+
+    for (let i = 0; i < statements.length; i += 50) {
+      await db.batch(statements.slice(i, i + 50));
     }
 
     synced++;
