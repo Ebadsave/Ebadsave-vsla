@@ -877,10 +877,26 @@ async function syncPassbook(
     }
   }
 
-  if (missingMemberNumbers.length) {
+  // Members without a cloud account (for example members who have no PIN yet)
+  // are skipped, not rejected. They stay in the group's local records only and
+  // are reported back so the administrator can see who was left out.
+  const skippedKeys = new Set(
+    missingMemberNumbers.map((value) => value.replace(/\s/g, '')),
+  );
+
+  const membersToSync = body.members.filter(
+    (item) =>
+      isRecord(item)
+      && typeof item.memberNumber === 'string'
+      && !skippedKeys.has(
+        normalizeMemberNumber(item.memberNumber).replace(/\s/g, ''),
+      ),
+  );
+
+  if (membersToSync.length === 0) {
     return json(
       {
-        error: 'member_auth_account_missing',
+        error: 'no_member_has_cloud_account',
         missingMemberNumbers,
       },
       409,
@@ -889,7 +905,7 @@ async function syncPassbook(
 
   let synced = 0;
 
-  for (const item of body.members) {
+  for (const item of membersToSync) {
     if (
       !isRecord(item)
       || typeof item.memberNumber !== 'string'
@@ -1093,6 +1109,8 @@ async function syncPassbook(
   return json({
     ok: true,
     membersSynced: synced,
+    membersSkipped: missingMemberNumbers.length,
+    skippedMemberNumbers: missingMemberNumbers,
     groupSummarySynced: isRecord(body.groupSummary),
   });
 }
@@ -1588,6 +1606,17 @@ async function createAuthUser(
     );
   }
 
+  // An administrator may only create accounts for members of their own group.
+  const adminGroupDigits = claims.groupId.replace(/^kya-/i, '');
+
+  if (
+    !memberNumber
+      .replace(/\s/g, '')
+      .startsWith(`KYA${adminGroupDigits}`)
+  ) {
+    return json({ error: 'member_number_must_belong_to_group' }, 400);
+  }
+
   const existing = await env.DB.prepare(
     `SELECT user_id
      FROM auth_users
@@ -1620,7 +1649,7 @@ async function createAuthUser(
     .bind(
       userId,
       claims.groupId,
-      memberNumber,
+      memberNumber.replace(/\s/g, ''),
       body.role,
       verifier.pinHash,
       verifier.pinSalt,
