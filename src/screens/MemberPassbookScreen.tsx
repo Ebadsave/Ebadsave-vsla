@@ -19,8 +19,13 @@ function dateLabel(value: string | null | undefined) {
   if (!value) return 'Not recorded';
   return value.slice(0, 10);
 }
+
+// Internal reference added by Historical Migration, e.g. "HIST-MIG-4-4-281".
+const INTERNAL_REF = /\s*[—–-]\s*HIST-MIG-[\w-]+\s*$/i;
+
 function transactionLabel(item: RemotePassbookTransaction) {
-  return item.description?.trim() || item.transactionType.replace(/_/g, ' ');
+  const raw = item.description?.trim() || item.transactionType.replace(/_/g, ' ');
+  return raw.replace(INTERNAL_REF, '').trim() || raw;
 }
 
 // Transactions are grouped by their type name, as synced by the group
@@ -37,11 +42,36 @@ function isProfitShare(item: RemotePassbookTransaction) {
     !/(repay|loan)/i.test(item.transactionType)
   );
 }
+/** A loan that was issued (or brought forward from the old book) is money the
+ * member OWES. It is not something the member paid in a meeting. */
+function isLoanIssued(item: RemotePassbookTransaction) {
+  return /loan[_\s-]*(issued|disburse)/i.test(item.transactionType);
+}
 function sumOf(items: RemotePassbookTransaction[]) {
   return items.reduce(
     (total, item) => total + (Number.isFinite(item.amountUgx) ? item.amountUgx : 0),
     0,
   );
+}
+
+/** Reads the figures that Historical Migration writes into the loan description:
+ * "Current / Balance Loan: UGX 330715. Original Previous Loan INCLUDING INTEREST: UGX 412000.
+ *  Amount Paid: UGX 81285. Due: 12-12-2026." */
+function parseBroughtForwardLoan(item: RemotePassbookTransaction) {
+  const text = item.description ?? '';
+  const number = (label: RegExp) => {
+    const match = text.match(label);
+    return match ? Number(match[1].replace(/,/g, '')) : null;
+  };
+  const dueMatch = text.match(/Due:\s*(\d{1,2})-(\d{1,2})-(\d{4})/i);
+  const dueIso = dueMatch
+    ? `${dueMatch[3]}-${dueMatch[2].padStart(2, '0')}-${dueMatch[1].padStart(2, '0')}`
+    : null;
+  return {
+    original: number(/INCLUDING INTEREST:\s*[A-Za-z]*\s*([\d,]+(?:\.\d+)?)/i),
+    alreadyPaid: number(/Amount Paid:\s*[A-Za-z]*\s*([\d,]+(?:\.\d+)?)/i),
+    dueIso,
+  };
 }
 
 function TransactionList({
@@ -126,11 +156,19 @@ export default function MemberPassbookScreen({ navigation }: Props) {
     const savings = all.filter(isSavings);
     const repayments = all.filter(isRepayment);
     const profitShare = all.filter(isProfitShare);
+    const loansIssued = all.filter(isLoanIssued);
+    // "Everything I paid" lists only money the member actually paid.
+    const paid = all.filter((item) => !isLoanIssued(item));
+    // The newest loan row carries the old-book figures and due date.
+    const broughtForward = loansIssued.length ? parseBroughtForwardLoan(loansIssued[0]) : null;
     return {
       all,
+      paid,
       savings,
       repayments,
       profitShare,
+      loansIssued,
+      broughtForward,
       totalRepaid: sumOf(repayments),
       totalProfitShare: sumOf(profitShare),
     };
@@ -148,6 +186,9 @@ export default function MemberPassbookScreen({ navigation }: Props) {
   }
 
   const group = data.groupSummary ?? null;
+  // Use the synced due date; for passbooks synced before the fix, fall back to the
+  // due date written in the brought-forward loan entry.
+  const dueDate = data.loanDueDate || (data.loanBalanceUgx > 0 ? sections.broughtForward?.dueIso ?? null : null);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -177,13 +218,19 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           <Text style={[styles.cardValue, { color: '#b91c1c' }]}>{money(data.loanBalanceUgx)}</Text>
         </View>
         <View style={[styles.amountCard, compact && styles.compactCard]}>
-          <Text style={styles.cardLabel}>My Loan Repayments Made</Text>
+          <Text style={styles.cardLabel}>My Loan Repayments Made (in the app)</Text>
           <Text style={[styles.cardValue, { color: '#0f172a' }]}>{money(sections.totalRepaid)}</Text>
         </View>
 
         <View style={[styles.datesCard, compact && styles.compactCard]}>
-          <Text style={styles.sectionTitleInside}>My loan due date</Text>
-          <Row label="Loan due date" value={dateLabel(data.loanDueDate)} />
+          <Text style={styles.sectionTitleInside}>My loan</Text>
+          <Row label="Loan due date" value={dateLabel(dueDate)} />
+          {sections.broughtForward?.original != null ? (
+            <Row label="Loan from the old book (with interest)" value={money(sections.broughtForward.original)} />
+          ) : null}
+          {sections.broughtForward?.alreadyPaid != null ? (
+            <Row label="Already paid before the app" value={money(sections.broughtForward.alreadyPaid)} />
+          ) : null}
         </View>
 
         <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My savings history</Text>
@@ -196,7 +243,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
         <TransactionList items={sections.profitShare} emptyText="No profit or share-out has been synced yet." />
 
         <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>Everything I paid in meetings</Text>
-        <TransactionList items={sections.all} emptyText="No remote transactions have been synced yet." />
+        <TransactionList items={sections.paid} emptyText="No remote transactions have been synced yet." />
 
         <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>Group totals</Text>
         {group ? (
