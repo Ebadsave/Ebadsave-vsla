@@ -27,3 +27,11 @@ export const CLOUDFLARE_STORAGE_KEYS = {
 } as const;
 
 export const CLOUDFLARE_REQUEST_TIMEOUT_MS = 20_000;
+
+/** Passbook synchronisation writes many rows, so each upload request may take
+ * up to 10 minutes before the app gives up on it. */
+export const CLOUDFLARE_SYNC_TIMEOUT_MS = 600_000;
+
+/** Members uploaded per request. Small batches keep every request short and
+ * mean a failed request only repeats a few members, never the whole group. */
+export const CLOUDFLARE_SYNC_BATCH_SIZE = 10;
