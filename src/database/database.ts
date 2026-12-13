@@ -7828,6 +7828,41 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
   };
 }
 
+export type CloudActivationMember = {
+  id: number;
+  member_number: string;
+  full_name: string;
+  has_pin: boolean;
+};
+
+/** Active members of a group, with whether each already has a local PIN.
+ * Only members with a PIN can be given a cloud account. */
+export async function listMembersForCloudActivation(
+  groupId: number,
+): Promise<CloudActivationMember[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{
+    id: number;
+    member_number: string;
+    full_name: string;
+    passcode_hash: string | null;
+  }>(
+    `SELECT m.id, m.member_number, m.full_name, c.passcode_hash
+     FROM members m
+     LEFT JOIN member_credentials c ON c.member_id = m.id
+     WHERE m.group_id = ? AND m.status = 'active'
+     ORDER BY m.member_number, m.id`,
+    groupId,
+  );
+
+  return rows.map((row) => ({
+    id: Number(row.id),
+    member_number: row.member_number,
+    full_name: row.full_name,
+    has_pin: Boolean(row.passcode_hash),
+  }));
+}
+
 /* ============================================================
    FINANCIAL TRANSACTIONS
    ============================================================ */
