@@ -11,7 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import *  as FileSystem from 'expo-file-system/legacy';
+import * as FileSystem from 'expo-file-system/legacy';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 
 import type { RootStackParamList } from '../../App';
@@ -60,12 +60,27 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
   const [checkingCash, setCheckingCash] = useState(false);
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [closing, setClosing] = useState(false);
+
+  // FIX: Signer is now selectable, not locked to route param
+  const [executives, setExecutives] = useState<any[]>([]);
+  const [selectedExecutiveId, setSelectedExecutiveId] = useState<number>(Number(executiveMemberId));
   const [executiveName, setExecutiveName] = useState('');
   const [executivePost, setExecutivePost] = useState('Executive');
   const [pin, setPin] = useState('');
   const [signing, setSigning] = useState(false);
   const [signed, setSigned] = useState(false);
   const [smsProgress, setSmsProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const selectExecutive = useCallback((id: number, allMembers: any[]) => {
+    const exec = allMembers.find((m) => Number(m.id) === Number(id));
+    setSelectedExecutiveId(Number(id));
+    if (exec) {
+      setExecutiveName(exec.full_name);
+      setExecutivePost(getExecutivePost(exec));
+    }
+    setSigned(false);
+    setPin('');
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -76,12 +91,10 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
         getMembersByGroupId(groupId),
       ]);
       if (group?.group_name) setGroupName(group.group_name);
-      // Responsible executive and their post come from the registered member records.
-      const executive = members.find((m) => m.id === executiveMemberId);
-      if (executive) {
-        setExecutiveName(executive.full_name);
-        setExecutivePost(getExecutivePost(executive));
-      }
+      // Show all members as possible signers - Chairman chooses who is present.
+      // If your members have role/is_executive, filter here. For now show all.
+      setExecutives(members);
+      selectExecutive(Number(executiveMemberId), members);
       if (!openMeeting || Number(openMeeting.id) !== Number(meetingId)) {
         setMeeting(null);
         throw new Error('This meeting is not currently open. Return to the meeting page and refresh it.');
@@ -92,7 +105,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [groupId, meetingId, executiveMemberId]);
+  }, [groupId, meetingId, executiveMemberId, selectExecutive]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -105,9 +118,6 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
     }
     try {
       setCheckingCash(true);
-      // Check/apply eligible monthly interest after members have made this
-      // meeting's repayments and before the verified closing backup is created.
-      // Database uniqueness makes repeat cash checks safe for the same meeting.
       const interestResult = await applyMeetingDayLoanInterest(groupId, meetingId);
       const result = await getMeetingCashReconciliation(meetingId, amount);
       setSigned(false);
@@ -190,34 +200,35 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
   };
 
   const handleSign = async () => {
-  try {
-    setSigning(true);
-    const result = await verifyMemberPasscode(executiveMemberId, groupId, pin.trim(), { requirePhone: false });
-    if (!result.success) {
-      const reasons: Record<string, string> = {
-        invalid_passcode: 'Enter the 6 to 12 digit PIN.',
-        not_activated: 'This executive has not set a PIN yet.',
-        locked: 'Too many wrong attempts. Try again in 15 minutes.',
-        incorrect_passcode: 'Incorrect PIN.',
-      };
-      const code =
-        (result as any).reason ??
-        (result as any).code ??
-        (result as any).errorCode ??
-        (result as any).error ??
-        (result as any).message ??
-        'incorrect_passcode';
-      Alert.alert('Signature Failed', reasons[code] ?? 'The executive could not be verified.');
-      return;
+    try {
+      setSigning(true);
+      // FIX: use selectedExecutiveId, not fixed prop
+      const result = await verifyMemberPasscode(selectedExecutiveId, groupId, pin.trim(), { requirePhone: false });
+      if (!result.success) {
+        const reasons: Record<string, string> = {
+          invalid_passcode: 'Enter the 6 to 12 digit PIN.',
+          not_activated: 'This executive has not set a PIN yet. Choose another executive.',
+          locked: 'Too many wrong attempts. Try again in 15 minutes or choose another executive.',
+          incorrect_passcode: 'Incorrect PIN.',
+        };
+        const code =
+          (result as any).reason ??
+          (result as any).code ??
+          (result as any).errorCode ??
+          (result as any).error ??
+          (result as any).message ??
+          'incorrect_passcode';
+        Alert.alert('Signature Failed', reasons[code] ?? 'The executive could not be verified.');
+        return;
+      }
+      setSigned(true);
+      setPin('');
+    } catch (error) {
+      Alert.alert('Signature Failed', error instanceof Error ? error.message : 'The PIN could not be checked.');
+    } finally {
+      setSigning(false);
     }
-    setSigned(true);
-    setPin('');
-  } catch (error) {
-    Alert.alert('Signature Failed', error instanceof Error ? error.message : 'The PIN could not be checked.');
-  } finally {
-    setSigning(false);
-  }
-};
+  };
 
   const handleCloseMeeting = () => {
     if (!meeting || !cashCheck?.balanced || !backupReceipt || !signed) {
@@ -232,19 +243,15 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
         onPress: async () => {
           try {
             setClosing(true);
-            // Reconcile again immediately before close, in case any value changed.
             const cashAmount = Number(cashInBox.replace(/,/g, '').trim());
             const latestCashCheck = await getMeetingCashReconciliation(meetingId, cashAmount);
             if (!latestCashCheck.balanced) throw new Error('Cash no longer balances. Recheck the cash before closing.');
             const receipt = await verifyBackupBeforeClose();
 
-            // Automatic individual SMS through this phone's SIM (no internet needed).
-            // Each result is recorded in the local SMS history. A failed SMS never
-            // blocks closing the meeting.
             let smsStatus = '';
             try {
               const sms = await sendMeetingClosingSms({
-                groupId, meetingId, executiveMemberId,
+                groupId, meetingId, executiveMemberId: selectedExecutiveId,
                 onProgress: (done, total) => setSmsProgress({ done, total }),
               });
               smsStatus = `\n\nSMS report: Sent ${sms.sent}, Failed ${sms.failed}.`;
@@ -254,13 +261,9 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
               setSmsProgress(null);
               smsStatus = `\n\nSMS could not be prepared: ${smsError instanceof Error ? smsError.message : 'unknown error'}.`;
             }
-            // Trigger the Cloudflare automatic backup ONLY after closeMeeting
-            // has completed successfully. The pre-close local backup above
-            // remains unchanged and is still required to close the meeting.
             setSmsProgress(null);
-            await closeMeeting(meetingId, executiveMemberId, cashAmount, true, receipt);
-            // The executive's PIN signature approves the closed meeting summary.
-            await approveMeetingSummary(meetingId, executiveMemberId).catch(() => undefined);
+            await closeMeeting(meetingId, selectedExecutiveId, cashAmount, true, receipt);
+            await approveMeetingSummary(meetingId, selectedExecutiveId).catch(() => undefined);
 
             const cloudBackup = await runAutomaticCloudBackup(true);
             const cloudBackupStatus = cloudBackup.success && !cloudBackup.skipped
@@ -356,9 +359,22 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
 
         {step === 2 && <View style={styles.card}>
           <Text style={styles.sectionTitle}>Step 3 — Executive Signature</Text>
-          <Text style={styles.body}>Responsible executive: {executiveName || 'Executive'} ({executivePost}). Enter your PIN to sign this meeting summary.</Text>
+          <Text style={styles.body}>Chairman, choose who is present to sign. If one person has no PIN / forgot PIN, choose another.</Text>
+          <Text style={styles.label}>Choose Signer</Text>
+          {executives.map((m) => (
+            <TouchableOpacity
+              key={m.id}
+              style={[styles.signerButton, Number(m.id) === Number(selectedExecutiveId) && styles.signerSelected]}
+              onPress={() => selectExecutive(Number(m.id), executives)}
+            >
+              <Text style={[styles.signerText, Number(m.id) === Number(selectedExecutiveId) && styles.signerTextSelected]}>
+                {Number(m.id) === Number(selectedExecutiveId) ? '✓ ' : ''}{m.full_name} - {getExecutivePost(m)}
+              </Text>
+            </TouchableOpacity>
+          ))}
+          <Text style={styles.body}>Selected: {executiveName || 'Executive'} ({executivePost})</Text>
           {signed ? <View style={styles.goodBox}><Text style={styles.resultTitle}>✓ SIGNED</Text><Text style={styles.body}>{executiveName}, {executivePost}</Text></View> : <>
-            <Text style={styles.label}>Executive PIN</Text>
+            <Text style={styles.label}>Executive PIN for {executiveName}</Text>
             <TextInput value={pin} onChangeText={setPin} keyboardType="number-pad" secureTextEntry maxLength={12} placeholder="••••••" placeholderTextColor="#9ca3af" style={styles.input} />
             <TouchableOpacity style={styles.primaryButton} onPress={() => void handleSign()} disabled={signing || pin.length < 6}>
               {signing ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Sign Summary</Text>}
@@ -410,4 +426,8 @@ const styles = StyleSheet.create({
   badBox: { backgroundColor: '#fef2f2', borderRadius: 10, padding: 12, marginTop: 12 },
   resultTitle: { color: '#166534', fontWeight: '900', marginBottom: 6 },
   muted: { color: '#6b7280', marginTop: 10 },
+  signerButton: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, padding: 12, marginBottom: 8 },
+  signerSelected: { borderColor: '#16a34a', backgroundColor: '#f0fdf4', borderWidth: 2 },
+  signerText: { color: '#374151', fontWeight: '700', fontSize: 14 },
+  signerTextSelected: { color: '#166534' },
 });
