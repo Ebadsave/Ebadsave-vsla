@@ -12792,47 +12792,72 @@ export async function getMeetingCashReconciliation(
   cashAtHand: number;
   difference: number;
   balanced: boolean;
+  openingCash: number;
+  todaysNetCash: number;
 }> {
   if (!Number.isFinite(cashAtHand) || cashAtHand < 0) {
     throw new Error('Cash at hand must be zero or greater.');
   }
   const db = await getDatabase();
-  const meeting = await db.getFirstAsync<{ group_id: number; loan_fund_at_start: number; insurance_fund_at_start: number }>(
-    `SELECT group_id, loan_fund_at_start, insurance_fund_at_start FROM group_meetings WHERE id = ? LIMIT 1`,
+  const meeting = await db.getFirstAsync<{ group_id: number }>(
+    `SELECT group_id FROM group_meetings WHERE id = ? LIMIT 1`,
     meetingId,
   );
   if (!meeting) throw new Error('Meeting not found.');
 
-  const summary = await getMeetingTransactionSummary(meetingId);
-  const setup = await getVSLASetupRules(meeting.group_id);
-  const socialFundNotAllocatedToLoans =
-    Number(setup?.allow_social_fund_for_loans ?? 0) === 1
-      ? 0
-      : summary.socialFund;
-  const externalFundNotAllocatedToLoans =
-    Number(setup?.allow_external_fund_for_loans ?? 0) === 1
-      ? 0
-      : summary.externalFund;
-  const finesNotAllocatedToLoans =
-    Number(setup?.allow_fines_for_loans ?? 1) === 1
-      ? 0
-      : summary.fines;
-  // Cash reconciliation includes every fund physically collected, even when
-  // fines, Social Fund, or External Fund are kept separate from the Loan Fund.
+  /*
+   * Expected cash in the box =
+   *   Opening cash carried forward (previous box count + everything recorded
+   *   in earlier meetings)
+   *   + today's savings + loan repayments (which include interest paid)
+   *   + fines paid + other funds collected
+   *   - loans given - expenses.
+   *
+   * The total is taken from the same canonical Cash in Box formula that Home
+   * uses (getTotalFund), so Close Meeting and Home can never disagree. It also
+   * refreshes the account balances first. Insurance is physically in the box,
+   * so its balance is added (Home keeps it separate).
+   * Opening cash is then shown as that total minus today's net movement.
+   */
+  const lifetime = await getTotalFund(meeting.group_id);
+  const insuranceAccount = await getFinancialAccount(meeting.group_id, 'insurance_fund');
   const expectedCash = Math.max(
     0,
-    Number(meeting.loan_fund_at_start || 0) +
-      Number(meeting.insurance_fund_at_start || 0) +
-      summary.loanFundCollections +
-      finesNotAllocatedToLoans +
-      socialFundNotAllocatedToLoans +
-      externalFundNotAllocatedToLoans -
-      summary.loanDisbursement +
-      summary.insuranceFund -
-      summary.miscellaneousExpense,
+    Number(lifetime.cashInBox || 0) + Number(insuranceAccount?.balance || 0),
   );
+
+  const summary = await getMeetingTransactionSummary(meetingId);
+  const manualExpenseRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE meeting_id = ? AND group_id = ? AND is_deleted = 0
+       AND category = 'expenditure'`,
+    meetingId,
+    meeting.group_id,
+  );
+  const todaysNetCash =
+    summary.savings +
+    summary.loanRepayment +
+    summary.fines +
+    summary.socialFund +
+    summary.externalFund +
+    summary.otherIncome +
+    summary.directLoanFundIncome +
+    summary.insuranceFund -
+    summary.loanDisbursement -
+    summary.miscellaneousExpense -
+    (Number(manualExpenseRow?.total) || 0);
+  const openingCash = Number((expectedCash - todaysNetCash).toFixed(2));
+
   const difference = Number((cashAtHand - expectedCash).toFixed(2));
-  return { expectedCash, cashAtHand, difference, balanced: Math.abs(difference) < 0.01 };
+  return {
+    expectedCash,
+    cashAtHand,
+    difference,
+    balanced: Math.abs(difference) < 0.01,
+    openingCash,
+    todaysNetCash: Number(todaysNetCash.toFixed(2)),
+  };
 }
 
 export async function closeMeeting(
