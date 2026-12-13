@@ -24,6 +24,10 @@ export const CLOUDFLARE_ENDPOINTS = {
 export const CLOUDFLARE_STORAGE_KEYS = {
   accessToken: 'ebadsave_cloudflare_access_token',
   groupId: 'ebadsave_cloudflare_group_id',
+  // Member (own passbook) session is stored separately so that a person who is
+  // both Admin and Member never overwrites the Admin session on the same phone.
+  memberAccessToken: 'ebadsave_cloudflare_member_access_token',
+  memberGroupId: 'ebadsave_cloudflare_member_group_id',
 } as const;
 
 export const CLOUDFLARE_REQUEST_TIMEOUT_MS = 20_000;
