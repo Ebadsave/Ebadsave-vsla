@@ -111,12 +111,14 @@ export async function cloudflareRequest<T = CloudflareJson>(
     token?: string | null;
     headers?: Record<string, string>;
     authenticated?: boolean;
+    /** Overrides the default request timeout (milliseconds). */
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(),
-    CLOUDFLARE_REQUEST_TIMEOUT_MS,
+    options.timeoutMs ?? CLOUDFLARE_REQUEST_TIMEOUT_MS,
   );
 
   const headers: Record<string, string> = {
