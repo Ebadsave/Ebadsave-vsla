@@ -228,6 +228,9 @@ export async function signInMemberToCloudflare(
     body: {
       memberNumber: memberNumber.trim().toUpperCase(),
       pin,
+      // Member Number + PIN always opens the MEMBER passbook, even when this
+      // person is also a group administrator.
+      mode: 'member',
     },
   });
 
@@ -241,14 +244,33 @@ export async function signInMemberToCloudflare(
   }
 
   const groupId = getGroupIdFromAccessToken(result.accessToken);
-  await saveCloudflareSession(result.accessToken, groupId);
+  await SecureStore.setItemAsync(
+    CLOUDFLARE_STORAGE_KEYS.memberAccessToken,
+    result.accessToken,
+  );
+  await SecureStore.setItemAsync(
+    CLOUDFLARE_STORAGE_KEYS.memberGroupId,
+    groupId,
+  );
 }
 
 export async function getMyRemotePassbook(): Promise<RemoteMemberPassbook> {
+  const memberToken = await SecureStore.getItemAsync(
+    CLOUDFLARE_STORAGE_KEYS.memberAccessToken,
+  );
+
+  if (!memberToken) {
+    throw new CloudflareApiError(
+      'Sign in to Cloudflare before performing this operation.',
+      401,
+      'missing_access_token',
+    );
+  }
+
   const result = await cloudflareRequest<{
     passbook?: RemoteMemberPassbook;
   }>(CLOUDFLARE_ENDPOINTS.myPassbook, {
-    authenticated: true,
+    token: memberToken,
   });
 
   if (
@@ -318,6 +340,29 @@ export async function signOutCloudflareSession(): Promise<void> {
     }
   } finally {
     await clearCloudflareSession();
+  }
+}
+
+/** Ends only the MEMBER passbook session. An Admin session on the same phone is untouched. */
+export async function signOutMemberSession(): Promise<void> {
+  const token = await SecureStore.getItemAsync(
+    CLOUDFLARE_STORAGE_KEYS.memberAccessToken,
+  );
+
+  try {
+    if (token) {
+      await cloudflareRequest(CLOUDFLARE_ENDPOINTS.logout, {
+        method: 'POST',
+        token,
+      });
+    }
+  } finally {
+    await SecureStore.deleteItemAsync(
+      CLOUDFLARE_STORAGE_KEYS.memberAccessToken,
+    );
+    await SecureStore.deleteItemAsync(
+      CLOUDFLARE_STORAGE_KEYS.memberGroupId,
+    );
   }
 }
 
