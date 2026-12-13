@@ -10027,6 +10027,16 @@ export async function getMemberLoanDueDate(
       groupId, memberId,
     );
     if (historicalLoan?.loan_due_date) return historicalLoan.loan_due_date;
+    // Historical Migration stores the old book's due date with the posted
+    // loan-balance snapshot (and any Loan Due Date correction updates it there).
+    const migratedLoan = await db.getFirstAsync<{ loan_due_date: string | null }>(
+      `SELECT loan_due_date FROM historical_member_loan_balances
+       WHERE group_id = ? AND member_id = ? AND is_deleted = 0
+         AND loan_due_date IS NOT NULL AND TRIM(loan_due_date) <> ''
+       ORDER BY transaction_date DESC, id DESC LIMIT 1`,
+      groupId, memberId,
+    );
+    if (migratedLoan?.loan_due_date) return migratedLoan.loan_due_date;
   } else {
     const recordedLoanLedger = await db.getFirstAsync<{ count: number }>(
       `SELECT COUNT(*) AS count FROM financial_transactions
@@ -15076,5 +15086,3 @@ export async function closeHistoricalMigration(input: {
 export async function getAppDatabase(): Promise<SQLite.SQLiteDatabase> {
   return getDatabase();
 }
-
-    
