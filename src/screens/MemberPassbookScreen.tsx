@@ -5,7 +5,7 @@ import {
   StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
 } from 'react-native';
 import {
-  CloudflareApiError, getMyRemotePassbook, signOutCloudflareSession,
+  CloudflareApiError, getMyRemotePassbook, signOutMemberSession,
   type RemoteMemberPassbook, type RemotePassbookTransaction,
 } from '../services/cloudflareApi';
 
@@ -114,9 +114,9 @@ export default function MemberPassbookScreen({ navigation }: Props) {
 
   const signOut = async () => {
     try {
-      await signOutCloudflareSession();
+      await signOutMemberSession();
     } catch {
-      // The local token is cleared by signOutCloudflareSession even if the network is unavailable.
+      // The local token is cleared by signOutMemberSession even if the network is unavailable.
     }
     navigation.replace('MemberPassbookLogin');
   };
