@@ -545,6 +545,16 @@ async function login(request: Request, env: Env): Promise<Response> {
     return json({ error: 'invalid_member_name' }, 400);
   }
 
+  // One person can hold two roles (for example a group administrator who is
+  // also a saving member). The credentials used decide the session:
+  //  - Member Number + PIN (no administrator name, or mode "member")
+  //      -> MEMBER session: own passbook only.
+  //  - Member Number + administrator name + PIN -> ADMIN session.
+  const memberMode =
+    body.mode === 'member'
+    || typeof body.memberName !== 'string'
+    || body.memberName.trim().length === 0;
+
   const memberNumber = normalizeMemberNumber(body.memberNumber);
   const pin = body.pin;
 
@@ -593,7 +603,7 @@ async function login(request: Request, env: Env): Promise<Response> {
     return json({ error: 'invalid_credentials' }, 401);
   }
 
-  if (user.role === 'admin') {
+  if (user.role === 'admin' && !memberMode) {
     if (
       typeof body.memberName !== 'string'
       || body.memberName.trim().length < 2
@@ -742,14 +752,20 @@ async function login(request: Request, env: Env): Promise<Response> {
     .bind(user.userId, user.groupId)
     .run();
 
+  // An administrator who signs in with Member Number + PIN only receives a
+  // MEMBER token, so the session can never reach administrator data.
+  const sessionRole: AuthRole =
+    user.role === 'admin' && memberMode ? 'member' : user.role;
+
   const token = await issueAccessToken(env, {
     userId: user.userId,
     groupId: user.groupId,
-    role: user.role,
+    role: sessionRole,
   });
 
   return json({
     ok: true,
+    role: sessionRole,
     tokenType: 'Bearer',
     accessToken: token.accessToken,
     expiresIn: token.expiresIn,
@@ -1894,7 +1910,12 @@ export default {
         return cors(json({ error: 'unauthorized' }, 401), request);
       }
 
-      claims.role = currentIdentity.role;
+      // A token issued for a MEMBER session stays a member session even when
+      // the same person is also an administrator. Admin tokens still follow the
+      // current role stored in the database (so demotions take effect at once).
+      if (claims.role !== 'member') {
+        claims.role = currentIdentity.role;
+      }
 
       if (
         url.pathname === '/v1/auth/admin/verify-pin'
