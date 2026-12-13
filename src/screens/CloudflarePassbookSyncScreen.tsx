@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   getAllGroups,
   buildRemotePassbookSyncPayload,
@@ -40,6 +41,10 @@ const NO_PIN_REASON = 'No PIN set';
 const NO_ACCOUNT_REASON = 'No cloud account yet';
 
 const normalizeNumber = (value: string) => value.replace(/\s/g, '').toUpperCase();
+
+/** Members that have EVER been uploaded successfully keep their green tick for good,
+ * even after the screen is closed or the app is restarted. */
+const syncedKey = (groupId: number | string) => `ebadsave_cloudflare_synced_members_${groupId}`;
 
 /** Timeouts, lost connections and Worker/server errors are worth one more try. */
 const isRetryable = (error: unknown) =>
@@ -80,6 +85,19 @@ export default function CloudflarePassbookSyncScreen() {
   const [activationState, setActivationState] = useState<Record<number, ActivationState>>({});
   const [activatingId, setActivatingId] = useState<number | null>(null);
   const [syncResults, setSyncResults] = useState<Record<string, MemberSyncState>>({});
+  const [everSynced, setEverSynced] = useState<Record<string, true>>({});
+  const everSyncedRef = useRef<Record<string, true>>({});
+
+  const rememberSynced = useCallback(async (groupId: number | string, numbers: string[]) => {
+    if (!numbers.length) return;
+    const next = { ...everSyncedRef.current };
+    for (const number of numbers) next[normalizeNumber(number)] = true;
+    everSyncedRef.current = next;
+    setEverSynced(next);
+    try {
+      await AsyncStorage.setItem(syncedKey(groupId), JSON.stringify(Object.keys(next)));
+    } catch { /* the tick still shows for this session; it is saved again after the next upload */ }
+  }, []);
 
   const loadGroups = useCallback(async () => {
     setLoading(true);
@@ -100,7 +118,20 @@ export default function CloudflarePassbookSyncScreen() {
     setPins({});
     setActivationState({});
     setSyncResults({});
+    everSyncedRef.current = {};
+    setEverSynced({});
     if (!selectedGroup) return;
+    void AsyncStorage.getItem(syncedKey(selectedGroup.id))
+      .then((raw) => {
+        if (cancelled || !raw) return;
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list)) return;
+        const saved: Record<string, true> = {};
+        for (const item of list) saved[normalizeNumber(String(item))] = true;
+        everSyncedRef.current = { ...saved, ...everSyncedRef.current };
+        setEverSynced(everSyncedRef.current);
+      })
+      .catch(() => undefined);
     void listMembersForCloudActivation(selectedGroup.id)
       .then((rows) => { if (!cancelled) setMembers(rows); })
       .catch((error) => {
@@ -173,7 +204,7 @@ export default function CloudflarePassbookSyncScreen() {
   ).length;
   /** After a partial sync only the members that are not uploaded yet are sent again. */
   const retryOnly = syncedCount > 0 && retryableCount > 0;
-  const hasRun = Object.keys(syncResults).length > 0;
+  const hasRun = Object.keys(syncResults).length > 0 || Object.keys(everSynced).length > 0;
 
   const runSync = async () => {
     if (!selectedGroup || syncing || activatingId !== null) return;
@@ -283,6 +314,12 @@ export default function CloudflarePassbookSyncScreen() {
         // Finished batches are never repeated, whatever happens to later ones.
         processed += batch.length;
         checkpoints.push(`${processed}/${total}`);
+        await rememberSynced(
+          selectedGroup.id,
+          batch
+            .map((snap) => String(snap.memberNumber))
+            .filter((number) => results[normalizeNumber(number)]?.status === 'synced'),
+        );
         setSyncResults({ ...results });
         setStatus(progressText());
       }
@@ -397,17 +434,20 @@ export default function CloudflarePassbookSyncScreen() {
         {hasRun ? (
           <View style={styles.resultList}>
             {members.map((member) => {
+              const key = normalizeNumber(member.member_number);
               const result: MemberSyncState | undefined = member.has_pin
-                ? syncResults[normalizeNumber(member.member_number)]
+                ? syncResults[key]
                 : { status: 'not_uploaded', reason: NO_PIN_REASON };
-              if (!result) return null;
-              return result.status === 'synced' ? (
+              // A member who has ever been uploaded keeps the green tick permanently.
+              const ticked = result?.status === 'synced' || (member.has_pin && everSynced[key] === true);
+              if (!result && !ticked) return null;
+              return ticked ? (
                 <Text key={member.id} style={styles.resultOk}>
                   ✓ {member.full_name} ({member.member_number})
                 </Text>
               ) : (
                 <Text key={member.id} style={styles.resultFail}>
-                  Not uploaded — {member.full_name} ({member.member_number}): {result.reason}
+                  Not uploaded — {member.full_name} ({member.member_number}): {result?.status === 'not_uploaded' ? result.reason : ''}
                 </Text>
               );
             })}
