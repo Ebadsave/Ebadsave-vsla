@@ -42,6 +42,8 @@ type CashCheck = {
   expectedCash: number;
   difference: number;
   balanced: boolean;
+  openingCash: number;
+  todaysNetCash: number;
 };
 
 const money = (value: number) => `${cur()} ${Number(value || 0).toLocaleString()}`;
@@ -109,7 +111,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
       const interestResult = await applyMeetingDayLoanInterest(groupId, meetingId);
       const result = await getMeetingCashReconciliation(meetingId, amount);
       setSigned(false);
-      setCashCheck({ expectedCash: result.expectedCash, difference: result.difference, balanced: result.balanced });
+      setCashCheck({ expectedCash: result.expectedCash, difference: result.difference, balanced: result.balanced, openingCash: result.openingCash, todaysNetCash: result.todaysNetCash });
       setBackupReceipt(null);
       if (result.balanced) {
         const interestMessage = interestResult.chargedMembers > 0
@@ -336,6 +338,8 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
           </TouchableOpacity>
           {cashCheck && <View style={cashCheck.balanced ? styles.goodBox : styles.badBox}>
             <Text style={styles.resultTitle}>{cashCheck.balanced ? '✓ CASH BALANCES' : '✗ CASH DOES NOT BALANCE'}</Text>
+            <Text style={styles.body}>Opening cash carried forward: {money(cashCheck.openingCash)}</Text>
+            <Text style={styles.body}>Today's net cash (collections less loans given and expenses): {money(cashCheck.todaysNetCash)}</Text>
             <Text style={styles.body}>Expected: {money(cashCheck.expectedCash)}</Text>
             <Text style={styles.body}>Difference: {money(Math.abs(cashCheck.difference))}</Text>
           </View>}
