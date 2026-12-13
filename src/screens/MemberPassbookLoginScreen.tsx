@@ -39,7 +39,7 @@ export default function MemberPassbookLoginScreen({ navigation }: Props) {
       navigation.replace('MemberPassbook');
     } catch (error) {
       const message = error instanceof CloudflareApiError
-        ? (error.status === 401 ? 'Member number or PIN is incorrect, or this account is not activated for remote access.' : error.message)
+        ? (error.status === 401 ? 'Member number or PIN is incorrect, or this member has no cloud account yet. (Group administrators who are also members can sign in here with their Member Number + PIN.)' : error.message)
         : error instanceof Error ? error.message : 'Please try again.';
       Alert.alert('Remote sign-in failed', message);
     } finally {
