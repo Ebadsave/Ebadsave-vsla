@@ -99,7 +99,7 @@ export default function CloudflarePassbookSyncScreen() {
       // The typed PIN must match the PIN already stored for this member in the
       // app, so the cloud PIN and the local PIN can never differ by a typing mistake.
       const check = await verifyMemberPasscode(member.id, selectedGroup.id, pin, { requirePhone: false });
-      if (!check.success) {
+      if ('reason' in check) {
         Alert.alert('PIN not accepted', PASSCODE_PROBLEMS[check.reason] ?? 'The PIN could not be verified.');
         return;
       }
