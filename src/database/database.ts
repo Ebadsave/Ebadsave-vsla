@@ -4191,6 +4191,20 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
       continue;
     }
 
+    // financial_transaction_reversals has no group_id column. Its ownership is
+    // inherited from the transaction it reverses (financial_transactions.group_id,
+    // the same owner as that transaction's meeting). Mapped explicitly, never skipped.
+    if (table === 'financial_transaction_reversals') {
+      tables[table] = await db.getAllAsync(
+        `SELECT ftr.*
+         FROM financial_transaction_reversals ftr
+         INNER JOIN financial_transactions ft ON ft.id = ftr.original_transaction_id
+         WHERE ft.group_id = ?`,
+        groupId,
+      );
+      continue;
+    }
+
     if (groupTables.has(table) && columnNames.has('group_id')) {
       tables[table] = await db.getAllAsync(`SELECT * FROM "${table}" WHERE group_id = ?`, groupId);
       continue;
@@ -4324,6 +4338,9 @@ export async function restoreGroupDatabaseBackup(
   const backupLoanIds = new Set(
     (parsed.tables.loan_records as Record<string, unknown>[]).map((loan) => Number(loan.id)),
   );
+  const backupTransactionIds = new Set(
+    (parsed.tables.financial_transactions as Record<string, unknown>[]).map((tx) => Number(tx.id)),
+  );
   const memberOwnedTables = new Set([
     'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history',
     'next_of_kin_benefits', 'member_credentials', 'member_auth_attempts',
@@ -4341,6 +4358,9 @@ export async function restoreGroupDatabaseBackup(
       }
       if (table === 'loan_repayment_schedule' && !backupLoanIds.has(Number(row.loan_id))) {
         throw new Error('Backup table loan_repayment_schedule contains a repayment schedule for a loan outside this group. No local data was changed.');
+      }
+      if (table === 'financial_transaction_reversals' && !backupTransactionIds.has(Number(row.original_transaction_id))) {
+        throw new Error('Backup table financial_transaction_reversals contains a reversal for a transaction outside this group. No local data was changed.');
       }
       if (table === 'historical_migration_closures' && !memberIds.has(Number(row.signed_off_by_member_id))) {
         throw new Error('Backup historical migration closure refers to an unknown sign-off member. No local data was changed.');
