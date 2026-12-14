@@ -7,6 +7,10 @@ import {
   type AuthEnv,
   type AuthRole,
 } from './auth';
+import {
+  handleSupervisorAdmin,
+  handleSupervisorSupportPublic,
+} from './supervisorSupport';
 
 interface R2ObjectBody {
   body: ReadableStream<Uint8Array> | null;
@@ -49,6 +53,10 @@ export interface Env extends AuthEnv {
   JWT_HS256_SECRET: string;
   ADMIN_BOOTSTRAP_SECRET: string;
   PIN_PEPPER: string;
+  /** Designated support staff: "Name:secretKey,Name2:secretKey2" (keys 24+ chars). */
+  SUPPORT_STAFF?: string;
+  /** Optional, default https://ebadsave.cloud/supervisor */
+  SUPERVISOR_LINK_BASE?: string;
 }
 
 type JwtRole = AuthRole;
@@ -118,7 +126,7 @@ function cors(response: Response, request: Request): Response {
   );
   headers.set(
     'access-control-allow-headers',
-    'authorization,content-type,x-backup-id,x-backup-encrypted,x-group-id,x-group-number',
+    'authorization,content-type,x-backup-id,x-backup-encrypted,x-group-id,x-group-number,x-supervisor-link,x-support-key',
   );
   headers.set('access-control-expose-headers', 'x-request-id');
 
@@ -1890,6 +1898,15 @@ export default {
         return cors(response, request);
       }
 
+      // Supervisor link/login/view pages and Ebadsave support endpoints. These use
+      // their own credentials (supervisor link/PIN, support staff key), not the group JWT.
+      const supervisorSupportResponse =
+        await handleSupervisorSupportPublic(request, env, url);
+
+      if (supervisorSupportResponse) {
+        return cors(supervisorSupportResponse, request);
+      }
+
       const claims =
         await verifyAccessToken(request, env) as JwtClaims | null;
 
@@ -1915,6 +1932,17 @@ export default {
       // current role stored in the database (so demotions take effect at once).
       if (claims.role !== 'member') {
         claims.role = currentIdentity.role;
+      }
+
+      const supervisorAdminResponse = await handleSupervisorAdmin(
+        request,
+        env,
+        url,
+        claims,
+      );
+
+      if (supervisorAdminResponse) {
+        return cors(supervisorAdminResponse, request);
       }
 
       if (

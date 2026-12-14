@@ -276,3 +276,39 @@ export async function verifyAccessToken(
     return null;
   }
                        }
+
+
+// ---------------------------------------------------------------------------
+// Supervisor 4-digit PIN (separate from the 6-12 digit member/admin PIN).
+// The PIN is domain-separated ("supervisor:") so it can never match a member PIN
+// hash, and the supervisor login has its own 5-attempt lockout in the Worker.
+// ---------------------------------------------------------------------------
+export async function createSupervisorPinVerifier(
+  pin: string,
+  pepper: string,
+): Promise<{ pinHash: string; pinSalt: string }> {
+  if (!/^\d{4}$/.test(pin)) throw new Error('Supervisor PIN must contain 4 digits.');
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const hash = await derivePinHash(`supervisor:${pin}`, salt, pepper);
+  return { pinHash: toBase64Url(hash), pinSalt: toBase64Url(salt) };
+}
+
+export async function verifySupervisorPin(
+  pin: string,
+  pinHash: string,
+  pinSalt: string,
+  pepper: string,
+): Promise<boolean> {
+  if (!/^\d{4}$/.test(pin)) return false;
+  try {
+    const salt = fromBase64Url(pinSalt);
+    const expected = fromBase64Url(pinHash);
+    if (salt.length !== SALT_BYTES || expected.length !== HASH_BYTES) return false;
+    const actual = await derivePinHash(`supervisor:${pin}`, salt, pepper);
+    let difference = 0;
+    for (let i = 0; i < expected.length; i++) difference |= expected[i] ^ actual[i];
+    return difference === 0;
+  } catch {
+    return false;
+  }
+}
