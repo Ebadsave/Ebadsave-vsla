@@ -1,24 +1,57 @@
 import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Alert, RefreshControl, SafeAreaView, ScrollView,
+  ActivityIndicator, Alert, Linking, RefreshControl, SafeAreaView, ScrollView,
   StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
 } from 'react-native';
 import {
   CloudflareApiError, getMyRemotePassbook, signOutMemberSession,
   type RemoteMemberPassbook, type RemotePassbookTransaction,
 } from '../services/cloudflareApi';
-import { DATA_STORAGE_NOTICE } from '../config/legal';
 
 type Props = { navigation: any };
+
+// Support contact (hard-coded on purpose).
+const SUPPORT_PHONE_DISPLAY = '+256 702 99 7315';
+const SUPPORT_PHONE_DIGITS = '256702997315';
 
 function money(amount: number) {
   const value = Number.isFinite(amount) ? amount : 0;
   return `${cur()} ${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }
+
+/** All dates in the passbook are shown as DD-MM-YYYY (day, month, year). */
 function dateLabel(value: string | null | undefined) {
   if (!value) return 'Not recorded';
-  return value.slice(0, 10);
+  const match = value.slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return value.slice(0, 10);
+  return `${match[3]}-${match[2]}-${match[1]}`;
+}
+
+/** Whole days a loan is past its due date (0 or less = not overdue yet).
+ * Uses the phone's local calendar day. */
+function daysOverdue(dueIso: string | null | undefined) {
+  const match = dueIso ? dueIso.slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
+  if (!match) return 0;
+  const now = new Date();
+  const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const due = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return Math.floor((today - due) / 86400000);
+}
+
+function contactSupport() {
+  Alert.alert('Contact support', SUPPORT_PHONE_DISPLAY, [
+    { text: 'Call', onPress: () => { void Linking.openURL(`tel:+${SUPPORT_PHONE_DIGITS}`); } },
+    {
+      text: 'WhatsApp',
+      onPress: () => {
+        Linking.openURL(`whatsapp://send?phone=${SUPPORT_PHONE_DIGITS}`).catch(() => {
+          void Linking.openURL(`https://wa.me/${SUPPORT_PHONE_DIGITS}`);
+        });
+      },
+    },
+    { text: 'Cancel', style: 'cancel' },
+  ]);
 }
 
 // Internal reference added by Historical Migration, e.g. "HIST-MIG-4-4-281".
@@ -104,11 +137,11 @@ function TransactionList({
   );
 }
 
-function Row({ label, value }: { label: string; value: string }) {
+function Row({ label, value, danger }: { label: string; value: string; danger?: boolean }) {
   return (
     <View style={styles.dateRow}>
       <Text style={styles.dateLabel}>{label}</Text>
-      <Text style={styles.dateValue}>{value}</Text>
+      <Text style={[styles.dateValue, danger && styles.dangerText]}>{value}</Text>
     </View>
   );
 }
@@ -190,6 +223,9 @@ export default function MemberPassbookScreen({ navigation }: Props) {
   // Use the synced due date; for passbooks synced before the fix, fall back to the
   // due date written in the brought-forward loan entry.
   const dueDate = data.loanDueDate || (data.loanBalanceUgx > 0 ? sections.broughtForward?.dueIso ?? null : null);
+  // Overdue flag: an unpaid balance and a due date that is already in the past.
+  const overdueDays = data.loanBalanceUgx > 0 ? daysOverdue(dueDate) : 0;
+  const isOverdue = overdueDays > 0;
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -214,9 +250,16 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           <Text style={styles.cardLabel}>My Profit / Share Received</Text>
           <Text style={[styles.cardValue, { color: '#166534' }]}>{money(sections.totalProfitShare)}</Text>
         </View>
-        <View style={[styles.amountCard, compact && styles.compactCard]}>
+        <View style={[styles.amountCard, compact && styles.compactCard, isOverdue && styles.overdueCard]}>
           <Text style={styles.cardLabel}>My Unpaid Loan Balance</Text>
           <Text style={[styles.cardValue, { color: '#b91c1c' }]}>{money(data.loanBalanceUgx)}</Text>
+          {isOverdue ? (
+            <View style={styles.overdueBadge}>
+              <Text style={styles.overdueBadgeText}>
+                OVERDUE · {overdueDays} {overdueDays === 1 ? 'day' : 'days'} past due date ({dateLabel(dueDate)})
+              </Text>
+            </View>
+          ) : null}
         </View>
         <View style={[styles.amountCard, compact && styles.compactCard]}>
           <Text style={styles.cardLabel}>My Loan Repayments Made (in the app)</Text>
@@ -225,7 +268,10 @@ export default function MemberPassbookScreen({ navigation }: Props) {
 
         <View style={[styles.datesCard, compact && styles.compactCard]}>
           <Text style={styles.sectionTitleInside}>My loan</Text>
-          <Row label="Loan due date" value={dateLabel(dueDate)} />
+          <Row label="Loan due date" value={dateLabel(dueDate)} danger={isOverdue} />
+          {isOverdue ? (
+            <Row label="Status" value={`OVERDUE by ${overdueDays} ${overdueDays === 1 ? 'day' : 'days'}`} danger />
+          ) : null}
           {sections.broughtForward?.original != null ? (
             <Row label="Loan from the old book (with interest)" value={money(sections.broughtForward.original)} />
           ) : null}
@@ -268,9 +314,11 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           </View>
         )}
 
-        <Text style={styles.footerNote}>This passbook is retrieved from Ebadsave Cloudflare. Pull down to refresh. It shows only your own records and the group totals; other members' details are never shown.</Text>
         <Text style={styles.updated}>Last updated: {dateLabel(data.updatedAt)}</Text>
-        <Text style={styles.footerNote}>{DATA_STORAGE_NOTICE}</Text>
+        <Text style={styles.footerNote}>
+          Your data is stored on Ebadsave Cloud. Contact support:{' '}
+          <Text style={styles.phoneLink} onPress={contactSupport} accessibilityRole="link">{SUPPORT_PHONE_DISPLAY}</Text>
+        </Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -285,8 +333,13 @@ const styles = StyleSheet.create({
   tagline: { color: '#dcfce7', marginTop: 4, fontSize: 13 }, memberName: { color: '#fff', fontSize: 22, fontWeight: '900', marginTop: 14, flexShrink: 1 }, memberNameCompact: { fontSize: 18, marginTop: 10 }, memberMeta: { color: '#f0fdf4', marginTop: 5, fontSize: 13 },
   sectionTitle: { color: '#0f172a', fontSize: 17, fontWeight: '900', marginTop: 18, marginBottom: 8 }, sectionTitleCompact: { fontSize: 15, marginTop: 14, marginBottom: 6 },
   amountCard: { backgroundColor: '#fff', marginBottom: 7, padding: 12, borderRadius: 15, borderWidth: 1, borderColor: '#e2e8f0' }, cardLabel: { color: '#64748b', fontSize: 12, fontWeight: '700' }, cardValue: { fontSize: 19, fontWeight: '900', marginTop: 6 },
+  overdueCard: { borderColor: '#b91c1c', borderWidth: 2, backgroundColor: '#fef2f2' },
+  overdueBadge: { alignSelf: 'flex-start', backgroundColor: '#b91c1c', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 5, marginTop: 8 },
+  overdueBadgeText: { color: '#fff', fontSize: 11, fontWeight: '900' },
+  dangerText: { color: '#b91c1c' },
   datesCard: { backgroundColor: '#fff', marginTop: 7, paddingHorizontal: 12, paddingBottom: 8, borderRadius: 15, borderWidth: 1, borderColor: '#e2e8f0' }, sectionTitleInside: { color: '#0f172a', fontSize: 14, fontWeight: '900', marginTop: 16, marginBottom: 10 }, dateRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 9, gap: 8 }, dateLabel: { color: '#64748b', fontSize: 12, flexShrink: 1 }, dateValue: { color: '#0f172a', fontSize: 12, fontWeight: '800' },
   historyCard: { backgroundColor: '#fff', borderRadius: 15, borderWidth: 1, borderColor: '#e2e8f0', paddingHorizontal: 14 }, transaction: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, gap: 8 }, transactionBorder: { borderTopWidth: 1, borderTopColor: '#e2e8f0' }, transactionText: { flex: 1 }, transactionTitle: { color: '#0f172a', fontSize: 12, fontWeight: '800' }, transactionDate: { color: '#64748b', fontSize: 11, marginTop: 4 }, transactionAmount: { color: '#166534', fontWeight: '900', fontSize: 12 }, empty: { color: '#64748b', textAlign: 'center', paddingVertical: 22 },
   footerNote: { color: '#64748b', textAlign: 'center', fontSize: 10, marginHorizontal: 8, marginTop: 18, lineHeight: 16 }, updated: { color: '#94a3b8', textAlign: 'center', fontSize: 10, marginTop: 7 },
+  phoneLink: { color: '#166534', fontWeight: '900', textDecorationLine: 'underline' },
   compactCard: { padding: 10, marginBottom: 6 }, primaryButton: { backgroundColor: '#16a34a', paddingVertical: 13, paddingHorizontal: 28, borderRadius: 12, marginBottom: 18 }, primaryText: { color: '#fff', fontWeight: '800' }, backText: { color: '#166534', fontWeight: '700' },
 });
