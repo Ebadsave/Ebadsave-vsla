@@ -8,6 +8,7 @@ import {
   CloudflareApiError, getMyRemotePassbook, signOutMemberSession,
   type RemoteMemberPassbook, type RemotePassbookTransaction,
 } from '../services/cloudflareApi';
+import { DATA_STORAGE_NOTICE } from '../config/legal';
 
 type Props = { navigation: any };
 
@@ -269,6 +270,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
 
         <Text style={styles.footerNote}>This passbook is retrieved from Ebadsave Cloudflare. Pull down to refresh. It shows only your own records and the group totals; other members' details are never shown.</Text>
         <Text style={styles.updated}>Last updated: {dateLabel(data.updatedAt)}</Text>
+        <Text style={styles.footerNote}>{DATA_STORAGE_NOTICE}</Text>
       </ScrollView>
     </SafeAreaView>
   );
