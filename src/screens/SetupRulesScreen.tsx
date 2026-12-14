@@ -20,6 +20,13 @@ import {
   updateVSLASetupRules,
   VSLASetupRuleUpdates,
 } from '../database/database';
+import {
+  EMPTY_SUPERVISOR_CONFIG,
+  getLocalSupervisorConfig,
+  saveLocalSupervisorConfig,
+  validateSupervisorConfig,
+  type LocalSupervisorConfig,
+} from '../services/supervisorLocal';
 
 type Props = NativeStackScreenProps<
   RootStackParamList,
@@ -159,6 +166,19 @@ useState<VSLASetupRuleUpdates>(DEFAULT_RULES);
 
 const [loading, setLoading] = useState(true);
 const [saving, setSaving] = useState(false);
+const [supervisor, setSupervisor] = useState<LocalSupervisorConfig>({ ...EMPTY_SUPERVISOR_CONFIG });
+
+useEffect(() => {
+  let active = true;
+  getLocalSupervisorConfig(groupId)
+    .then((config) => {
+      if (active) setSupervisor(config);
+    })
+    .catch(() => undefined);
+  return () => {
+    active = false;
+  };
+}, [groupId]);
 const [meetingFrequencyDropdownOpen, setMeetingFrequencyDropdownOpen] = useState(false);
 const [calendarMonth, setCalendarMonth] = useState<Date>(() => {
   const today = new Date();
@@ -319,6 +339,12 @@ if (Number.isNaN(parsedShareOutDate.getTime()) || toLocalDateString(parsedShareO
   return;
 }
 
+const supervisorProblem = validateSupervisorConfig(supervisor);
+if (supervisorProblem) {
+  Alert.alert('Supervisor details', supervisorProblem);
+  return;
+}
+
 const savedMeetingRule = rules.meetingFrequency ?? 'weekly';
 const validMeetingRule =
   /^weekly_(sunday|monday|tuesday|wednesday|thursday|friday|saturday)$/.test(savedMeetingRule) ||
@@ -384,6 +410,8 @@ try {
     shareOutDate: rules.shareOutDate ?? '',
     shareOutMethodology: rules.shareOutMethodology ?? 'by_shares',
   });  
+  await saveLocalSupervisorConfig(groupId, supervisor);
+
 
   await loadRules();  
 
@@ -1000,6 +1028,76 @@ Setup Rules
     </View>
   </View>  
 
+  <View style={supStyles.box}>
+    <Text style={styles.label}>Does your group have an external supervisor / organisation?</Text>
+    <View style={supStyles.pillRow}>
+      <TouchableOpacity
+        style={[supStyles.pill, !supervisor.enabled && supStyles.pillOn]}
+        onPress={() => setSupervisor((current) => ({ ...current, enabled: false }))}
+        disabled={saving}
+      >
+        <Text style={[supStyles.pillText, !supervisor.enabled && supStyles.pillTextOn]}>No</Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={[supStyles.pill, supervisor.enabled && supStyles.pillOn]}
+        onPress={() => setSupervisor((current) => ({ ...current, enabled: true }))}
+        disabled={saving}
+      >
+        <Text style={[supStyles.pillText, supervisor.enabled && supStyles.pillTextOn]}>Yes</Text>
+      </TouchableOpacity>
+    </View>
+
+    {supervisor.enabled ? (
+      <View>
+        <Text style={styles.label}>Supervisor Full Name *</Text>
+        <TextInput
+          style={styles.input}
+          value={supervisor.fullName}
+          onChangeText={(text) => setSupervisor((current) => ({ ...current, fullName: text }))}
+          placeholder="Full name"
+          editable={!saving}
+        />
+        <Text style={styles.label}>Supervisor Phone Number *</Text>
+        <TextInput
+          style={styles.input}
+          value={supervisor.phone}
+          onChangeText={(text) => setSupervisor((current) => ({ ...current, phone: text }))}
+          keyboardType="phone-pad"
+          placeholder="e.g. 0772123456"
+          editable={!saving}
+        />
+        <Text style={styles.label}>Organisation Name (optional)</Text>
+        <TextInput
+          style={styles.input}
+          value={supervisor.organisation}
+          onChangeText={(text) => setSupervisor((current) => ({ ...current, organisation: text }))}
+          placeholder="Organisation"
+          editable={!saving}
+        />
+        <Text style={styles.label}>Access Level</Text>
+        <View style={supStyles.pillRow}>
+          <TouchableOpacity
+            style={[supStyles.pill, supervisor.accessLevel === 'aggregated' && supStyles.pillOn]}
+            onPress={() => setSupervisor((current) => ({ ...current, accessLevel: 'aggregated', showPhones: false }))}
+            disabled={saving}
+          >
+            <Text style={[supStyles.pillText, supervisor.accessLevel === 'aggregated' && supStyles.pillTextOn]}>Aggregated Only</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[supStyles.pill, supervisor.accessLevel === 'detailed' && supStyles.pillOn]}
+            onPress={() => setSupervisor((current) => ({ ...current, accessLevel: 'detailed' }))}
+            disabled={saving}
+          >
+            <Text style={[supStyles.pillText, supervisor.accessLevel === 'detailed' && supStyles.pillTextOn]}>Detailed</Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={supStyles.hint}>
+          The supervisor link and PIN are created in Settings &gt; Supervisor after you save. You can change all of this there later.
+        </Text>
+      </View>
+    ) : null}
+  </View>
+
   <View style={styles.navigationButtons}>
     <TouchableOpacity
       style={[styles.navigationButton, styles.backButton]}
@@ -1399,4 +1497,14 @@ fontWeight: '700',
     borderBottomWidth: 1,
     borderBottomColor: '#e5e7eb',
   },
+});
+
+const supStyles = StyleSheet.create({
+  box: { marginTop: 18, marginBottom: 8 },
+  pillRow: { flexDirection: 'row', gap: 10, marginTop: 6 },
+  pill: { flex: 1, borderWidth: 1.5, borderColor: '#16a34a', borderRadius: 10, paddingVertical: 12, backgroundColor: '#ffffff' },
+  pillOn: { backgroundColor: '#16a34a' },
+  pillText: { textAlign: 'center', color: '#166534', fontWeight: '700' },
+  pillTextOn: { color: '#ffffff' },
+  hint: { color: '#64748b', fontSize: 12, lineHeight: 17, marginTop: 8 },
 });
