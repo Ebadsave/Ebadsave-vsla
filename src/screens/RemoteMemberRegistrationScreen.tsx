@@ -32,7 +32,16 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
   const [error, setError] = useState('');
   const [done, setDone] = useState(false);
 
+  const goBack = () => {
+    if (navigation?.canGoBack?.()) {
+      navigation.goBack();
+    } else {
+      navigation?.navigate('Welcome');
+    }
+  };
+
   const submit = async () => {
+    if (busy) return;
     setError('');
     const digits = groupNumber.replace(/^KYA\s*/i, '').replace(/\D/g, '');
     const ageNumber = Number(age);
@@ -48,7 +57,8 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
 
     setBusy(true);
     try {
-      await submitRemoteMemberRegistration({
+      const request = submitRemoteMemberRegistration({
+        groupName: groupName.trim(),
         groupNumber: `KYA ${digits}`,
         fullName: fullName.trim(),
         gender,
@@ -58,13 +68,21 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
         cell: cell.trim(),
         district: district.trim(),
         pin,
-      });
+      } as any);
+
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('REQUEST_TIMEOUT')), 15000)
+      );
+
+      await Promise.race([request, timeout]);
       setPin('');
       setConfirmPin('');
       setDone(true);
-    } catch (e) {
-      if (e instanceof CloudflareApiError) {
-        const key = e.message in ERRORS ? e.message : e.code && e.code in ERRORS ? e.code : '';
+    } catch (e: any) {
+      if (e?.message === 'REQUEST_TIMEOUT' || e?.name === 'AbortError') {
+        setError('Request timed out after 15 seconds. Check your internet connection and try again. Your application was NOT sent.');
+      } else if (e instanceof CloudflareApiError) {
+        const key = e.code && e.code in ERRORS ? e.code : e.message in ERRORS ? e.message : '';
         setError(key ? ERRORS[key] : e.message);
       } else {
         setError('Could not send your application. Check your internet connection and try again.');
@@ -87,7 +105,7 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
               When the chairman approves, your cloud account is created and you will be given your Member Number. Sign in with that Member Number and the PIN you just chose to see your remote passbook.
             </Text>
           </View>
-          <Pressable style={styles.primary} onPress={() => navigation.navigate('Welcome')}>
+          <Pressable style={styles.primary} onPress={goBack} hitSlop={12}>
             <Text style={styles.primaryText}>Back to start</Text>
           </Pressable>
         </ScrollView>
@@ -160,7 +178,7 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
           <Pressable style={[styles.primary, busy && styles.disabled]} disabled={busy} onPress={() => void submit()}>
             {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Send application</Text>}
           </Pressable>
-          <Pressable onPress={() => navigation.navigate('Welcome')}>
+          <Pressable style={styles.backBtn} onPress={goBack} hitSlop={12}>
             <Text style={styles.back}>Back</Text>
           </Pressable>
         </ScrollView>
@@ -189,5 +207,6 @@ const styles = StyleSheet.create({
   primary: { backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 16, alignItems: 'center' },
   primaryText: { color: '#fff', fontWeight: '800', fontSize: 16 },
   disabled: { opacity: 0.5 },
+  backBtn: { paddingVertical: 12, alignItems: 'center' },
   back: { color: '#166534', fontWeight: '700', textAlign: 'center', paddingVertical: 8 },
 });
