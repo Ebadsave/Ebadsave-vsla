@@ -7,7 +7,7 @@ import { PermissionsAndroid, Platform } from 'react-native';
 import SimSms from '../../modules/ebadsave-sms';
 import { getAppDatabase } from '../database/database';
 
-export type SmsKind = 'meeting_summary' | 'announcement';
+export type SmsKind = 'meeting_summary' | 'announcement' | 'supervisor_meeting' | 'supervisor_alert';
 
 export interface OutgoingSms {
   /** Stable id. A message already marked 'sent' under this id is never sent twice. */
@@ -101,6 +101,11 @@ async function ensureSendPermission(): Promise<boolean> {
     buttonNegative: 'Not now',
   });
   return result === PermissionsAndroid.RESULTS.GRANTED;
+}
+
+/** Makes sure the sms_history table exists before other services read it. */
+export async function ensureSmsTables(): Promise<void> {
+  await db();
 }
 
 // --- SMS credit (tracking only) ---------------------------------------------
