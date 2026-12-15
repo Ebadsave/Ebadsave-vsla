@@ -2095,6 +2095,9 @@ status TEXT NOT NULL DEFAULT 'active',
   `);
 
   // Additive previous-loan detail migration; existing rows are preserved.
+  // Supervisor setup (who, phone, access level, Allow/Block, SMS switches) lives in the Setup Rules row
+  // so every backup and restore carries it to a new phone automatically.
+  await addColumnIfMissing(db, 'vsla_setup_rules', 'supervisor_config', 'TEXT');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_plus_interest', 'REAL');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_due_date', 'TEXT');
