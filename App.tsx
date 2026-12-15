@@ -4,7 +4,11 @@ import {
   AppState,
   AppStateStatus,
   InteractionManager,
+  Platform,
   Pressable,
+  SafeAreaView,
+  ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -50,15 +54,11 @@ import ManualFundEntriesScreen from './src/screens/ManualFundEntriesScreen';
 import ShareOutCalculationScreen from './src/screens/ShareOutCalculationScreen';
 import MemberPassbookLoginScreen from './src/screens/MemberPassbookLoginScreen';
 import MemberPassbookScreen from './src/screens/MemberPassbookScreen';
+import RemoteMemberRegistrationScreen from './src/screens/RemoteMemberRegistrationScreen';
+import PendingRegistrationsScreen from './src/screens/PendingRegistrationsScreen';
 import CloudHomeScreen from './src/screens/CloudHomeScreen';
 import CloudRecoveryScreen from './src/screens/CloudRecoveryScreen';
 import CloudBackupScreen from './src/screens/CloudBackupScreen';
-import GroupSettingsScreen from './src/screens/GroupSettingsScreen';
-import SupervisorSettingsScreen from './src/screens/SupervisorSettingsScreen';
-import SupportAccessLogScreen from './src/screens/SupportAccessLogScreen';
-import SupervisorLoginScreen from './src/screens/SupervisorLoginScreen';
-import SupervisorDashboardScreen from './src/screens/SupervisorDashboardScreen';
-import { DATA_STORAGE_NOTICE } from './src/config/legal';
 
 export type RootStackParamList = {
   Onboarding: undefined;
@@ -66,6 +66,8 @@ export type RootStackParamList = {
   CreateGroupStart: undefined;
   PersonalAccount: undefined;
   PersonalLogin: undefined;
+  RemoteRegistration: undefined;
+  PendingRegistrations: undefined;
   ExistingGroupOnboarding: { groupId: number };
   HistoricalRecords: { groupId: number; executiveMemberId: number };
   HistoricalMigration: { groupId: number; executiveMemberId: number };
@@ -84,11 +86,6 @@ export type RootStackParamList = {
   MemberPassbookLogin: undefined;
   MemberPassbook: undefined;
   SetupRules: { groupId: number };
-  GroupSettings: { groupId: number };
-  SupervisorSettings: { groupId: number };
-  SupportAccessLog: { groupId: number };
-  SupervisorLogin: undefined;
-  SupervisorDashboard: undefined;
   GroupManagement: { groupId: number; executiveMemberId: number };
   AddMembers: { groupId: number };
   NewMeeting: { groupId: number; executiveMemberId: number };
@@ -192,9 +189,6 @@ function normalizeSavedNavigationState(
       'Expenditure',
       'MiscellaneousTransactions',
       'SetupRules',
-      'GroupSettings',
-      'SupervisorSettings',
-      'SupportAccessLog',
     ].includes(route.name),
   );
 
@@ -214,80 +208,81 @@ function normalizeSavedNavigationState(
   return state;
 }
 
+// The options are scrollable and centred when they fit, so every button
+// (including the administrator ones at the bottom) is reachable on small phones.
 function WelcomeScreen({ navigation }: { navigation: any }) {
   return (
-    <View style={welcomeStyles.container}>
-      <View style={welcomeStyles.header}>
-        <Text style={welcomeStyles.title}>Ebadsave VSLA</Text>
-        <Text style={welcomeStyles.subtitle}>Save together, grow together</Text>
-      </View>
-
-      <Text style={welcomeStyles.heading}>Welcome</Text>
-      <Text style={welcomeStyles.instruction}>Choose how you want to continue.</Text>
-
-      <Pressable
-        style={welcomeStyles.primaryButton}
-        onPress={() => navigation.navigate('PreAppAuthorization')}
+    <SafeAreaView style={welcomeStyles.safe}>
+      <ScrollView
+        contentContainerStyle={welcomeStyles.scrollContent}
+        showsVerticalScrollIndicator={false}
       >
-        <Text style={welcomeStyles.primaryText}>1. Group login</Text>
-      </Pressable>
+        <View style={welcomeStyles.header}>
+          <Text style={welcomeStyles.title}>Ebadsave VSLA</Text>
+          <Text style={welcomeStyles.subtitle}>Save together, grow together</Text>
+        </View>
 
-      <Pressable
-        style={welcomeStyles.primaryButton}
-        onPress={() => navigation.navigate('CreateGroupStart')}
-      >
-        <Text style={welcomeStyles.primaryText}>2. Create new group</Text>
-      </Pressable>
+        <Text style={welcomeStyles.heading}>Welcome</Text>
+        <Text style={welcomeStyles.instruction}>Choose how you want to continue.</Text>
 
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('MemberPassbookLogin')}
-      >
-        <Text style={welcomeStyles.secondaryText}>3. Create personal account</Text>
-      </Pressable>
+        <Pressable
+          style={welcomeStyles.primaryButton}
+          onPress={() => navigation.navigate('PreAppAuthorization')}
+        >
+          <Text style={welcomeStyles.primaryText}>1. Group login</Text>
+        </Pressable>
 
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('MemberPassbookLogin')}
-      >
-        <Text style={welcomeStyles.secondaryText}>4. Personal login</Text>
-      </Pressable>
+        <Pressable
+          style={welcomeStyles.primaryButton}
+          onPress={() => navigation.navigate('CreateGroupStart')}
+        >
+          <Text style={welcomeStyles.primaryText}>2. Create new group</Text>
+        </Pressable>
 
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('MemberPassbookLogin')}
-      >
-        <Text style={welcomeStyles.secondaryText}>5. Member Passbook</Text>
-      </Pressable>
+        <Pressable
+          style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('MemberPassbookLogin')}
+        >
+          <Text style={welcomeStyles.secondaryText}>3. Member login (personal passbook)</Text>
+        </Pressable>
 
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('SupervisorLogin')}
-      >
-        <Text style={welcomeStyles.secondaryText}>Supervisor Login</Text>
-      </Pressable>
+        <Pressable
+          style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('RemoteRegistration')}
+        >
+          <Text style={welcomeStyles.secondaryText}>4. Register remotely (new member)</Text>
+        </Pressable>
 
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('CloudflareAdminSetup')}
-      >
-        <Text style={welcomeStyles.secondaryText}>Set up this group’s administrator</Text>
-      </Pressable>
+        <Pressable
+          style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('CloudflareAdminSetup')}
+        >
+          <Text style={welcomeStyles.secondaryText}>Set up this group’s administrator</Text>
+        </Pressable>
 
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('CloudflarePassbookSync')}
-      >
-        <Text style={welcomeStyles.secondaryText}>
-          Administrator: Sync Remote Passbooks
+        <Pressable
+          style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('PendingRegistrations')}
+        >
+          <Text style={welcomeStyles.secondaryText}>
+            Administrator: Approve Pending Members
+          </Text>
+        </Pressable>
+
+        <Pressable
+          style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('CloudflarePassbookSync')}
+        >
+          <Text style={welcomeStyles.secondaryText}>
+            Administrator: Sync Remote Passbooks
+          </Text>
+        </Pressable>
+
+        <Text style={welcomeStyles.note}>
+          Group login continues to require the group's pre-app authorization.
         </Text>
-      </Pressable>
-
-      <Text style={welcomeStyles.note}>
-        Group login continues to require the group's pre-app authorization.
-      </Text>
-      <Text style={welcomeStyles.note}>{DATA_STORAGE_NOTICE}</Text>
-    </View>
+      </ScrollView>
+    </SafeAreaView>
   );
 }
 
@@ -322,42 +317,46 @@ function EntryFlowScreen({ route, navigation }: { route: any; navigation: any })
   const item = config[route.name] || config.CreateGroupStart;
 
   return (
-    <View style={welcomeStyles.container}>
-      <View style={welcomeStyles.header}>
-        <Text style={welcomeStyles.title}>Ebadsave VSLA</Text>
-        <Text style={welcomeStyles.subtitle}>Save together, grow together</Text>
-      </View>
+    <SafeAreaView style={welcomeStyles.safe}>
+      <ScrollView contentContainerStyle={welcomeStyles.scrollContent}>
+        <View style={welcomeStyles.header}>
+          <Text style={welcomeStyles.title}>Ebadsave VSLA</Text>
+          <Text style={welcomeStyles.subtitle}>Save together, grow together</Text>
+        </View>
 
-      <Text style={welcomeStyles.heading}>{item.title}</Text>
-      <Text style={welcomeStyles.instruction}>{item.description}</Text>
+        <Text style={welcomeStyles.heading}>{item.title}</Text>
+        <Text style={welcomeStyles.instruction}>{item.description}</Text>
 
-      {item.next ? (
+        {item.next ? (
+          <Pressable
+            style={welcomeStyles.primaryButton}
+            onPress={() => navigation.navigate(item.next as string)}
+          >
+            <Text style={welcomeStyles.primaryText}>{item.action}</Text>
+          </Pressable>
+        ) : null}
+
         <Pressable
-          style={welcomeStyles.primaryButton}
-          onPress={() => navigation.navigate(item.next as string)}
+          style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('Welcome')}
         >
-          <Text style={welcomeStyles.primaryText}>{item.action}</Text>
+          <Text style={welcomeStyles.secondaryText}>Back to options</Text>
         </Pressable>
-      ) : null}
-
-      <Pressable
-        style={welcomeStyles.secondaryButton}
-        onPress={() => navigation.navigate('Welcome')}
-      >
-        <Text style={welcomeStyles.secondaryText}>Back to options</Text>
-      </Pressable>
-    </View>
+      </ScrollView>
+    </SafeAreaView>
   );
 }
 
 const welcomeStyles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f8fafc',
+  safe: { flex: 1, backgroundColor: '#f8fafc' },
+  scrollContent: {
+    flexGrow: 1,
     paddingHorizontal: 24,
+    paddingTop: 28 + (Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 0),
+    paddingBottom: 28,
     justifyContent: 'center',
   },
-  header: { alignItems: 'center', marginBottom: 36 },
+  header: { alignItems: 'center', marginBottom: 28 },
   title: { color: '#16a34a', fontSize: 30, fontWeight: '800' },
   subtitle: { color: '#475569', fontSize: 14, marginTop: 6 },
   heading: { color: '#0f172a', fontSize: 24, fontWeight: '700', marginBottom: 8 },
@@ -572,6 +571,12 @@ export default function App() {
         <Stack.Screen name="CreateGroupStart" component={EntryFlowScreen} />
         <Stack.Screen name="PersonalAccount" component={PersonalRedirectScreen} />
         <Stack.Screen name="PersonalLogin" component={PersonalRedirectScreen} />
+        <Stack.Screen name="RemoteRegistration" component={RemoteMemberRegistrationScreen} />
+        <Stack.Screen
+          name="PendingRegistrations"
+          component={PendingRegistrationsScreen}
+          options={{ headerShown: true, title: 'Pending members', headerTintColor: '#16a34a' }}
+        />
         <Stack.Screen name="MemberPassbookLogin" component={MemberPassbookLoginScreen} />
         <Stack.Screen name="MemberPassbook" component={MemberPassbookScreen} />
         <Stack.Screen name="CloudflareAdminSetup" component={CloudflareAdminSetupScreen} />
@@ -605,11 +610,6 @@ export default function App() {
         <Stack.Screen name="CloudRecovery" component={CloudRecoveryScreen} />
         <Stack.Screen name="CloudBackup" component={CloudBackupScreen} />
         <Stack.Screen name="SetupRules" component={SetupRulesScreen} />
-        <Stack.Screen name="GroupSettings" component={GroupSettingsScreen} />
-        <Stack.Screen name="SupervisorSettings" component={SupervisorSettingsScreen} />
-        <Stack.Screen name="SupportAccessLog" component={SupportAccessLogScreen} />
-        <Stack.Screen name="SupervisorLogin" component={SupervisorLoginScreen} />
-        <Stack.Screen name="SupervisorDashboard" component={SupervisorDashboardScreen} />
         <Stack.Screen name="GroupManagement" component={GroupManagementScreen} />
         <Stack.Screen name="AddMembers" component={AddMembersScreen} />
         <Stack.Screen name="NewMeeting" component={NewMeetingScreen} />
