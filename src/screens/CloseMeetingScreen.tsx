@@ -27,6 +27,7 @@ import {
 } from '../database/database';
 import { getExecutivePost, sendMeetingClosingSms } from '../services/meetingSms';
 import { exportDatabaseBackup, runAutomaticCloudBackup } from '../database/backup';
+import { sendSupervisorSmsAfterMeeting } from '../services/supervisorSms';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'CloseMeeting'>;
 
@@ -272,9 +273,12 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
                 ? '\n\nLocal backup: verified. Cloudflare upload was skipped because automatic cloud backup is not enabled. To enable it, open Data Backup & Restore, sign in as the group administrator, save a passphrase of at least 12 characters, and enable Automatic Cloudflare Backup.'
                 : `\n\nLocal backup: verified. Cloudflare upload failed: ${cloudBackup.error || cloudBackup.message}. The meeting is closed and its local records are safe; retry the cloud upload from Data Backup & Restore when connectivity and administrator authorization are available.`;
 
+            // Supervisor SMS (aggregated only). Never blocks or fails the meeting.
+            const supervisorSmsStatus = await sendSupervisorSmsAfterMeeting({ groupId, meetingId });
+
             Alert.alert(
               'Meeting Closed',
-              `The meeting has been closed successfully. Its verified local backup is saved.${smsStatus}${cloudBackupStatus}`,
+              `The meeting has been closed successfully. Its verified local backup is saved.${smsStatus}${supervisorSmsStatus}${cloudBackupStatus}`,
               [{ text: 'OK', onPress: () => navigation.navigate('Home') }],
             );
           } catch (error) {

@@ -34,6 +34,7 @@ import {
   type SupervisorAccessLevel,
 } from '../services/supervisorLocal';
 import { buildSupervisorSnapshot } from '../services/supervisorSnapshot';
+import { retryPendingSupervisorSms, syncSupervisorSmsLog } from '../services/supervisorSms';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'SupervisorSettings'>;
 
@@ -96,6 +97,9 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
             organisation: state.config.organisation,
             accessLevel: state.config.accessLevel,
             showPhones: state.config.showPhones,
+            status: state.config.status,
+            sendMeetingSms: state.config.sendMeetingSms,
+            sendAlertSms: state.config.sendAlertSms,
           };
           await saveLocalSupervisorConfig(groupId, merged);
           if (state.config.status === 'active') {
@@ -105,6 +109,11 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
         }
         setForm(merged);
         setLoading(false);
+        // Offline-first SMS: resend any that failed for lack of signal, and upload the
+        // sent-SMS log once there is internet. Both are silent and never an error.
+        retryPendingSupervisorSms(groupId)
+          .then(() => syncSupervisorSmsLog(groupId))
+          .catch(() => undefined);
       })();
       return () => {
         active = false;
@@ -169,7 +178,13 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
     run(async () => {
       const result = await runSupervisorAction(body);
       if (result.credentials) setCredentials((current) => ({ ...(current ?? {}), ...result.credentials }));
-      await refreshCloud();
+      const state = await refreshCloud();
+      // The phone keeps its own copy of Allow / Block / Withdraw so SMS rules work offline.
+      if (state?.config) {
+        const local = await getLocalSupervisorConfig(groupId);
+        await saveLocalSupervisorConfig(groupId, { ...local, status: state.config.status });
+        setForm((current) => ({ ...current, status: state.config?.status }));
+      }
       after?.(result.credentials);
     });
 
@@ -194,6 +209,14 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
         pushData({ ...next, enabled: true }).catch(() => undefined);
       });
     }
+  };
+
+  // Works offline: saved on the phone first, copied to the cloud only when it is reachable.
+  const setSmsSwitch = (change: { sendMeetingSms?: boolean; sendAlertSms?: boolean }) => {
+    const next = { ...form, ...change };
+    setForm(next);
+    saveLocalSupervisorConfig(groupId, { ...next, enabled: true }).catch(() => undefined);
+    if (configured) runSupervisorAction({ action: 'set_sms', ...change }).catch(() => undefined);
   };
 
   const confirm = (title: string, message: string, onYes: () => void) =>
@@ -288,6 +311,31 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
           <View style={styles.switchRow}>
             <Text style={styles.switchLabel}>Show Phone Numbers</Text>
             <Switch value={form.showPhones} onValueChange={setShowPhones} />
+          </View>
+        ) : null}
+
+        {form.enabled || configured ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Supervisor SMS</Text>
+            <Text style={styles.hint}>
+              Totals only: no names, no phone numbers, no individual savings. Works offline: sent from this phone's SIM when the meeting
+              closes. The supervisor sees details through the link or app, never by SMS.
+            </Text>
+            <View style={styles.switchRow}>
+              <Text style={styles.switchLabel}>Send Meeting SMS to Supervisor</Text>
+              <Switch
+                value={form.sendMeetingSms !== false}
+                onValueChange={(value) => setSmsSwitch({ sendMeetingSms: value })}
+              />
+            </View>
+            <View style={styles.switchRow}>
+              <Text style={styles.switchLabel}>Send Overdue Alert SMS</Text>
+              <Switch
+                value={form.sendAlertSms !== false}
+                onValueChange={(value) => setSmsSwitch({ sendAlertSms: value })}
+              />
+            </View>
+            <Text style={styles.hint}>Turn both OFF and the supervisor still sees the data through the link or app, just no SMS.</Text>
           </View>
         ) : null}
 
