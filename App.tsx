@@ -59,6 +59,12 @@ import PendingRegistrationsScreen from './src/screens/PendingRegistrationsScreen
 import CloudHomeScreen from './src/screens/CloudHomeScreen';
 import CloudRecoveryScreen from './src/screens/CloudRecoveryScreen';
 import CloudBackupScreen from './src/screens/CloudBackupScreen';
+import GroupSettingsScreen from './src/screens/GroupSettingsScreen';
+import SupervisorSettingsScreen from './src/screens/SupervisorSettingsScreen';
+import SupportAccessLogScreen from './src/screens/SupportAccessLogScreen';
+import SupervisorLoginScreen from './src/screens/SupervisorLoginScreen';
+import SupervisorDashboardScreen from './src/screens/SupervisorDashboardScreen';
+import { DATA_STORAGE_NOTICE } from './src/config/legal';
 
 export type RootStackParamList = {
   Onboarding: undefined;
@@ -86,6 +92,11 @@ export type RootStackParamList = {
   MemberPassbookLogin: undefined;
   MemberPassbook: undefined;
   SetupRules: { groupId: number };
+  GroupSettings: { groupId: number };
+  SupervisorSettings: { groupId: number };
+  SupportAccessLog: { groupId: number };
+  SupervisorLogin: undefined;
+  SupervisorDashboard: undefined;
   GroupManagement: { groupId: number; executiveMemberId: number };
   AddMembers: { groupId: number };
   NewMeeting: { groupId: number; executiveMemberId: number };
@@ -189,6 +200,9 @@ function normalizeSavedNavigationState(
       'Expenditure',
       'MiscellaneousTransactions',
       'SetupRules',
+      'GroupSettings',
+      'SupervisorSettings',
+      'SupportAccessLog',
     ].includes(route.name),
   );
 
@@ -255,6 +269,13 @@ function WelcomeScreen({ navigation }: { navigation: any }) {
 
         <Pressable
           style={welcomeStyles.secondaryButton}
+          onPress={() => navigation.navigate('SupervisorLogin')}
+        >
+          <Text style={welcomeStyles.secondaryText}>Supervisor Login</Text>
+        </Pressable>
+
+        <Pressable
+          style={welcomeStyles.secondaryButton}
           onPress={() => navigation.navigate('CloudflareAdminSetup')}
         >
           <Text style={welcomeStyles.secondaryText}>Set up this group’s administrator</Text>
@@ -281,6 +302,7 @@ function WelcomeScreen({ navigation }: { navigation: any }) {
         <Text style={welcomeStyles.note}>
           Group login continues to require the group's pre-app authorization.
         </Text>
+        <Text style={welcomeStyles.note}>{DATA_STORAGE_NOTICE}</Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -610,6 +632,11 @@ export default function App() {
         <Stack.Screen name="CloudRecovery" component={CloudRecoveryScreen} />
         <Stack.Screen name="CloudBackup" component={CloudBackupScreen} />
         <Stack.Screen name="SetupRules" component={SetupRulesScreen} />
+        <Stack.Screen name="GroupSettings" component={GroupSettingsScreen} />
+        <Stack.Screen name="SupervisorSettings" component={SupervisorSettingsScreen} />
+        <Stack.Screen name="SupportAccessLog" component={SupportAccessLogScreen} />
+        <Stack.Screen name="SupervisorLogin" component={SupervisorLoginScreen} />
+        <Stack.Screen name="SupervisorDashboard" component={SupervisorDashboardScreen} />
         <Stack.Screen name="GroupManagement" component={GroupManagementScreen} />
         <Stack.Screen name="AddMembers" component={AddMembersScreen} />
         <Stack.Screen name="NewMeeting" component={NewMeetingScreen} />
