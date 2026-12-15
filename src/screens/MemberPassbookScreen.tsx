@@ -8,6 +8,7 @@ import {
   CloudflareApiError, getMyRemotePassbook, signOutMemberSession,
   type RemoteMemberPassbook, type RemotePassbookTransaction,
 } from '../services/cloudflareApi';
+import { DATA_STORAGE_NOTICE } from '../config/legal';
 
 type Props = { navigation: any };
 
@@ -316,7 +317,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
 
         <Text style={styles.updated}>Last updated: {dateLabel(data.updatedAt)}</Text>
         <Text style={styles.footerNote}>
-          Your data is stored on Ebadsave Cloud. Contact support:{' '}
+          {DATA_STORAGE_NOTICE} Contact support:{' '}
           <Text style={styles.phoneLink} onPress={contactSupport} accessibilityRole="link">{SUPPORT_PHONE_DISPLAY}</Text>
         </Text>
       </ScrollView>

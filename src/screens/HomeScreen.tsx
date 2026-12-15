@@ -503,6 +503,18 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
           >
             <Text style={styles.headerButtonText}>Settings</Text>
           </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.headerButton}
+            onPress={() =>
+              requireGroup() &&
+              navigation.navigate('GroupSettings', {
+                groupId: activeGroup!.id,
+              })
+            }
+          >
+            <Text style={styles.headerButtonText}>Settings</Text>
+          </TouchableOpacity>
         </View>
       </View>
 
