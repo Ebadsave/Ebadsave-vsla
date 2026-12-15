@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import {
-  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, SafeAreaView,
-  ScrollView, StatusBar, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, KeyboardAvoidingView, Platform, SafeAreaView,
+  ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { CloudflareApiError, submitRemoteMemberRegistration } from '../services/cloudflareApi';
 
@@ -33,14 +33,13 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
   const [done, setDone] = useState(false);
 
   const goBack = () => {
-    if (navigation?.canGoBack?.()) {
-      navigation.goBack();
-    } else {
-      navigation?.navigate('Welcome');
-    }
+    console.log('[REG] Back tapped');
+    if (navigation?.canGoBack?.()) navigation.goBack();
+    else navigation?.navigate('Welcome');
   };
 
   const submit = async () => {
+    console.log('[REG] Send tapped, busy=', busy);
     if (busy) return;
     setError('');
     const digits = groupNumber.replace(/^KYA\s*/i, '').replace(/\D/g, '');
@@ -69,15 +68,11 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
         district: district.trim(),
         pin,
       } as any);
-
       const timeout = new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error('REQUEST_TIMEOUT')), 15000)
       );
-
       await Promise.race([request, timeout]);
-      setPin('');
-      setConfirmPin('');
-      setDone(true);
+      setPin(''); setConfirmPin(''); setDone(true);
     } catch (e: any) {
       if (e?.message === 'REQUEST_TIMEOUT' || e?.name === 'AbortError') {
         setError('Request timed out after 15 seconds. Check your internet connection and try again. Your application was NOT sent.');
@@ -95,19 +90,15 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
   if (done) {
     return (
       <SafeAreaView style={styles.safe}>
-        <ScrollView contentContainerStyle={styles.content}>
+        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="always">
           <Text style={styles.title}>Application sent</Text>
           <View style={styles.card}>
-            <Text style={styles.body}>
-              Your application to join {groupName.trim() || 'the group'} is now waiting for the chairman to approve it.
-            </Text>
-            <Text style={styles.body}>
-              When the chairman approves, your cloud account is created and you will be given your Member Number. Sign in with that Member Number and the PIN you just chose to see your remote passbook.
-            </Text>
+            <Text style={styles.body}>Your application to join {groupName.trim() || 'the group'} is now waiting for the chairman to approve it.</Text>
+            <Text style={styles.body}>When the chairman approves, your cloud account is created and you will be given your Member Number. Sign in with that Member Number and the PIN you just chose to see your remote passbook.</Text>
           </View>
-          <Pressable style={styles.primary} onPress={goBack} hitSlop={12}>
+          <TouchableOpacity style={styles.primary} onPress={goBack} activeOpacity={0.7}>
             <Text style={styles.primaryText}>Back to start</Text>
-          </Pressable>
+          </TouchableOpacity>
         </ScrollView>
       </SafeAreaView>
     );
@@ -137,11 +128,9 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="always" nestedScrollEnabled>
           <Text style={styles.title}>Register remotely</Text>
-          <Text style={styles.subtitle}>
-            For members who are not at the meeting. Use the group name and group number your chairman gave you. The chairman will approve your application.
-          </Text>
+          <Text style={styles.subtitle}>For members who are not at the meeting. Use the group name and group number your chairman gave you. The chairman will approve your application.</Text>
 
           <View style={styles.card}>
             {field('Group name', groupName, setGroupName, { placeholder: 'As given by the chairman' })}
@@ -154,11 +143,16 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
               <Text style={styles.label}>Gender</Text>
               <View style={styles.row}>
                 {(['Male', 'Female'] as const).map((g) => (
-                  <Pressable key={g} onPress={() => setGender(g)} style={[styles.choice, gender === g && styles.choiceOn]}>
+                  <TouchableOpacity
+                    key={g}
+                    activeOpacity={0.7}
+                    onPress={() => { console.log('[REG] Gender tapped', g); setGender(g); }}
+                    style={[styles.choice, gender === g && styles.choiceOn]}>
                     <Text style={[styles.choiceText, gender === g && styles.choiceTextOn]}>{g}</Text>
-                  </Pressable>
+                  </TouchableOpacity>
                 ))}
               </View>
+              {gender ? <Text style={styles.selected}>Selected: {gender}</Text> : null}
             </View>
             {field('Age', age, (v) => setAge(v.replace(/\D/g, '')), { keyboard: 'number-pad', max: 3 })}
             {field('Phone number', phone, setPhone, { keyboard: 'phone-pad', optional: true })}
@@ -175,12 +169,12 @@ export default function RemoteMemberRegistrationScreen({ navigation }: Props) {
 
           {error ? <Text style={styles.error}>{error}</Text> : null}
 
-          <Pressable style={[styles.primary, busy && styles.disabled]} disabled={busy} onPress={() => void submit()}>
+          <TouchableOpacity style={[styles.primary, busy && styles.disabled]} disabled={busy} onPress={() => void submit()} activeOpacity={0.7}>
             {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Send application</Text>}
-          </Pressable>
-          <Pressable style={styles.backBtn} onPress={goBack} hitSlop={12}>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.backBtn} onPress={goBack} activeOpacity={0.7} hitSlop={12}>
             <Text style={styles.back}>Back</Text>
-          </Pressable>
+          </TouchableOpacity>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -201,6 +195,7 @@ const styles = StyleSheet.create({
   choiceOn: { backgroundColor: '#16a34a' },
   choiceText: { color: '#166534', fontWeight: '700' },
   choiceTextOn: { color: '#fff' },
+  selected: { color: '#166534', fontSize: 12, fontWeight: '700' },
   help: { color: '#64748b', fontSize: 12, lineHeight: 18 },
   body: { color: '#334155', fontSize: 15, lineHeight: 23 },
   error: { color: '#b91c1c', backgroundColor: '#fef2f2', borderRadius: 10, padding: 12, lineHeight: 20 },
