@@ -29,6 +29,8 @@ export type CloudSupervisorConfig = {
   status: SupervisorStatus;
   linkExpiresAt: string | null;
   hasLink: boolean;
+  sendMeetingSms: boolean;
+  sendAlertSms: boolean;
   updatedAt: string;
 };
 
@@ -48,7 +50,8 @@ export type SupervisorAdminState = {
 export type SupervisorAction =
   | { action: 'allow' | 'block' | 'withdraw' | 'resend_link' | 'refresh_link' | 'resend_pin' }
   | { action: 'set_access'; accessLevel: SupervisorAccessLevel }
-  | { action: 'set_show_phones'; showPhones: boolean };
+  | { action: 'set_show_phones'; showPhones: boolean }
+  | { action: 'set_sms'; sendMeetingSms?: boolean; sendAlertSms?: boolean };
 
 export async function getSupervisorAdminState(): Promise<SupervisorAdminState> {
   const result = await cloudflareRequest<{
