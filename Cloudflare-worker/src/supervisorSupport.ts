@@ -148,6 +148,20 @@ async function ensureTables(env: SupervisorEnv): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_support_log_group ON support_access_log (group_id, created_at DESC)`,
   ];
   for (const sql of statements) await env.DB.prepare(sql).run();
+  // SMS settings + sent-SMS log (migration 0009 does the same; this keeps an un-migrated D1 working).
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS supervisor_sms_sent (
+      sms_id TEXT PRIMARY KEY, group_id TEXT NOT NULL,
+      sms_type TEXT NOT NULL CHECK (sms_type IN ('meeting', 'alert')), phone TEXT NOT NULL,
+      sent_at TEXT NOT NULL, received_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+  ).run();
+  for (const column of ['send_meeting_sms', 'send_alert_sms']) {
+    try {
+      await env.DB.prepare(`ALTER TABLE supervisor_access ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 1`).run();
+    } catch {
+      // Column already exists.
+    }
+  }
   tablesReady = true;
 }
 
@@ -168,6 +182,8 @@ type AccessRow = {
   failed_attempts: number;
   locked_until: string | null;
   updated_at: string;
+  send_meeting_sms?: number;
+  send_alert_sms?: number;
 };
 
 async function loadAccess(env: SupervisorEnv, groupId: string): Promise<AccessRow | null> {
@@ -196,6 +212,8 @@ function publicConfig(row: AccessRow) {
     status: row.status,
     linkExpiresAt: row.token_expires_at,
     hasLink: Boolean(row.link_token_hash),
+    sendMeetingSms: row.send_meeting_sms !== 0,
+    sendAlertSms: row.send_alert_sms !== 0,
     updatedAt: row.updated_at,
   };
 }
@@ -700,6 +718,13 @@ async function adminAction(request: Request, env: SupervisorEnv, claims: AdminCl
       break;
     }
 
+    case 'set_sms': {
+      const meetingSms = typeof body?.sendMeetingSms === 'boolean' ? body.sendMeetingSms : row.send_meeting_sms !== 0;
+      const alertSms = typeof body?.sendAlertSms === 'boolean' ? body.sendAlertSms : row.send_alert_sms !== 0;
+      await touch(`send_meeting_sms = ?, send_alert_sms = ?`, meetingSms ? 1 : 0, alertSms ? 1 : 0);
+      break;
+    }
+
     case 'resend_link':
     case 'refresh_link': {
       if (row.status === 'withdrawn') return reply({ error: 'already_withdrawn' }, 409);
@@ -770,6 +795,53 @@ async function adminSnapshot(request: Request, env: SupervisorEnv, claims: Admin
     .bind(claims.groupId, JSON.stringify(snapshot))
     .run();
   return reply({ ok: true });
+}
+
+
+/* ------------------------------------------------------------- supervisor SMS */
+// The SMS themselves are built and sent OFFLINE by the Chairman's phone (SIM), so the
+// app works with no internet. When the phone gets internet it uploads a record of what
+// it sent, and the Worker only logs it here. Nothing in this log carries figures.
+
+function ddmmyyyy(date: Date): string {
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${d}-${m}-${date.getUTCFullYear()}`;
+}
+
+async function adminSmsLog(request: Request, env: SupervisorEnv, claims: AdminClaims): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || !Array.isArray(body.entries) || body.entries.length > 50) {
+    return reply({ error: 'invalid_sms_log', message: 'Send up to 50 SMS records.' }, 400);
+  }
+  const access = await loadAccess(env, claims.groupId);
+  const phone = access?.phone ?? 'unknown';
+  const code = groupNumberOf(claims.groupId);
+  const accepted: string[] = [];
+
+  for (const entry of body.entries as unknown[]) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const item = entry as Record<string, unknown>;
+    const id = typeof item.id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(item.id) ? item.id : null;
+    const type = item.type === 'meeting' || item.type === 'alert' ? item.type : null;
+    const sentAtMs = typeof item.sentAt === 'string' ? Date.parse(item.sentAt) : NaN;
+    if (!id || !type || !Number.isFinite(sentAtMs)) continue;
+
+    const sentAt = new Date(sentAtMs);
+    const result = await env.DB.prepare(
+      `INSERT OR IGNORE INTO supervisor_sms_sent (sms_id, group_id, sms_type, phone, sent_at) VALUES (?, ?, ?, ?, ?)`,
+    )
+      .bind(id, claims.groupId, type, phone, sentAt.toISOString())
+      .run();
+    // Re-sent records are accepted again (so the phone stops retrying) but logged once.
+    if (Number(result.meta?.changes ?? 0) === 1) {
+      console.log(
+        `Supervisor SMS sent to ${phone} for Group ${code} on ${ddmmyyyy(sentAt)} - Type: ${type === 'meeting' ? 'Meeting' : 'Alert'}`,
+      );
+    }
+    accepted.push(id);
+  }
+  return reply({ ok: true, accepted });
 }
 
 async function adminSupportLog(env: SupervisorEnv, claims: AdminClaims): Promise<Response> {
@@ -965,15 +1037,28 @@ textarea{width:100%;box-sizing:border-box;min-height:70px;border:1px solid #cbd5
 <script>
 (function(){
 var app=document.getElementById('app');
-var code=location.pathname.replace(/^\\/supervisor\\//,'');
+var code=location.pathname.replace(/^\\/supervisor\\//,'');var bearer=null;
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e;}
 function money(n){return n===null||n===undefined?'-':Number(n).toLocaleString()+' UGX';}
 function num(n,s){return n===null||n===undefined?'-':String(n)+(s||'');}
-function api(path,opt){opt=opt||{};opt.headers=Object.assign({'x-supervisor-link':code},opt.headers||{});
+function api(path,opt){opt=opt||{};opt.headers=Object.assign(bearer?{'authorization':'Bearer '+bearer}:{'x-supervisor-link':code},opt.headers||{});
  return fetch(path,opt).then(function(r){return r.json().then(function(j){return {s:r.status,j:j};});});}
 function row(card,l,v){var r=el('div','row');r.appendChild(el('span','lbl',l));r.appendChild(el('span','val',v));card.appendChild(r);}
 function fail(m){app.textContent='';var c=el('div','card');c.appendChild(el('div','err',m));app.appendChild(c);}
-api('/v1/supervisor/view').then(function(res){
+function showLogin(){app.textContent='';var c=el('div','card');c.appendChild(el('h2','','Supervisor sign in'));
+ var st='width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:16px';
+ var p=el('input');p.type='tel';p.placeholder='Phone number';p.style.cssText=st;
+ var n=el('input');n.type='password';n.setAttribute('inputmode','numeric');n.maxLength=4;n.placeholder='4-digit PIN';n.style.cssText=st;
+ var b=el('button','','Sign in');var m=el('div','err');
+ b.onclick=function(){m.textContent='';
+  fetch('/v1/supervisor/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({phone:p.value,pin:n.value})})
+   .then(function(r){return r.json();}).then(function(j){
+    if(!j.ok){m.textContent=j.message||'Phone number or PIN is not correct.';return;}
+    if(String(j.groupNumber)!==code){m.textContent='This login is for a different group.';return;}
+    bearer=j.accessToken;start();
+   }).catch(function(){m.textContent='Could not reach Ebadsave. Check your internet connection.';});};
+ c.appendChild(p);c.appendChild(n);c.appendChild(b);c.appendChild(m);app.appendChild(c);}
+function start(){api('/v1/supervisor/view').then(function(res){
  if(!res.j.ok){fail(res.j.message||'Could not open this page.');return;}
  var d=res.j.aggregated;app.textContent='';
  var c=el('div','card');c.appendChild(el('h2','',d.groupName+' (KYA '+d.groupNumber+')'));
@@ -1012,7 +1097,8 @@ api('/v1/supervisor/view').then(function(res){
   api('/v1/supervisor/advice',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({note:ta.value})})
    .then(function(r){st.textContent=r.j.ok?'Sent to the Chairman.':(r.j.message||'Not sent');if(r.j.ok)ta.value='';});};
  a.appendChild(b);a.appendChild(st);app.appendChild(a);
-}).catch(function(){fail('Could not reach Ebadsave. Check your internet connection.');});
+}).catch(function(){fail('Could not reach Ebadsave. Check your internet connection.');});}
+if(/^\\d{4}$/.test(code))showLogin();else start();
 })();
 </script></body></html>`;
 
@@ -1076,6 +1162,7 @@ export async function handleSupervisorAdmin(
   if (path === '/v1/supervisor/admin/save' && request.method === 'POST') return adminSave(request, env, claims);
   if (path === '/v1/supervisor/admin/action' && request.method === 'POST') return adminAction(request, env, claims);
   if (path === '/v1/supervisor/admin/snapshot' && request.method === 'POST') return adminSnapshot(request, env, claims);
+  if (path === '/v1/supervisor/admin/sms-log' && request.method === 'POST') return adminSmsLog(request, env, claims);
   if (path === '/v1/support/admin/log' && request.method === 'GET') return adminSupportLog(env, claims);
   return reply({ error: 'not_found' }, 404);
 }
