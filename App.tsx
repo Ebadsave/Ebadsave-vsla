@@ -586,6 +586,7 @@ export default function App() {
         screenOptions={{
           headerShown: false,
           animation: 'none',
+          freezeOnBlur: true,
         }}
       >
         <Stack.Screen name="Onboarding" component={OnboardingScreen} />
