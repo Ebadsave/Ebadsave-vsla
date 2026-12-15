@@ -412,6 +412,8 @@ export default function App() {
   const [navigationStateLoaded, setNavigationStateLoaded] = useState(false);
   const lastActiveRef = useRef<number>(0);
   const appWasBackgroundedRef = useRef(false);
+  const navigationSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingNavigationStateRef = useRef<NavigationState | undefined>(undefined);
 
   useEffect(() => {
     const task = InteractionManager.runAfterInteractions(() => {
@@ -493,22 +495,22 @@ export default function App() {
   const persistNavigationState = (state: NavigationState | undefined) => {
     if (!state) return;
 
-    const now = Date.now();
-    lastActiveRef.current = now;
+    lastActiveRef.current = Date.now();
+    pendingNavigationStateRef.current = state;
 
-    void AsyncStorage.setItem(
-      NAVIGATION_STATE_KEY,
-      JSON.stringify(state),
-    ).catch((error) =>
-      console.warn('Could not save navigation state:', error),
-    );
-
-    void AsyncStorage.setItem(
-      LAST_ACTIVE_AT_KEY,
-      String(now),
-    ).catch((error) =>
-      console.warn('Could not save last active time:', error),
-    );
+    // Keep serialization and storage I/O out of the navigation transition.
+    // Rapid route changes are coalesced into one persistence operation.
+    if (navigationSaveTimerRef.current) clearTimeout(navigationSaveTimerRef.current);
+    navigationSaveTimerRef.current = setTimeout(() => {
+      navigationSaveTimerRef.current = null;
+      const latestState = pendingNavigationStateRef.current;
+      const activeAt = lastActiveRef.current;
+      if (!latestState) return;
+      void AsyncStorage.multiSet([
+        [NAVIGATION_STATE_KEY, JSON.stringify(latestState)],
+        [LAST_ACTIVE_AT_KEY, String(activeAt)],
+      ]).catch((error) => console.warn('Could not save navigation state:', error));
+    }, 350);
   };
 
   useEffect(() => {
@@ -520,8 +522,18 @@ export default function App() {
         const now = Date.now();
 
         if (nextState === 'background' || nextState === 'inactive') {
-          // Do not update LAST_ACTIVE_AT here. It must remain the time
-          // the user was last active, so background time counts.
+          if (navigationSaveTimerRef.current) {
+            clearTimeout(navigationSaveTimerRef.current);
+            navigationSaveTimerRef.current = null;
+          }
+          const pendingState = pendingNavigationStateRef.current;
+          if (pendingState) {
+            void AsyncStorage.multiSet([
+              [NAVIGATION_STATE_KEY, JSON.stringify(pendingState)],
+              [LAST_ACTIVE_AT_KEY, String(lastActiveRef.current || now)],
+            ]).catch((error) => console.warn('Could not save navigation state:', error));
+          }
+          // Do not update LAST_ACTIVE_AT here. Background time must count.
           appWasBackgroundedRef.current = true;
           return;
         }
