@@ -27,12 +27,21 @@ export async function buildSupervisorSnapshot(
     let loansOutstandingCount = 0;
     let loansDueCount = 0;
     let loansOverdueCount = 0;
+    const loans: NonNullable<SupervisorSnapshotInput['loans']> = [];
 
     for (const member of payload.members) {
       const balance = Number(member.loanBalanceUgx) || 0;
       if (balance <= 0) continue;
       loansOutstandingCount += 1;
       const due = typeof member.loanDueDate === 'string' ? member.loanDueDate.slice(0, 10) : '';
+      // Every member with a loan is listed for the supervisor, whether or not they have a cloud passbook.
+      loans.push({
+        memberNumber: String(member.memberNumber),
+        memberName: String(member.memberName),
+        savingsUgx: Math.max(0, Math.round(Number(member.totalSavingsUgx) || 0)),
+        loanBalanceUgx: Math.round(balance),
+        loanDueDate: /^\d{4}-\d{2}-\d{2}$/.test(due) ? due : null,
+      });
       if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) continue;
       if (due < todayKey) loansOverdueCount += 1;
       else if (due <= limitKey) loansDueCount += 1;
@@ -85,6 +94,7 @@ export async function buildSupervisorSnapshot(
       loansOutstandingCount,
       loansDueCount,
       loansOverdueCount,
+      loans,
     };
 
     if (options.includePhones) {
