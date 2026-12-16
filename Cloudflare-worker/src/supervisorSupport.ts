@@ -1102,11 +1102,13 @@ if(/^\\d{4}$/.test(code))showLogin();else start();
 })();
 </script></body></html>`;
 
-function supervisorPage(): Response {
-  return new Response(PAGE_HTML, {
+function supervisorPage(method = 'GET'): Response {
+  return new Response(method === 'HEAD' ? null : PAGE_HTML, {
     status: 200,
     headers: {
       'content-type': 'text/html; charset=utf-8',
+      // Always open in the browser, never save as a file.
+      'content-disposition': 'inline',
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
@@ -1127,12 +1129,17 @@ export async function handleSupervisorSupportPublic(
 ): Promise<Response | null> {
   const path = url.pathname;
   const isOurs =
+    path === '/supervisor' ||
     path.startsWith('/supervisor/') ||
     (path.startsWith('/v1/supervisor/') && !path.startsWith('/v1/supervisor/admin/')) ||
     (path.startsWith('/v1/support/') && !path.startsWith('/v1/support/admin/'));
   if (!isOurs) return null;
 
-  if (path.startsWith('/supervisor/') && request.method === 'GET') return supervisorPage();
+  // Any /supervisor or /supervisor/* page request must answer with the HTML page
+  // (never JSON), otherwise phones offer it as a download.
+  if (path === '/supervisor' || path.startsWith('/supervisor/')) {
+    return supervisorPage(request.method === 'HEAD' ? 'HEAD' : 'GET');
+  }
 
   await ensureTables(env);
 
