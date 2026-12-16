@@ -89,6 +89,9 @@ const money = (currency: string, value: number) => {
 // Old-book entries that are not confirmed yet are never shown as numbers on Home.
 const PENDING_LABEL = 'PENDING';
 
+// Must match the deployed Cloudflare Worker name and account subdomain.
+const SUPPORT_ADMIN_URL = 'https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/support-admin';
+
 export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const routeGroupId = typeof route?.params?.groupId === 'number'
     ? route.params.groupId
@@ -460,21 +463,22 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
-        <View style={styles.headerInfo}>
-          <TouchableOpacity
-            style={styles.logo}
-            activeOpacity={1}
-            delayLongPress={5000}
-            onLongPress={() => {
-              Linking.openURL('https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/support-admin').catch(() =>
-                Alert.alert('Unable to open Support', 'Check your internet connection and try again.'),
-              );
-            }}
-            accessibilityLabel="Ebadsave logo"
-            accessibilityHint="Restricted App Owner access. Press and hold for five seconds."
-          >
+        <TouchableOpacity
+          style={styles.headerInfo}
+          activeOpacity={1}
+          delayLongPress={5000}
+          onLongPress={() => {
+            Linking.openURL(SUPPORT_ADMIN_URL).catch(() =>
+              Alert.alert('Unable to open Support', 'Check your internet connection and try again.'),
+            );
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Ebadsave logo and app title"
+          accessibilityHint="Restricted App Owner access. Press and hold the E or the Ebadsave title area for five seconds."
+        >
+          <View style={styles.logo}>
             <Text style={styles.logoText}>E</Text>
-          </TouchableOpacity>
+          </View>
 
           <View style={styles.titleContainer}>
             <Text style={styles.appName}>Ebadsave VSLA</Text>
@@ -482,7 +486,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
               save together,grow together
             </Text>
           </View>
-        </View>
+        </TouchableOpacity>
 
         <View style={styles.headerButtons}>
           <TouchableOpacity
