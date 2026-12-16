@@ -55,6 +55,7 @@ jobs:
           ADMIN_BOOTSTRAP_SECRET: ${{ secrets.ADMIN_BOOTSTRAP_SECRET }}
           JWT_HS256_SECRET: ${{ secrets.JWT_HS256_SECRET }}
           PIN_PEPPER: ${{ secrets.PIN_PEPPER }}
+          SUPPORT_ADMIN_PIN: ${{ secrets.SUPPORT_ADMIN_PIN }}
         run: |
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN"
@@ -65,6 +66,14 @@ jobs:
           printf '%s' "$ADMIN_BOOTSTRAP_SECRET" | npx wrangler secret put ADMIN_BOOTSTRAP_SECRET --name ebadsave-vsla-cloudflare
           printf '%s' "$JWT_HS256_SECRET" | npx wrangler secret put JWT_HS256_SECRET --name ebadsave-vsla-cloudflare
           printf '%s' "$PIN_PEPPER" | npx wrangler secret put PIN_PEPPER --name ebadsave-vsla-cloudflare
+
+          if [[ -n "${SUPPORT_ADMIN_PIN:-}" ]]; then
+            if ! [[ "$SUPPORT_ADMIN_PIN" =~ ^[0-9]{6}$ ]]; then
+              echo "ERROR: SUPPORT_ADMIN_PIN must contain exactly 6 digits."
+              exit 1
+            fi
+            printf '%s' "$SUPPORT_ADMIN_PIN" | npx wrangler secret put SUPPORT_ADMIN_PIN --name ebadsave-vsla-cloudflare
+          fi
 
       - name: Deploy existing Ebadsave Worker (final deploy with secrets)
         uses: cloudflare/wrangler-action@v3
