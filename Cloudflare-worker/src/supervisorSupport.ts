@@ -1,11 +1,10 @@
 // Supervisor link + Ebadsave support access.
 //
 // Supervisor: a read-only viewer assigned to ONE group by the Chairman.
-// Support:    Ebadsave staff, read-only, every view logged, aggregated reports
-//             only when at least MIN_REPORT_GROUPS groups are included.
+// Support:    App Owner / Support PIN-protected group exports.
 //
-// Nothing here can edit group data. The only thing a supervisor can write is an
-// advice note, and the only thing support can write is its own access log.
+// Supervisors remain read-only. Support exports are private to the support console;
+// the Chairman app has no Support Activity or export-history screen.
 
 import {
   createSupervisorPinVerifier,
@@ -18,6 +17,8 @@ export interface SupervisorEnv {
   PIN_PEPPER: string;
   /** "Name:secretKey,Name2:secretKey2" - designated Ebadsave support staff. */
   SUPPORT_STAFF?: string;
+  /** Exactly six-digit PIN reserved for the App Owner / Ebadsave Support console. */
+  SUPPORT_ADMIN_PIN?: string;
   /** Optional override, e.g. "https://ebadsave.cloud/supervisor". */
   SUPERVISOR_LINK_BASE?: string;
 }
@@ -155,8 +156,11 @@ async function ensureTables(env: SupervisorEnv): Promise<void> {
       staff_name TEXT NOT NULL, mode TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
     `CREATE INDEX IF NOT EXISTS idx_support_log_group ON support_access_log (group_id, created_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS support_admin_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))` ,
+    `CREATE TABLE IF NOT EXISTS support_admin_login_attempts (ip_key TEXT PRIMARY KEY, failed_count INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0)`,
   ];
   for (const sql of statements) await env.DB.prepare(sql).run();
+  try { await env.DB.prepare(`ALTER TABLE support_admin_sessions ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0`).run(); } catch { /* column already exists */ }
   // SMS settings + sent-SMS log (migration 0009 does the same; this keeps an un-migrated D1 working).
   await env.DB.prepare(
     `CREATE TABLE IF NOT EXISTS supervisor_sms_sent (
@@ -511,18 +515,19 @@ async function supervisorView(request: Request, env: SupervisorEnv): Promise<Res
       });
     }
     const order: Record<LoanStatus, number> = { overdue: 0, due: 1, running: 2, none: 3 };
-    members = Array.from(merged.values())
-      .map((row) => ({
+    const mappedMembers: Array<Record<string, unknown> & { memberNumber: string; loanStatus: LoanStatus }> =
+      Array.from(merged.values()).map((row) => ({
         ...row,
+        memberNumber: String(row.memberNumber ?? ''),
         loanStatus: loanStatusOf(Number(row.loanBalanceUgx) || 0, (row.loanDueDate as string | null) ?? null),
         // Phone numbers only travel when the Chairman ticked "Show Phone Numbers".
         ...(access.show_phones === 1 ? { phone: phones[keyOf(String(row.memberNumber))] ?? null } : {}),
-      }))
-      .sort(
-        (a, b) =>
-          order[a.loanStatus as LoanStatus] - order[b.loanStatus as LoanStatus] ||
-          String(a.memberNumber).localeCompare(String(b.memberNumber)),
-      );
+      }));
+    members = mappedMembers.sort(
+      (a, b) =>
+        order[a.loanStatus] - order[b.loanStatus] ||
+        a.memberNumber.localeCompare(b.memberNumber),
+    );
   }
 
   const advice = await env.DB.prepare(
@@ -999,16 +1004,6 @@ async function adminSmsLog(request: Request, env: SupervisorEnv, claims: AdminCl
   return reply({ ok: true, accepted });
 }
 
-async function adminSupportLog(env: SupervisorEnv, claims: AdminClaims): Promise<Response> {
-  const rows = await env.DB.prepare(
-    `SELECT staff_name AS staffName, mode, reason, created_at AS createdAt
-     FROM support_access_log WHERE group_id = ? ORDER BY id DESC LIMIT 10`,
-  )
-    .bind(claims.groupId)
-    .all<{ staffName: string; mode: string; reason: string; createdAt: string }>();
-  return reply({ ok: true, views: rows.results ?? [] });
-}
-
 /* --------------------------------------------------------- Ebadsave support */
 
 function resolveSupportStaff(request: Request, env: SupervisorEnv): string | null {
@@ -1170,6 +1165,228 @@ async function supportReport(request: Request, env: SupervisorEnv): Promise<Resp
   });
 }
 
+/* ----------------------------------------------------- App Owner / Support export console */
+
+const SUPPORT_SESSION_TTL_SECONDS = 30 * 60;
+const SUPPORT_IDLE_TTL_SECONDS = 10 * 60;
+
+function supportAdminToken(request: Request): string {
+  const header = request.headers.get('authorization') ?? '';
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+}
+
+async function requireSupportAdmin(request: Request, env: SupervisorEnv): Promise<boolean> {
+  const token = supportAdminToken(request);
+  if (token.length < 32) return false;
+  const hash = await sha256Hex(token);
+  const now = Math.floor(Date.now() / 1000);
+  const session = await env.DB.prepare(
+    `SELECT token_hash, last_seen AS lastSeen FROM support_admin_sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1`,
+  ).bind(hash, now).first<{ token_hash: string; lastSeen: number }>();
+  if (!session || (Number(session.lastSeen) > 0 && now - Number(session.lastSeen) >= SUPPORT_IDLE_TTL_SECONDS)) {
+    if (session) await env.DB.prepare(`DELETE FROM support_admin_sessions WHERE token_hash = ?`).bind(hash).run();
+    return false;
+  }
+  await env.DB.prepare(`UPDATE support_admin_sessions SET last_seen = ? WHERE token_hash = ?`).bind(now, hash).run();
+  return true;
+}
+
+async function supportAdminLogin(request: Request, env: SupervisorEnv): Promise<Response> {
+  const configuredPin = env.SUPPORT_ADMIN_PIN ?? '';
+  if (!/^\d{6}$/.test(configuredPin)) {
+    return reply({ error: 'support_pin_not_configured', message: 'The App Owner must configure SUPPORT_ADMIN_PIN (exactly 6 digits) in Cloudflare Secrets.' }, 503);
+  }
+  const ip = request.headers.get('cf-connecting-ip') ?? 'unknown';
+  const ipKey = await sha256Hex(ip);
+  const attempt = await env.DB.prepare(
+    `SELECT failed_count AS failedCount, locked_until AS lockedUntil FROM support_admin_login_attempts WHERE ip_key = ? LIMIT 1`,
+  ).bind(ipKey).first<{ failedCount: number; lockedUntil: number }>();
+  const now = Math.floor(Date.now() / 1000);
+  if (attempt && Number(attempt.lockedUntil) > now) {
+    return reply({ error: 'support_login_locked', message: 'Too many incorrect PIN attempts. Try again in 30 minutes.' }, 429);
+  }
+  const body = await readBody(request);
+  const pin = typeof body?.pin === 'string' ? body.pin : '';
+  if (!/^\d{6}$/.test(pin) || !constantTimeEqual(pin, configuredPin)) {
+    const failures = Number(attempt?.failedCount ?? 0) + 1;
+    await env.DB.prepare(
+      `INSERT INTO support_admin_login_attempts (ip_key, failed_count, locked_until) VALUES (?, ?, ?) ON CONFLICT(ip_key) DO UPDATE SET failed_count = excluded.failed_count, locked_until = excluded.locked_until`,
+    ).bind(ipKey, failures >= 3 ? 0 : failures, failures >= 3 ? now + 1800 : 0).run();
+    return reply({ error: 'invalid_support_pin', message: 'Incorrect Support PIN.' }, 401);
+  }
+  await env.DB.prepare(`DELETE FROM support_admin_login_attempts WHERE ip_key = ?`).bind(ipKey).run();
+  const token = randomToken(32);
+  await env.DB.prepare(`INSERT INTO support_admin_sessions (token_hash, expires_at, last_seen) VALUES (?, ?, ?)`)
+    .bind(await sha256Hex(token), now + SUPPORT_SESSION_TTL_SECONDS, now).run();
+  return reply({ ok: true, accessToken: token, expiresIn: SUPPORT_SESSION_TTL_SECONDS });
+}
+
+async function supportAdminGroups(request: Request, env: SupervisorEnv): Promise<Response> {
+  if (!(await requireSupportAdmin(request, env))) return reply({ error: 'support_unauthorized', message: 'Sign in with the App Owner / Support PIN.' }, 401);
+  const rows = await env.DB.prepare(
+    `SELECT r.group_id AS groupId, r.group_number AS groupNumber, r.group_name AS groupName,
+            r.district, r.country, r.status,
+            COALESCE(s.registered_members, 0) AS totalMembers,
+            COALESCE(s.total_savings_ugx, 0) AS totalSavingsUgx,
+            COALESCE(s.outstanding_loans_ugx, 0) AS totalLoansUgx
+     FROM production_group_registry r
+     LEFT JOIN passbook_group_summaries s ON s.group_id = r.group_id
+     ORDER BY r.group_number ASC`,
+  ).all<Record<string, unknown>>();
+  return reply({ ok: true, groups: rows.results ?? [] });
+}
+
+function pdfSafe(value: unknown, max = 90): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  return raw.normalize('NFKD').replace(/[^\x20-\x7E]/g, '?').replace(/[\\()]/g, '\\$&').slice(0, max);
+}
+
+function pdfText(x: number, y: number, size: number, value: unknown): string {
+  return `BT /F1 ${size} Tf 0 g 1 0 0 1 ${x} ${y} Tm (${pdfSafe(value)}) Tj ET\n`;
+}
+
+function buildWatermarkedPdf(pages: string[][], generatedAt: string): Uint8Array {
+  const objects: string[] = [];
+  const pageIds: number[] = [];
+  objects[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+  for (let i = 0; i < pages.length; i++) {
+    const pageId = 4 + i * 2;
+    const contentId = pageId + 1;
+    pageIds.push(pageId);
+    let stream = 'q 0.91 g BT /F1 64 Tf 0.707 0.707 -0.707 0.707 125 345 Tm (EBADSAVE) Tj ET Q\n';
+    stream += pages[i].join('');
+    stream += `BT /F1 8 Tf 0 g 1 0 0 1 42 28 Tm (Data generated by EBADSAVE | ${pdfSafe(generatedAt, 50)}) Tj ET\n`;
+    const length = new TextEncoder().encode(stream).length;
+    objects[pageId] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>`;
+    objects[contentId] = `<< /Length ${length} >>\nstream\n${stream}endstream`;
+  }
+  objects[2] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
+  let pdf = '%PDF-1.4\n%EBADSAVE\n';
+  const offsets: number[] = [0];
+  for (let i = 1; i < objects.length; i++) {
+    offsets[i] = new TextEncoder().encode(pdf).length;
+    pdf += `${i} 0 obj\n${objects[i]}\nendobj\n`;
+  }
+  const xrefOffset = new TextEncoder().encode(pdf).length;
+  pdf += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+async function supportAdminExport(request: Request, env: SupervisorEnv): Promise<Response> {
+  if (!(await requireSupportAdmin(request, env))) return reply({ error: 'support_unauthorized', message: 'Sign in with the App Owner / Support PIN.' }, 401);
+  const body = await readBody(request);
+  const groupId = typeof body?.groupId === 'string' ? body.groupId : '';
+  const type = body?.type === 'raw' ? 'raw' : body?.type === 'aggregated' ? 'aggregated' : '';
+  if (!/^kya-\d{4}$/i.test(groupId) || !type) return reply({ error: 'invalid_export_request' }, 400);
+
+  const group = await env.DB.prepare(
+    `SELECT group_number AS groupNumber, group_name AS groupName, district, country FROM production_group_registry WHERE LOWER(group_id) = LOWER(?) LIMIT 1`,
+  ).bind(groupId).first<{ groupNumber: number; groupName: string; district: string; country: string }>();
+  if (!group) return reply({ error: 'group_not_found' }, 404);
+
+  const summary = await loadSummary(env, groupId);
+  const transaction = await env.DB.prepare(
+    `SELECT MAX(transaction_date) AS lastMeetingDate FROM passbook_transactions WHERE group_id = ?`,
+  ).bind(groupId).first<{ lastMeetingDate: string | null }>();
+  const snapshot = parseSnapshot((await loadSnapshotRow(env, groupId))?.data);
+  const phoneMap = snapshot?.memberPhones ?? {};
+  const now = new Date();
+  const localDateParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Kampala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+  const datePart = (type: string) => localDateParts.find((part) => part.type === type)?.value ?? '';
+  const today = `${datePart('year')}-${datePart('month')}-${datePart('day')}`;
+  const numberedAccounts = await env.DB.prepare(
+    `SELECT member_number AS memberNumber, member_name AS name, total_savings_ugx AS savings,
+            loan_balance_ugx AS loan, loan_due_date AS dueDate
+     FROM passbook_accounts WHERE group_id = ? ORDER BY member_name COLLATE NOCASE LIMIT 2000`,
+  ).bind(groupId).all<{ memberNumber: string; name: string; savings: number; loan: number; dueDate: string | null }>();
+  const rawMembers = (numberedAccounts.results ?? []).map((row) => {
+    const due = row.dueDate ? String(row.dueDate).slice(0, 10) : '';
+    const overdueDays = due && due < today && Number(row.loan) > 0
+      ? Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${due}T00:00:00Z`)) / 86400000)
+      : 0;
+    const phoneKey = row.memberNumber.replace(/\s/g, '').toUpperCase();
+    return { name: row.name, savings: Number(row.savings) || 0, loan: Number(row.loan) || 0, dueDate: due || '—', overdueDays, phone: (phoneMap as Record<string, string> | undefined)?.[phoneKey] ?? '' };
+  });
+  const overdueMembers = rawMembers.filter((row) => row.overdueDays > 0 && row.loan > 0);
+  const totalOverdueAmount = overdueMembers.reduce((sum, row) => sum + row.loan, 0);
+  const generatedAt = `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Kampala', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(now)} EAT`;
+  const pages: string[][] = [];
+
+  if (type === 'raw') {
+    const rowsPerPage = 27;
+    const pageCount = Math.max(1, Math.ceil(rawMembers.length / rowsPerPage));
+    for (let page = 0; page < pageCount; page++) {
+      const content: string[] = [];
+      content.push(pdfText(42, 805, 16, `EBADSAVE - RAW DATA - KYA ${group.groupNumber}`));
+      content.push(pdfText(42, 787, 9, `${group.groupName} | ${group.district}, ${group.country}`));
+      content.push(pdfText(42, 765, 9, 'Member-by-member analysis data'));
+      content.push(pdfText(42, 740, 8, 'Name'));
+      content.push(pdfText(190, 740, 8, 'Savings'));
+      content.push(pdfText(270, 740, 8, 'Loan'));
+      content.push(pdfText(345, 740, 8, 'Due Date'));
+      content.push(pdfText(420, 740, 8, 'Overdue Days'));
+      content.push(pdfText(500, 740, 8, 'Phone'));
+      content.push('0.55 w 42 732 m 553 732 l S\n');
+      const chunk = rawMembers.slice(page * rowsPerPage, (page + 1) * rowsPerPage);
+      chunk.forEach((row, index) => {
+        const y = 714 - index * 24;
+        content.push(pdfText(42, y, 7, row.name));
+        content.push(pdfText(190, y, 7, row.savings));
+        content.push(pdfText(270, y, 7, row.loan));
+        content.push(pdfText(345, y, 7, row.dueDate));
+        content.push(pdfText(430, y, 7, row.overdueDays));
+        content.push(pdfText(495, y, 7, row.phone));
+      });
+      content.push(pdfText(42, 48, 8, `Members listed: ${rawMembers.length} | Page ${page + 1} of ${pageCount}`));
+      pages.push(content);
+    }
+  } else {
+    const content: string[] = [];
+    content.push(pdfText(42, 805, 16, `EBADSAVE - AGGREGATED DATA - KYA ${group.groupNumber}`));
+    content.push(pdfText(42, 787, 9, `${group.groupName} | ${group.district}, ${group.country}`));
+    const metrics: Array<[string, unknown]> = [
+      ['Total Members', summary?.registeredMembers ?? rawMembers.length],
+      ['Total Savings', summary?.totalSavingsUgx ?? 0],
+      ['Total Loans', summary?.outstandingLoansUgx ?? rawMembers.reduce((sum, row) => sum + row.loan, 0)],
+      ['Loans Overdue Count', overdueMembers.length],
+      ['Total Overdue Amount', totalOverdueAmount],
+      ['Last Meeting Date', transaction?.lastMeetingDate ?? 'Not available'],
+    ];
+    metrics.forEach(([label, value], index) => {
+      const y = 735 - index * 48;
+      content.push(pdfText(55, y, 11, label));
+      content.push(pdfText(330, y, 11, value));
+      content.push('0.35 w 50 ' + (y - 14) + ' m 545 ' + (y - 14) + ' l S\n');
+    });
+    content.push(pdfText(55, 390, 8, 'This report contains group totals only. No member names or phone numbers are included.'));
+    pages.push(content);
+  }
+
+  const pdf = buildWatermarkedPdf(pages, generatedAt);
+  const filename = `ebadsave-${type}-KYA-${group.groupNumber}-${today}.pdf`;
+  return new Response(pdf, {
+    status: 200,
+    headers: {
+      'content-type': 'application/pdf',
+      'content-disposition': `attachment; filename="${filename}"`,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    },
+  });
+}
+
+const SUPPORT_ADMIN_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ebadsave App Admin / Support</title><style>
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;background:#f1f5f9;color:#0f172a}header{background:#166534;color:#fff;padding:18px}main{max-width:900px;margin:24px auto;padding:0 14px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin-bottom:14px}h1{font-size:20px;margin:0}h2{font-size:17px;margin:0 0 12px}input,select,button{font:inherit;padding:12px;border-radius:9px;border:1px solid #cbd5e1;width:100%;margin:6px 0}button{background:#16a34a;color:white;border:0;font-weight:700;cursor:pointer}button:disabled{opacity:.5}.group{border-top:1px solid #e2e8f0;padding:12px 0}.muted{color:#64748b;font-size:13px}.error{color:#b91c1c}.hidden{display:none}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:600px){.row{grid-template-columns:1fr}}
+</style></head><body><header><h1>EBADSAVE — App Admin / Support</h1></header><main><section id="login" class="card"><h2>Support PIN</h2><p class="muted">Restricted to the App Owner and authorised Ebadsave Support staff.</p><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="6" placeholder="Enter 6-digit Admin PIN"><button id="signIn">Sign in</button><p id="loginError" class="error"></p></section><section id="console" class="hidden"><div class="card"><h2>All registered groups</h2><p class="muted">Choose an export type for a group before downloading. Exports are watermarked and timestamped. Raw phone numbers appear only where the group has shared them with Ebadsave Cloud.</p><button id="refresh">Refresh groups</button><div id="groups"></div></div></section></main><script>
+(function(){let token='';const $=id=>document.getElementById(id);async function api(path,options){const response=await fetch(path,Object.assign({headers:Object.assign({'content-type':'application/json','authorization':'Bearer '+token},options&&options.headers||{})},options||{}));if(!response.ok){let message='Request failed';try{message=(await response.json()).message||message}catch(e){}throw new Error(message)}return response}
+let idleTimer=0;function logout(){token='';$('console').classList.add('hidden');$('login').classList.remove('hidden');$('pin').value='';$('loginError').textContent='Session expired. Sign in again.';}function touch(){if(!token)return;clearTimeout(idleTimer);idleTimer=setTimeout(logout,10*60*1000)}['click','keydown','touchstart','scroll'].forEach(name=>document.addEventListener(name,touch,{passive:true}));$('signIn').onclick=async()=>{ $('loginError').textContent='';try{const r=await fetch('/v1/support/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pin:$('pin').value})});const data=await r.json();if(!r.ok)throw new Error(data.message||'Sign in failed');token=data.accessToken;$('login').classList.add('hidden');$('console').classList.remove('hidden');touch();loadGroups()}catch(e){$('loginError').textContent=e.message}};
+async function loadGroups(){const box=$('groups');box.textContent='Loading groups…';try{const r=await api('/v1/support/admin/groups');const data=await r.json();box.innerHTML='';(data.groups||[]).forEach(g=>{const item=document.createElement('div');item.className='group';const title=document.createElement('strong');title.textContent='KYA '+g.groupNumber+' — '+g.groupName;const detail=document.createElement('p');detail.className='muted';detail.textContent=[g.district,g.country,g.status,'Members: '+g.totalMembers].join(' · ');const row=document.createElement('div');row.className='row';const select=document.createElement('select');select.innerHTML='<option value="raw">A) RAW DATA — member rows</option><option value="aggregated">B) AGGREGATED DATA — group summary only</option>';const button=document.createElement('button');button.textContent='Download PDF';button.onclick=()=>download(g.groupId,select.value,button);row.append(select,button);item.append(title,detail,row);box.append(item)})}catch(e){box.textContent=e.message}}
+async function download(groupId,type,button){button.disabled=true;button.textContent='Preparing…';try{const r=await api('/v1/support/admin/export',{method:'POST',body:JSON.stringify({groupId,type})});const blob=await r.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='ebadsave-'+type+'-export.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}catch(e){alert(e.message)}finally{button.disabled=false;button.textContent='Download PDF'}}$('refresh').onclick=loadGroups;})();
+</script></body></html>`;
+
 /* --------------------------------------------------------- supervisor web page */
 
 const PAGE_HTML = `<!doctype html>
@@ -1311,13 +1528,18 @@ export async function handleSupervisorSupportPublic(
   const path = url.pathname;
   const isOurs =
     path === '/supervisor' ||
+    path === '/support-admin' ||
     path.startsWith('/supervisor/') ||
     (path.startsWith('/v1/supervisor/') && !path.startsWith('/v1/supervisor/admin/')) ||
+    (path.startsWith('/v1/support/admin/') && path !== '/v1/support/admin/log') ||
     (path.startsWith('/v1/support/') && !path.startsWith('/v1/support/admin/'));
   if (!isOurs) return null;
 
   // Any /supervisor or /supervisor/* page request must answer with the HTML page
   // (never JSON), otherwise phones offer it as a download.
+  if (path === '/support-admin') {
+    return new Response(request.method === 'HEAD' ? null : SUPPORT_ADMIN_HTML, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'" } });
+  }
   if (path === '/supervisor' || path.startsWith('/supervisor/')) {
     return supervisorPage(request.method === 'HEAD' ? 'HEAD' : 'GET');
   }
@@ -1328,6 +1550,9 @@ export async function handleSupervisorSupportPublic(
   if (path === '/v1/supervisor/view' && request.method === 'GET') return supervisorView(request, env);
   if (path === '/v1/supervisor/passbook' && request.method === 'GET') return supervisorPassbook(request, env, url);
   if (path === '/v1/supervisor/advice' && request.method === 'POST') return supervisorAdvice(request, env);
+  if (path === '/v1/support/admin/login' && request.method === 'POST') return supportAdminLogin(request, env);
+  if (path === '/v1/support/admin/groups' && request.method === 'GET') return supportAdminGroups(request, env);
+  if (path === '/v1/support/admin/export' && request.method === 'POST') return supportAdminExport(request, env);
   if (path === '/v1/support/view' && request.method === 'POST') return supportView(request, env);
   if (path === '/v1/support/report' && request.method === 'POST') return supportReport(request, env);
   return reply({ error: 'not_found' }, 404);
@@ -1351,6 +1576,5 @@ export async function handleSupervisorAdmin(
   if (path === '/v1/supervisor/admin/action' && request.method === 'POST') return adminAction(request, env, claims);
   if (path === '/v1/supervisor/admin/snapshot' && request.method === 'POST') return adminSnapshot(request, env, claims);
   if (path === '/v1/supervisor/admin/sms-log' && request.method === 'POST') return adminSmsLog(request, env, claims);
-  if (path === '/v1/support/admin/log' && request.method === 'GET') return adminSupportLog(env, claims);
   return reply({ error: 'not_found' }, 404);
 }
