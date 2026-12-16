@@ -99,6 +99,15 @@ function randomPin(): string {
   return String(value[0] % 10000).padStart(4, '0');
 }
 
+/** Returns an error message when a Chairman-chosen PIN is not acceptable, otherwise null. */
+function pinProblem(pin: string): string | null {
+  if (!/^\d{4}$/.test(pin)) return 'The PIN must be exactly 4 digits.';
+  if (/^(\d)\1{3}$/.test(pin) || '0123456789'.includes(pin) || '9876543210'.includes(pin)) {
+    return 'That PIN is too easy to guess (like 1111 or 1234). Choose another.';
+  }
+  return null;
+}
+
 function phoneKey(phone: string): string {
   return phone.replace(/\D/g, '').slice(-9);
 }
@@ -238,6 +247,24 @@ function statusBlock(access: AccessRow): Response | null {
   return null;
 }
 
+const MAX_PIN_ATTEMPTS = 5;
+const LOCKED_BODY = {
+  error: 'link_locked',
+  message: 'Too many wrong PIN attempts. This link is locked for 15 minutes. Try again later.',
+  retryAfterSeconds: 900,
+};
+
+/** Failed attempts that still count: a lock that has run out starts again from zero. */
+function attemptsSoFar(access: AccessRow): number {
+  if (access.locked_until && sqlTimeToMs(access.locked_until) <= Date.now()) return 0;
+  return Number(access.failed_attempts || 0);
+}
+
+function lockedResponse(access: AccessRow): Response | null {
+  if (access.locked_until && sqlTimeToMs(access.locked_until) > Date.now()) return reply(LOCKED_BODY, 423);
+  return null;
+}
+
 async function resolveSupervisor(request: Request, env: SupervisorEnv): Promise<Resolved> {
   const link = request.headers.get('x-supervisor-link');
 
@@ -260,6 +287,50 @@ async function resolveSupervisor(request: Request, env: SupervisorEnv): Promise<
         ok: false,
         response: reply({ error: 'link_expired', message: 'This link has expired. Ask the Chairman for a new link.' }, 401),
       };
+    }
+
+    // The link alone never opens anything: the supervisor must also enter the PIN
+    // the Chairman gave them. 5 wrong PINs lock the link for 15 minutes.
+    const pinLocked = lockedResponse(access);
+    if (pinLocked) return { ok: false, response: pinLocked };
+    const pin = (request.headers.get('x-supervisor-pin') ?? '').trim();
+    if (!/^\d{4}$/.test(pin)) {
+      return {
+        ok: false,
+        response: reply({ error: 'pin_required', message: 'Enter the 4-digit PIN the Chairman gave you.' }, 401),
+      };
+    }
+    if (!env.PIN_PEPPER || env.PIN_PEPPER.length < 32) {
+      return { ok: false, response: reply({ error: 'server_pin_pepper_not_configured' }, 500) };
+    }
+    const pinOk =
+      Boolean(access.pin_hash && access.pin_salt) &&
+      (await verifySupervisorPin(pin, access.pin_hash as string, access.pin_salt as string, env.PIN_PEPPER));
+    if (!pinOk) {
+      const attempts = attemptsSoFar(access) + 1;
+      await env.DB.prepare(
+        `UPDATE supervisor_access
+         SET failed_attempts = ?, locked_until = CASE WHEN ? >= ${MAX_PIN_ATTEMPTS} THEN datetime('now', '+15 minutes') ELSE NULL END
+         WHERE group_id = ?`,
+      )
+        .bind(Math.min(attempts, MAX_PIN_ATTEMPTS), attempts, access.group_id)
+        .run();
+      if (attempts >= MAX_PIN_ATTEMPTS) {
+        return { ok: false, response: reply(LOCKED_BODY, 423) };
+      }
+      const left = MAX_PIN_ATTEMPTS - attempts;
+      return {
+        ok: false,
+        response: reply(
+          { error: 'wrong_pin', message: `Wrong PIN. ${left} ${left === 1 ? 'try' : 'tries'} left before the link is locked for 15 minutes.` },
+          401,
+        ),
+      };
+    }
+    if (Number(access.failed_attempts || 0) > 0 || access.locked_until) {
+      await env.DB.prepare(`UPDATE supervisor_access SET failed_attempts = 0, locked_until = NULL WHERE group_id = ?`)
+        .bind(access.group_id)
+        .run();
     }
     return { ok: true, access, channel: 'link' };
   }
@@ -294,8 +365,32 @@ type Snapshot = {
   loansDueCount?: number;
   loansOverdueCount?: number;
   memberPhones?: Record<string, string>;
+  /** Every member who has a loan, sent by the Chairman's phone (not only members with a cloud passbook). */
+  loans?: SnapshotLoan[];
   builtAt?: string;
 };
+
+type SnapshotLoan = {
+  memberNumber: string;
+  memberName: string;
+  savingsUgx: number;
+  loanBalanceUgx: number;
+  loanDueDate: string | null;
+};
+
+type LoanStatus = 'overdue' | 'due' | 'running' | 'none';
+
+/** overdue = due date has passed; due = falls in the next 30 days; running = later or no date. */
+function loanStatusOf(balance: number, dueDate: string | null, now = new Date()): LoanStatus {
+  if (!(balance > 0)) return 'none';
+  const due = typeof dueDate === 'string' ? dueDate.slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) return 'running';
+  const today = now.toISOString().slice(0, 10);
+  const limit = new Date(now.getTime() + 30 * 86_400_000).toISOString().slice(0, 10);
+  if (due < today) return 'overdue';
+  if (due <= limit) return 'due';
+  return 'running';
+}
 
 function parseSnapshot(raw: string | null | undefined): Snapshot | null {
   if (!raw) return null;
@@ -394,13 +489,40 @@ async function supervisorView(request: Request, env: SupervisorEnv): Promise<Res
         loanDueDate: string | null;
       }>();
     const phones = access.show_phones === 1 ? snapshot?.memberPhones ?? {} : {};
-    members = (rows.results ?? []).map((row) => ({
-      ...row,
-      // Phone numbers only travel when the Chairman ticked "Show Phone Numbers".
-      ...(access.show_phones === 1
-        ? { phone: phones[row.memberNumber.replace(/\s/g, '').toUpperCase()] ?? null }
-        : {}),
-    }));
+    const keyOf = (n: string) => n.replace(/\s/g, '').toUpperCase();
+
+    // Everyone with a cloud passbook, then every loan holder from the phone's snapshot
+    // (loan holders without a cloud passbook are still listed; their passbook is just not synced).
+    const merged = new Map<string, Record<string, unknown>>();
+    for (const row of rows.results ?? []) {
+      merged.set(keyOf(row.memberNumber), { ...row, hasPassbook: true });
+    }
+    for (const loan of snapshot?.loans ?? []) {
+      const key = keyOf(loan.memberNumber);
+      const existing = merged.get(key);
+      merged.set(key, {
+        memberNumber: loan.memberNumber,
+        memberName: loan.memberName,
+        // The phone's snapshot is the newest source for loan figures.
+        savingsUgx: loan.savingsUgx,
+        loanBalanceUgx: loan.loanBalanceUgx,
+        loanDueDate: loan.loanDueDate,
+        hasPassbook: existing ? true : false,
+      });
+    }
+    const order: Record<LoanStatus, number> = { overdue: 0, due: 1, running: 2, none: 3 };
+    members = Array.from(merged.values())
+      .map((row) => ({
+        ...row,
+        loanStatus: loanStatusOf(Number(row.loanBalanceUgx) || 0, (row.loanDueDate as string | null) ?? null),
+        // Phone numbers only travel when the Chairman ticked "Show Phone Numbers".
+        ...(access.show_phones === 1 ? { phone: phones[keyOf(String(row.memberNumber))] ?? null } : {}),
+      }))
+      .sort(
+        (a, b) =>
+          order[a.loanStatus as LoanStatus] - order[b.loanStatus as LoanStatus] ||
+          String(a.memberNumber).localeCompare(String(b.memberNumber)),
+      );
   }
 
   const advice = await env.DB.prepare(
@@ -528,7 +650,7 @@ async function supervisorLogin(request: Request, env: SupervisorEnv): Promise<Re
   }
 
   for (const row of open) {
-    const attempts = Number(row.failed_attempts || 0) + 1;
+    const attempts = attemptsSoFar(row) + 1;
     await env.DB.prepare(
       `UPDATE supervisor_access
        SET failed_attempts = ?, locked_until = CASE WHEN ? >= 5 THEN datetime('now', '+15 minutes') ELSE NULL END
@@ -572,9 +694,14 @@ async function adminConfig(env: SupervisorEnv, claims: AdminClaims): Promise<Res
   });
 }
 
-async function issueCredentials(env: SupervisorEnv, groupId: string, row: { group_number: string }) {
+async function issueCredentials(
+  env: SupervisorEnv,
+  groupId: string,
+  row: { group_number: string },
+  chosenPin?: string,
+) {
   const token = randomToken(32);
-  const pin = randomPin();
+  const pin = chosenPin ?? randomPin();
   const verifier = await createSupervisorPinVerifier(pin, env.PIN_PEPPER);
   return {
     token,
@@ -605,6 +732,13 @@ async function adminSave(request: Request, env: SupervisorEnv, claims: AdminClai
     );
   }
 
+  // The Chairman may choose the supervisor's PIN; if left empty one is generated.
+  const chosenPin = typeof body?.pin === 'string' && body.pin.trim() !== '' ? body.pin.trim() : undefined;
+  if (chosenPin) {
+    const problem = pinProblem(chosenPin);
+    if (problem) return reply({ error: 'invalid_pin', message: problem }, 400);
+  }
+
   const groupNumber = groupNumberOf(claims.groupId);
   const existing = await loadAccess(env, claims.groupId);
   const isNewPerson =
@@ -626,7 +760,7 @@ async function adminSave(request: Request, env: SupervisorEnv, claims: AdminClai
   }
 
   // New / changed supervisor: the old link, PIN and every open session die here.
-  const creds = await issueCredentials(env, claims.groupId, { group_number: groupNumber });
+  const creds = await issueCredentials(env, claims.groupId, { group_number: groupNumber }, chosenPin);
   await env.DB.prepare(
     `INSERT INTO supervisor_access
        (group_id, group_number, full_name, phone, phone_key, organisation, access_level, show_phones, status,
@@ -740,7 +874,12 @@ async function adminAction(request: Request, env: SupervisorEnv, claims: AdminCl
 
     case 'resend_pin': {
       if (row.status === 'withdrawn') return reply({ error: 'already_withdrawn' }, 409);
-      const pin = randomPin();
+      const chosen = typeof body?.pin === 'string' && body.pin.trim() !== '' ? body.pin.trim() : null;
+      if (chosen) {
+        const problem = pinProblem(chosen);
+        if (problem) return reply({ error: 'invalid_pin', message: problem }, 400);
+      }
+      const pin = chosen ?? randomPin();
       const verifier = await createSupervisorPinVerifier(pin, env.PIN_PEPPER);
       await touch(`pin_hash = ?, pin_salt = ?, failed_attempts = 0, locked_until = NULL`, verifier.pinHash, verifier.pinSalt);
       await env.DB.prepare(`DELETE FROM supervisor_sessions WHERE group_id = ?`).bind(claims.groupId).run();
@@ -786,6 +925,22 @@ async function adminSnapshot(request: Request, env: SupervisorEnv, claims: Admin
       if (/^KYA\d{7}$/.test(key) && typeof value === 'string' && value.length <= 30) phones[key] = value;
     }
     snapshot.memberPhones = phones;
+  }
+
+  // Every loan holder (Detailed access only; Aggregated supervisors never receive names).
+  if (row.access_level === 'detailed' && Array.isArray(body.loans)) {
+    const loans: SnapshotLoan[] = [];
+    for (const item of (body.loans as unknown[]).slice(0, 500)) {
+      if (typeof item !== 'object' || item === null) continue;
+      const l = item as Record<string, unknown>;
+      const memberNumber = typeof l.memberNumber === 'string' ? l.memberNumber.trim().slice(0, 30) : '';
+      const memberName = typeof l.memberName === 'string' ? l.memberName.trim().slice(0, 120) : '';
+      const balance = intOrNull(l.loanBalanceUgx);
+      if (!memberNumber || !memberName || balance === null || balance <= 0) continue;
+      const due = typeof l.loanDueDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(l.loanDueDate) ? l.loanDueDate.slice(0, 10) : null;
+      loans.push({ memberNumber, memberName, savingsUgx: intOrNull(l.savingsUgx) ?? 0, loanBalanceUgx: balance, loanDueDate: due });
+    }
+    snapshot.loans = loans;
   }
 
   await env.DB.prepare(
@@ -1030,25 +1185,41 @@ main{padding:16px;max-width:760px;margin:auto}
 button{background:#16a34a;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:15px}
 textarea{width:100%;box-sizing:border-box;min-height:70px;border:1px solid #cbd5e1;border-radius:8px;padding:8px}
 .err{color:#b91c1c;font-weight:700}.small{color:#64748b;font-size:12px}
-.mem{padding:8px 0;border-bottom:1px solid #f1f5f9;cursor:pointer}
+.mem{padding:8px 8px;border-bottom:1px solid #f1f5f9;cursor:pointer;border-left:4px solid transparent}
+.memtop{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.badge{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;white-space:nowrap;margin-right:4px}
+.legend{margin:4px 0 8px}
+.val.st-over,.badge.st-over{color:#b91c1c}.val.st-due,.badge.st-due{color:#a16207}
+.badge.st-over{background:#fee2e2}.badge.st-due{background:#fef9c3}.badge.st-run{background:#dcfce7;color:#15803d}.badge.st-none{background:#f1f5f9;color:#475569}
+.mem.st-over-row{border-left-color:#dc2626;background:#fef2f2}.mem.st-due-row{border-left-color:#eab308;background:#fefce8}.mem.st-run-row{border-left-color:#16a34a}
 </style></head><body>
 <header><h1>Ebadsave Supervisor View</h1><div class="small" style="color:#dcfce7">View only</div></header>
 <main id="app"><div class="card">Loading…</div></main>
 <script>
 (function(){
 var app=document.getElementById('app');
-var code=location.pathname.replace(/^\\/supervisor\\//,'');var bearer=null;
+var code=location.pathname.replace(/^\\/supervisor\\//,'');var bearer=null;var pin=null;
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e;}
 function money(n){return n===null||n===undefined?'-':Number(n).toLocaleString()+' UGX';}
 function num(n,s){return n===null||n===undefined?'-':String(n)+(s||'');}
-function api(path,opt){opt=opt||{};opt.headers=Object.assign(bearer?{'authorization':'Bearer '+bearer}:{'x-supervisor-link':code},opt.headers||{});
+function fd(v){if(!v)return '-';var m=/^(\\d{4})-(\\d{2})-(\\d{2})(?:[ T](\\d{2}):(\\d{2}))?/.exec(String(v));if(!m)return String(v);return m[3]+'/'+m[2]+'/'+m[1]+(m[4]?' '+m[4]+':'+m[5]:'');}
+function label(t){var s=String(t||'').replace(/_/g,' ').trim();return s.charAt(0).toUpperCase()+s.slice(1);}
+function api(path,opt){opt=opt||{};var h=bearer?{'authorization':'Bearer '+bearer}:{'x-supervisor-link':code,'x-supervisor-pin':pin||''};
+ opt.headers=Object.assign(h,opt.headers||{});
  return fetch(path,opt).then(function(r){return r.json().then(function(j){return {s:r.status,j:j};});});}
-function row(card,l,v){var r=el('div','row');r.appendChild(el('span','lbl',l));r.appendChild(el('span','val',v));card.appendChild(r);}
+function row(card,l,v,cls){var r=el('div','row');r.appendChild(el('span','lbl',l));r.appendChild(el('span','val'+(cls?' '+cls:''),v));card.appendChild(r);}
 function fail(m){app.textContent='';var c=el('div','card');c.appendChild(el('div','err',m));app.appendChild(c);}
+var INPUT='width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:16px';
+function showPin(msg){app.textContent='';var c=el('div','card');c.appendChild(el('h2','','Enter your PIN'));
+ c.appendChild(el('div','small','The Chairman gave you a 4-digit PIN for this link.'));
+ var n=el('input');n.type='password';n.setAttribute('inputmode','numeric');n.maxLength=4;n.placeholder='4-digit PIN';n.style.cssText=INPUT;
+ var b=el('button','','Open');var m=el('div','err',msg||'');
+ function go(){m.textContent='';if(!/^\\d{4}$/.test(n.value)){m.textContent='Enter the 4-digit PIN.';return;}pin=n.value;start();}
+ b.onclick=go;n.onkeydown=function(e){if(e.key==='Enter')go();};
+ c.appendChild(n);c.appendChild(b);c.appendChild(m);app.appendChild(c);n.focus();}
 function showLogin(){app.textContent='';var c=el('div','card');c.appendChild(el('h2','','Supervisor sign in'));
- var st='width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:16px';
- var p=el('input');p.type='tel';p.placeholder='Phone number';p.style.cssText=st;
- var n=el('input');n.type='password';n.setAttribute('inputmode','numeric');n.maxLength=4;n.placeholder='4-digit PIN';n.style.cssText=st;
+ var p=el('input');p.type='tel';p.placeholder='Phone number';p.style.cssText=INPUT;
+ var n=el('input');n.type='password';n.setAttribute('inputmode','numeric');n.maxLength=4;n.placeholder='4-digit PIN';n.style.cssText=INPUT;
  var b=el('button','','Sign in');var m=el('div','err');
  b.onclick=function(){m.textContent='';
   fetch('/v1/supervisor/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({phone:p.value,pin:n.value})})
@@ -1058,35 +1229,45 @@ function showLogin(){app.textContent='';var c=el('div','card');c.appendChild(el(
     bearer=j.accessToken;start();
    }).catch(function(){m.textContent='Could not reach Ebadsave. Check your internet connection.';});};
  c.appendChild(p);c.appendChild(n);c.appendChild(b);c.appendChild(m);app.appendChild(c);}
+var STATUS={overdue:['Overdue','st-over'],due:['Due soon','st-due'],running:['Running','st-run'],none:['No loan','st-none']};
 function start(){api('/v1/supervisor/view').then(function(res){
- if(!res.j.ok){fail(res.j.message||'Could not open this page.');return;}
+ if(!res.j.ok){
+  var e=res.j.error;
+  if(!bearer&&(e==='pin_required'||e==='wrong_pin'||e==='link_locked')){pin=null;showPin(e==='pin_required'?'':res.j.message);return;}
+  fail(res.j.message||'Could not open this page.');return;}
  var d=res.j.aggregated;app.textContent='';
  var c=el('div','card');c.appendChild(el('h2','',d.groupName+' (KYA '+d.groupNumber+')'));
  row(c,'Active members',num(d.activeMembers));
  row(c,'Total group savings',money(d.totalGroupSavingsUgx));
  row(c,'Total loans outstanding',money(d.totalLoansOutstandingUgx));
  row(c,'Repayments this month',money(d.totalRepaymentsThisMonthUgx));
- row(c,'Total money in books',money(d.totalMoneyInBooksUgx));
+ row(c,'Total group funds',money(d.totalMoneyInBooksUgx));
  row(c,'Cash in box',money(d.cashInBoxUgx));
  row(c,'Meeting attendance',num(d.meetingAttendancePercent,'%'));
- row(c,'Loans due (next 30 days)',num(d.loansDueCount));
- row(c,'Loans overdue',num(d.loansOverdueCount));
- c.appendChild(el('div','small','Group figures updated: '+(d.groupFiguresUpdatedAt||'-')));
+ row(c,'Loans due (next 30 days)',num(d.loansDueCount),'st-due');
+ row(c,'Loans overdue',num(d.loansOverdueCount),'st-over');
+ c.appendChild(el('div','small','Group figures updated: '+fd(d.groupFiguresUpdatedAt)));
  app.appendChild(c);
  if(res.j.members){
   var m=el('div','card');m.appendChild(el('h3','','Members (tap for passbook)'));
+  var lg=el('div','small legend');
+  [['overdue'],['due'],['running']].forEach(function(k){var s=el('span','badge '+STATUS[k[0]][1],STATUS[k[0]][0]);lg.appendChild(s);});
+  m.appendChild(lg);
   res.j.members.forEach(function(x){
-   var r=el('div','mem');
+   var st=STATUS[x.loanStatus]||STATUS.none;
+   var r=el('div','mem '+st[1]+'-row');
    var t=x.memberName+' - '+x.memberNumber+(x.phone?' - '+x.phone:'');
-   r.appendChild(el('div','val',t));
-   r.appendChild(el('div','small','Savings '+money(x.savingsUgx)+' | Loan '+money(x.loanBalanceUgx)+' | Due '+(x.loanDueDate||'-')));
+   var top=el('div','memtop');top.appendChild(el('div','val',t));top.appendChild(el('span','badge '+st[1],st[0]));r.appendChild(top);
+   r.appendChild(el('div','small','Savings '+money(x.savingsUgx)+' | Loan '+money(x.loanBalanceUgx)+(x.loanBalanceUgx>0?' | Due '+fd(x.loanDueDate):'')));
    var box=el('div','small');r.appendChild(box);
-   r.onclick=function(){box.textContent='Loading…';
+   r.onclick=function(){
+    if(x.hasPassbook===false){box.textContent='Passbook not synced yet.';return;}
+    box.textContent='Loading…';
     api('/v1/supervisor/passbook?member='+encodeURIComponent(x.memberNumber)).then(function(p){
      box.textContent='';
      if(!p.j.ok){box.textContent=p.j.message||'Not available';return;}
      p.j.passbook.transactions.slice(0,50).forEach(function(tx){
-      box.appendChild(el('div','',String(tx.transactionDate).slice(0,10)+' '+tx.transactionType+' '+money(tx.amountUgx)));});
+      box.appendChild(el('div','',fd(String(tx.transactionDate).slice(0,10))+' '+label(tx.transactionType)+' '+money(tx.amountUgx)));});
     });};
    m.appendChild(r);});
   app.appendChild(m);}
@@ -1098,7 +1279,7 @@ function start(){api('/v1/supervisor/view').then(function(res){
    .then(function(r){st.textContent=r.j.ok?'Sent to the Chairman.':(r.j.message||'Not sent');if(r.j.ok)ta.value='';});};
  a.appendChild(b);a.appendChild(st);app.appendChild(a);
 }).catch(function(){fail('Could not reach Ebadsave. Check your internet connection.');});}
-if(/^\\d{4}$/.test(code))showLogin();else start();
+if(/^\\d{4}$/.test(code))showLogin();else showPin();
 })();
 </script></body></html>`;
 
