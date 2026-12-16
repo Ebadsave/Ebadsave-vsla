@@ -34,14 +34,27 @@ const count = (value: number | null | undefined, suffix = '') =>
 
 function dateLabel(value: string): string {
   const day = value.slice(0, 10).split('-');
-  return day.length === 3 ? `${day[2]}-${day[1]}-${day[0]}` : value;
+  return day.length === 3 ? `${day[2]}/${day[1]}/${day[0]}` : value;
 }
 
-function Row({ label, value }: { label: string; value: string }) {
+function typeLabel(value: string): string {
+  const text = String(value || '').replace(/_/g, ' ').trim();
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// Loan colours: overdue = red, due within 30 days = yellow, running = green.
+const STATUS_STYLE: Record<string, { text: string; color: string; bg: string }> = {
+  overdue: { text: 'Overdue', color: '#b91c1c', bg: '#fef2f2' },
+  due: { text: 'Due soon', color: '#a16207', bg: '#fefce8' },
+  running: { text: 'Running', color: '#15803d', bg: '#ffffff' },
+  none: { text: 'No loan', color: '#475569', bg: '#ffffff' },
+};
+
+function Row({ label, value, color }: { label: string; value: string; color?: string }) {
   return (
     <View style={styles.row}>
       <Text style={styles.rowLabel}>{label}</Text>
-      <Text style={styles.rowValue}>{value}</Text>
+      <Text style={[styles.rowValue, color ? { color } : null]}>{value}</Text>
     </View>
   );
 }
@@ -159,26 +172,33 @@ export default function SupervisorDashboardScreen({ navigation }: Props) {
           <Row label="Total group savings" value={money(a.totalGroupSavingsUgx)} />
           <Row label="Total loans outstanding" value={money(a.totalLoansOutstandingUgx)} />
           <Row label="Repayments this month" value={money(a.totalRepaymentsThisMonthUgx)} />
-          <Row label="Total money in books" value={money(a.totalMoneyInBooksUgx)} />
+          <Row label="Total group funds" value={money(a.totalMoneyInBooksUgx)} />
           <Row label="Cash in box" value={money(a.cashInBoxUgx)} />
           <Row label="Meeting attendance" value={count(a.meetingAttendancePercent, '%')} />
-          <Row label="Loans due (next 30 days)" value={count(a.loansDueCount)} />
-          <Row label="Loans overdue" value={count(a.loansOverdueCount)} />
+          <Row label="Loans due (next 30 days)" value={count(a.loansDueCount)} color="#a16207" />
+          <Row label="Loans overdue" value={count(a.loansOverdueCount)} color="#b91c1c" />
           <Text style={styles.small}>Group figures updated: {dateLabel(a.groupFiguresUpdatedAt)}</Text>
         </View>
 
         {data.members ? (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Members (tap for passbook)</Text>
-            {data.members.map((member) => (
-              <View key={member.memberNumber} style={styles.member}>
+            {data.members.map((member) => {
+              const look = STATUS_STYLE[member.loanStatus ?? 'none'] ?? STATUS_STYLE.none;
+              return (
+              <View
+                key={member.memberNumber}
+                style={[styles.member, { backgroundColor: look.bg, borderLeftColor: look.color, borderLeftWidth: 4, paddingLeft: 8 }]}
+              >
                 <TouchableOpacity onPress={() => toggleMember(member.memberNumber)}>
                   <Text style={styles.memberName}>
                     {member.memberName} • {member.memberNumber}
                     {member.phone ? ` • ${member.phone}` : ''}
                   </Text>
+                  <Text style={[styles.small, { color: look.color, fontWeight: '700' }]}>{look.text}</Text>
                   <Text style={styles.small}>
-                    Savings {money(member.savingsUgx)} • Loan {money(member.loanBalanceUgx)} • Due {member.loanDueDate ? dateLabel(member.loanDueDate) : '-'}
+                    Savings {money(member.savingsUgx)} • Loan {money(member.loanBalanceUgx)}
+                    {member.loanBalanceUgx > 0 ? ` • Due ${member.loanDueDate ? dateLabel(member.loanDueDate) : '-'}` : ''}
                   </Text>
                 </TouchableOpacity>
                 {openMember === member.memberNumber ? (
@@ -187,7 +207,7 @@ export default function SupervisorDashboardScreen({ navigation }: Props) {
                   ) : passbook ? (
                     passbook.transactions.slice(0, 60).map((tx, index) => (
                       <Text key={`${tx.transactionDate}-${index}`} style={styles.tx}>
-                        {dateLabel(String(tx.transactionDate))} • {tx.transactionType} • {money(tx.amountUgx)}
+                        {dateLabel(String(tx.transactionDate))} • {typeLabel(tx.transactionType)} • {money(tx.amountUgx)}
                       </Text>
                     ))
                   ) : (
@@ -195,7 +215,8 @@ export default function SupervisorDashboardScreen({ navigation }: Props) {
                   )
                 ) : null}
               </View>
-            ))}
+              );
+            })}
           </View>
         ) : null}
 

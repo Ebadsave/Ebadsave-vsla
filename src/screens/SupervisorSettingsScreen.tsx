@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -18,7 +18,9 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../../App';
 import {
   describeError,
+  getAdviceSeenAt,
   getSupervisorAdminState,
+  markAdviceSeen,
   pushSupervisorSnapshot,
   runSupervisorAction,
   saveSupervisorToCloud,
@@ -40,7 +42,13 @@ type Props = NativeStackScreenProps<RootStackParamList, 'SupervisorSettings'>;
 
 function dateLabel(value: string): string {
   const day = value.slice(0, 10).split('-');
-  return day.length === 3 ? `${day[2]}-${day[1]}-${day[0]}` : value;
+  return day.length === 3 ? `${day[2]}/${day[1]}/${day[0]}` : value;
+}
+
+/** DD/MM/YYYY HH:MM from a cloud time such as "2026-12-16 09:05:00". */
+function dateTimeLabel(value: string): string {
+  const time = value.length >= 16 ? ` ${value.slice(11, 16)}` : '';
+  return `${dateLabel(value)}${time}`;
 }
 
 export default function SupervisorSettingsScreen({ navigation, route }: Props) {
@@ -52,6 +60,10 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [credentials, setCredentials] = useState<SupervisorCredentials | null>(null);
+  const [chosenPin, setChosenPin] = useState('');
+  /** Advice newer than this was not yet opened by the Chairman (shown as NEW). */
+  const [adviceSeenAt, setAdviceSeenAt] = useState('');
+  const adviceBaseline = useRef<string | null>(null);
 
   const status = cloud?.config?.status ?? null;
   const configured = cloud?.configured === true;
@@ -61,12 +73,19 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
       const state = await getSupervisorAdminState();
       setCloud(state);
       setCloudNote('');
+      // Remember which advice was already there before this visit, so new notes can be marked NEW.
+      // (Only on the first load of a visit, so tapping Refresh does not clear the NEW marks.)
+      if (adviceBaseline.current === null) {
+        adviceBaseline.current = await getAdviceSeenAt(groupId);
+        setAdviceSeenAt(adviceBaseline.current);
+      }
+      await markAdviceSeen(groupId, state.advice);
       return state;
     } catch (error) {
       setCloudNote(`Could not reach Ebadsave Cloud: ${describeError(error)}`);
       return null;
     }
-  }, []);
+  }, [groupId]);
 
   const pushData = useCallback(
     async (config: LocalSupervisorConfig) => {
@@ -83,6 +102,7 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
       let active = true;
       (async () => {
         setLoading(true);
+        adviceBaseline.current = null;
         const local = await getLocalSupervisorConfig(groupId);
         if (!active) return;
         let merged = local;
@@ -138,13 +158,13 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
 
   const shareLink = async (link: string) => {
     await Share.share({
-      message: `Ebadsave supervisor link for your group. Open it to view the group (view only):\n${link}`,
+      message: `Ebadsave supervisor link for your group. Open it and enter the PIN I send you separately to view the group (view only):\n${link}`,
     });
   };
 
   const sharePin = async (pin: string) => {
     await Share.share({
-      message: `Your Ebadsave supervisor PIN is ${pin}. In the Ebadsave app tap "Supervisor Login" and enter your phone number and this PIN.`,
+      message: `Your Ebadsave supervisor PIN is ${pin}. Enter it when the supervisor link asks for it, or in the Ebadsave app tap "Supervisor Login" and enter your phone number and this PIN. After 5 wrong tries the link is locked for 15 minutes.`,
     });
   };
 
@@ -164,7 +184,9 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
         accessLevel: toSave.accessLevel,
         showPhones: toSave.showPhones,
         changeSupervisor,
+        pin: chosenPin.trim() || undefined,
       });
+      setChosenPin('');
       if (result.credentials) setCredentials(result.credentials);
       await refreshCloud();
       await pushData(toSave).catch(() => undefined);
@@ -260,6 +282,32 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
 
         {cloudNote ? <Text style={styles.warn}>{cloudNote}</Text> : null}
 
+        {configured ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>
+              Advice from {cloud?.config?.fullName ? cloud.config.fullName : 'the Supervisor'}
+            </Text>
+            {cloud?.advice.length ? (
+              cloud.advice.map((item, index) => (
+                <View key={`${item.createdAt}-${index}`} style={styles.listItem}>
+                  <Text style={styles.itemDate}>
+                    {dateTimeLabel(item.createdAt)}
+                    {item.createdAt > adviceSeenAt ? '  •  NEW' : ''}
+                  </Text>
+                  <Text style={styles.itemText}>{item.note}</Text>
+                </View>
+              ))
+            ) : (
+              <Text style={styles.hint}>
+                {cloud ? 'No advice from the supervisor yet.' : 'Advice could not be loaded. Check your internet connection and try again.'}
+              </Text>
+            )}
+            <TouchableOpacity onPress={() => refreshCloud()}>
+              <Text style={styles.link}>Refresh advice</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
         {configured && status ? (
           <View style={[styles.statusBox, status === 'active' ? styles.okBox : styles.badBox]}>
             <Text style={styles.statusText}>
@@ -285,6 +333,20 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
 
         <Text style={styles.label}>Organisation name (optional)</Text>
         <TextInput style={styles.input} value={form.organisation} onChangeText={(t) => update('organisation', t)} placeholder="Organisation" />
+
+        <Text style={styles.label}>Supervisor PIN (optional, 4 digits)</Text>
+        <TextInput
+          style={styles.input}
+          value={chosenPin}
+          onChangeText={(t) => setChosenPin(t.replace(/\D/g, '').slice(0, 4))}
+          keyboardType="number-pad"
+          maxLength={4}
+          secureTextEntry
+          placeholder="Leave empty to generate a PIN"
+        />
+        <Text style={styles.hint}>
+          The supervisor must type this PIN to open the link. Send the PIN separately from the link. 5 wrong tries lock the link for 15 minutes.
+        </Text>
 
         <Text style={styles.label}>Access level</Text>
         <View style={styles.pillRow}>
@@ -361,12 +423,13 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
               style={[styles.secondary, busy && styles.disabled]}
               disabled={busy}
               onPress={() =>
-                act({ action: 'resend_pin' }, (creds) => {
+                act({ action: 'resend_pin', pin: chosenPin.trim() || undefined }, (creds) => {
+                  setChosenPin('');
                   if (creds?.pin) sharePin(creds.pin).catch(() => undefined);
                 })
               }
             >
-              <Text style={styles.secondaryText}>Resend PIN</Text>
+              <Text style={styles.secondaryText}>{chosenPin.trim() ? 'Set & Share This PIN' : 'Resend PIN'}</Text>
             </TouchableOpacity>
             <Text style={styles.hint}>
               A new link or PIN replaces the old one. Send the link and the PIN in separate messages (WhatsApp or SMS).
@@ -452,18 +515,6 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
             <TouchableOpacity onPress={() => setCredentials(null)}>
               <Text style={styles.link}>Hide</Text>
             </TouchableOpacity>
-          </View>
-        ) : null}
-
-        {cloud?.advice.length ? (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Advise Chairman</Text>
-            {cloud.advice.map((item, index) => (
-              <View key={`${item.createdAt}-${index}`} style={styles.listItem}>
-                <Text style={styles.itemDate}>{dateLabel(item.createdAt)}</Text>
-                <Text style={styles.itemText}>{item.note}</Text>
-              </View>
-            ))}
           </View>
         ) : null}
 

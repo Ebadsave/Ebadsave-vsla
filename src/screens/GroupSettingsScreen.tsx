@@ -5,12 +5,14 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 
 import type { RootStackParamList } from '../../App';
 import { getLocalSupervisorConfig } from '../services/supervisorLocal';
+import { countNewAdvice, getAdviceSeenAt, getSupervisorAdminState } from '../services/supervisorApi';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'GroupSettings'>;
 
 export default function GroupSettingsScreen({ navigation, route }: Props) {
   const { groupId } = route.params;
   const [supervisorEnabled, setSupervisorEnabled] = useState(false);
+  const [newAdvice, setNewAdvice] = useState(0);
 
   useFocusEffect(
     useCallback(() => {
@@ -18,6 +20,12 @@ export default function GroupSettingsScreen({ navigation, route }: Props) {
       getLocalSupervisorConfig(groupId)
         .then((config) => {
           if (active) setSupervisorEnabled(config.enabled);
+          if (!config.enabled) return undefined;
+          // Quietly check for new advice from the supervisor (needs internet; no error if offline).
+          return getSupervisorAdminState().then(async (state) => {
+            const seen = await getAdviceSeenAt(groupId);
+            if (active) setNewAdvice(countNewAdvice(state.advice, seen));
+          });
         })
         .catch(() => undefined);
       return () => {
@@ -36,6 +44,11 @@ export default function GroupSettingsScreen({ navigation, route }: Props) {
           <TouchableOpacity style={styles.item} onPress={() => navigation.navigate('SupervisorSettings', { groupId })}>
             <Text style={styles.itemTitle}>Supervisor</Text>
             <Text style={styles.itemDesc}>Share the supervisor link, allow or block access, change what he sees.</Text>
+            {newAdvice > 0 ? (
+              <Text style={styles.newAdvice}>
+                {newAdvice} new {newAdvice === 1 ? 'advice' : 'advice notes'} from the supervisor
+              </Text>
+            ) : null}
           </TouchableOpacity>
         ) : null}
 
@@ -59,6 +72,7 @@ const styles = StyleSheet.create({
   item: { backgroundColor: '#fff', borderColor: '#e2e8f0', borderWidth: 1, borderRadius: 12, padding: 16, marginBottom: 12 },
   itemTitle: { fontSize: 17, fontWeight: '800', color: '#166534' },
   itemDesc: { color: '#64748b', fontSize: 13, marginTop: 4, lineHeight: 18 },
+  newAdvice: { color: '#b91c1c', fontWeight: '800', fontSize: 13, marginTop: 6 },
   back: { backgroundColor: '#fff', borderColor: '#16a34a', borderWidth: 1.5, borderRadius: 12, paddingVertical: 13, marginTop: 8 },
   backText: { color: '#166534', textAlign: 'center', fontWeight: '700', fontSize: 15 },
 });
