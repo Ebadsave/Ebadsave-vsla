@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from 'react';
 import {
   Alert,
+  Linking,
   Modal,
   SafeAreaView,
   ScrollView,
@@ -460,9 +461,20 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
         <View style={styles.headerInfo}>
-          <View style={styles.logo}>
+          <TouchableOpacity
+            style={styles.logo}
+            activeOpacity={1}
+            delayLongPress={5000}
+            onLongPress={() => {
+              Linking.openURL('https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/support-admin').catch(() =>
+                Alert.alert('Unable to open Support', 'Check your internet connection and try again.'),
+              );
+            }}
+            accessibilityLabel="Ebadsave logo"
+            accessibilityHint="Restricted App Owner access. Press and hold for five seconds."
+          >
             <Text style={styles.logoText}>E</Text>
-          </View>
+          </TouchableOpacity>
 
           <View style={styles.titleContainer}>
             <Text style={styles.appName}>Ebadsave VSLA</Text>
