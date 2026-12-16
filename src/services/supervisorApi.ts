@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 
 import { cloudflareRequest, CloudflareApiError } from './cloudflareApi';
@@ -48,7 +49,8 @@ export type SupervisorAdminState = {
 };
 
 export type SupervisorAction =
-  | { action: 'allow' | 'block' | 'withdraw' | 'resend_link' | 'refresh_link' | 'resend_pin' }
+  | { action: 'allow' | 'block' | 'withdraw' | 'resend_link' | 'refresh_link' }
+  | { action: 'resend_pin'; pin?: string }
   | { action: 'set_access'; accessLevel: SupervisorAccessLevel }
   | { action: 'set_show_phones'; showPhones: boolean }
   | { action: 'set_sms'; sendMeetingSms?: boolean; sendAlertSms?: boolean };
@@ -68,6 +70,33 @@ export async function getSupervisorAdminState(): Promise<SupervisorAdminState> {
   };
 }
 
+/* ------------------------------------------- advice from the supervisor (Chairman side) */
+
+const adviceSeenKey = (groupId: number) => `@ebadsave/supervisor-advice-seen/v1/${groupId}`;
+
+/** Time (as stored in the cloud) of the newest advice the Chairman has already opened. */
+export async function getAdviceSeenAt(groupId: number): Promise<string> {
+  try {
+    return (await AsyncStorage.getItem(adviceSeenKey(groupId))) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export async function markAdviceSeen(groupId: number, advice: Array<{ createdAt: string }>): Promise<void> {
+  const newest = advice.reduce((max, item) => (item.createdAt > max ? item.createdAt : max), '');
+  if (!newest) return;
+  try {
+    await AsyncStorage.setItem(adviceSeenKey(groupId), newest);
+  } catch {
+    // Not being able to remember what was read is not an error for the Chairman.
+  }
+}
+
+export function countNewAdvice(advice: Array<{ createdAt: string }>, seenAt: string): number {
+  return advice.filter((item) => item.createdAt > seenAt).length;
+}
+
 export async function saveSupervisorToCloud(input: {
   fullName: string;
   phone: string;
@@ -75,6 +104,8 @@ export async function saveSupervisorToCloud(input: {
   accessLevel: SupervisorAccessLevel;
   showPhones: boolean;
   changeSupervisor?: boolean;
+  /** Optional 4-digit PIN chosen by the Chairman; one is generated when empty. */
+  pin?: string;
 }): Promise<{ config?: CloudSupervisorConfig; credentials?: SupervisorCredentials }> {
   return cloudflareRequest(PATHS.save, { method: 'POST', authenticated: true, body: input });
 }
@@ -94,6 +125,14 @@ export type SupervisorSnapshotInput = {
   loansDueCount: number;
   loansOverdueCount: number;
   memberPhones?: Record<string, string>;
+  /** Every member who has a loan (sent for Detailed supervisors only). */
+  loans?: Array<{
+    memberNumber: string;
+    memberName: string;
+    savingsUgx: number;
+    loanBalanceUgx: number;
+    loanDueDate: string | null;
+  }>;
 };
 
 export async function pushSupervisorSnapshot(snapshot: SupervisorSnapshotInput): Promise<void> {
@@ -136,6 +175,8 @@ export type SupervisorViewData = {
     savingsUgx: number;
     loanBalanceUgx: number;
     loanDueDate: string | null;
+    loanStatus?: 'overdue' | 'due' | 'running' | 'none';
+    hasPassbook?: boolean;
     phone?: string | null;
   }>;
   advice: Array<{ note: string; createdAt: string }>;
