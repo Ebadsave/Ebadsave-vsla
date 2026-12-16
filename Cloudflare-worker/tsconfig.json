@@ -10,5 +10,11 @@
 },
 "include": [
 "src/**/*.ts"
+],
+"exclude": [
+"node_modules",
+"src/Cloudflare-worker-index.ts",
+"src/cloudflare-worker-index.ts",
+"src/worker-index.ts"
 ]
 }

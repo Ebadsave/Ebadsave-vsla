@@ -17,4 +17,4 @@ migrations_dir = "migrations"
 enabled = true
 
 [vars]
-SUPERVISOR_LINK_BASE = "https://info-ebadsave.workers.dev/supervisor"
+SUPERVISOR_LINK_BASE = "https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/supervisor"
