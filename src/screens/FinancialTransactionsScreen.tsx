@@ -11,7 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { useNavigation, useRoute } from '@react-navigation/native';
+import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
 import { RootStackParamList } from '../../App';
@@ -367,6 +367,26 @@ export default function FinancialTransactionsScreen() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Refresh the meeting ledger whenever this screen becomes active again,
+  // including after returning from Loan Disbursement.
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      if (meetingId !== null) {
+        getUndoableMeetingTransactions(meetingId)
+          .then((rows) => {
+            if (active) setMeetingTransactions(rows as any[]);
+          })
+          .catch((error) => {
+            console.warn('Could not refresh meeting transactions:', error);
+          });
+      }
+      return () => {
+        active = false;
+      };
+    }, [meetingId]),
+  );
 
   const selectMember = async (memberId: number) => {
     setSelectedMemberId(memberId);
@@ -752,44 +772,43 @@ export default function FinancialTransactionsScreen() {
         return;
       }
 
-      const savedAttendance = attendanceStatuses[Number(savedMemberId)] || '';
-      const isCourtesyPayment = savedAttendance !== 'present' && savedAttendance !== 'late';
-      const savedIndex = presentMembers.findIndex((member) => member.id === savedMemberId);
-
-      // Courtesy payments never change Roll Call and return to the list for the secretary
-      // to choose the next member. Present/Late members keep the automatic next-member flow.
-      if (isCourtesyPayment) {
-        setScreen('list');
-        setSelectedMemberId(null);
-        setShares('');
-        setLoanRepayment('');
-        setSocialFund('');
-        setInsurance('');
-        setFinePayment('');
-        return;
+      // Refresh the member's real outstanding loan balance from SQLite after
+      // the repayment is saved. Keep this member's page open so the secretary
+      // can review the new balance before explicitly tapping Next Member.
+      let remainingLoanBalance = loanBalance;
+      if (savedRepayment) {
+        try {
+          const latestLoan = await getMemberLoanBalance(groupId, savedMemberId);
+          remainingLoanBalance = Math.max(0, Number(latestLoan?.balance ?? 0));
+          setLoanBalance(remainingLoanBalance);
+        } catch (refreshError) {
+          console.warn('Could not refresh the member loan balance:', refreshError);
+          remainingLoanBalance = Math.max(0, loanBalance - loanAmount);
+          setLoanBalance(remainingLoanBalance);
+        }
       }
 
-      const nextMember = savedIndex >= 0 ? presentMembers[savedIndex + 1] : undefined;
-      if (nextMember) {
-        await selectMember(nextMember.id);
-      } else {
-        setScreen('list');
-        setSelectedMemberId(null);
-        Alert.alert(
-          'Transaction recorded',
-          'All present members have been processed.',
-        );
-      }
+      Alert.alert(
+        'Transactions Saved',
+        [
+          `Member: ${selectedMember?.full_name ?? ''}`,
+          `Total paid: ${currency} ${formatMoney(totalPayment)}`,
+          `Loan repayment: ${currency} ${formatMoney(savedRepayment ? loanAmount : 0)}`,
+          `Remaining loan balance: ${currency} ${formatMoney(remainingLoanBalance)}`,
+          '',
+          'Tap Next Member to continue to the next member.',
+        ].join('\\n'),
+      );
     };
 
 
   const goToNextMember = () => {
-    if (!selectedMemberId) return;
+    if (!selectedMemberId || saving || endingMeeting) return;
     const currentIndex = presentMembers.findIndex((member) => member.id === selectedMemberId);
     const nextMember = currentIndex >= 0 ? presentMembers[currentIndex + 1] : undefined;
     if (!nextMember) {
-      setScreen('list');
       setSelectedMemberId(null);
+      setScreen('totals');
       return;
     }
     void selectMember(nextMember.id);
@@ -988,7 +1007,8 @@ export default function FinancialTransactionsScreen() {
     ? -1
     : presentMembers.findIndex((member) => member.id === selectedMemberId);
 
-  const hasNextMember = currentIndex >= 0 && currentIndex < presentMembers.length - 1;
+  const hasNextMember = currentIndex >= 0;
+  const isLastPresentMember = currentIndex >= 0 && currentIndex === presentMembers.length - 1;
 
   return (
     <SafeAreaView
@@ -1156,9 +1176,51 @@ export default function FinancialTransactionsScreen() {
                 <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.finePayment)}</Text>
               </View>
               <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: '#e5e7eb', marginTop: 6, paddingTop: 12 }]}>
-                <Text style={[styles.infoLabel, { fontWeight: '900', color: '#166534' }]}>Grand Total Today</Text>
+                <Text style={[styles.infoLabel, { fontWeight: '900', color: '#166534' }]}>Total Savings Collected This Meeting</Text>
+                <Text style={[styles.infoValue, { fontSize: 17, color: '#166534' }]}>{currency} {formatMoney(todayCollectionTotals.savings)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Total Loan Repayments This Meeting</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(todayCollectionTotals.repayment)}</Text>
+              </View>
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Current Total Group Savings</Text>
+                <Text style={styles.infoValue}>{currency} {formatMoney(groupSavings)}</Text>
+              </View>
+              <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: '#e5e7eb', marginTop: 6, paddingTop: 12 }]}>
+                <Text style={[styles.infoLabel, { fontWeight: '900', color: '#166534' }]}>Grand Total Collected This Meeting</Text>
                 <Text style={[styles.infoValue, { fontSize: 17, color: '#166534' }]}>{currency} {formatMoney(todayCollectionTotals.grandTotal)}</Text>
               </View>
+            </View>
+
+            <View style={styles.memberSavingsCard}>
+              <Text style={styles.sectionTitle}>Every Transaction This Meeting</Text>
+              {meetingTransactions.length === 0 ? (
+                <Text style={styles.emptyText}>No transactions have been recorded for this meeting.</Text>
+              ) : meetingTransactions.map((transaction, index) => {
+                const transactionMember = members.find((member) => Number(member.id) === Number(transaction.member_id));
+                const transactionLabel = String(transaction.transaction_type || transaction.account_type || 'Transaction')
+                  .replace(/_/g, ' ')
+                  .replace(/\\b\\w/g, (letter: string) => letter.toUpperCase());
+                const transactionAmount = Number(transaction.amount) || 0;
+                return (
+                  <View key={transaction.id ?? `${transaction.member_id}-${transaction.transaction_type}-${index}`} style={styles.memberSavingsRow}>
+                    <View style={styles.memberSavingsIdentity}>
+                      <Text style={styles.memberSavingsName}>{transactionMember?.full_name || 'Group transaction'}</Text>
+                      <Text style={styles.memberSavingsNumber}>
+                        {transactionMember?.member_number ? `${transactionMember.member_number} • ` : ''}{transactionLabel}
+                      </Text>
+                      {transaction.created_at ? <Text style={styles.memberSavingsNumber}>{formatDate(transaction.created_at)}</Text> : null}
+                      {transaction.reason ? <Text style={styles.memberSavingsNumber}>{transaction.reason}</Text> : null}
+                    </View>
+                    <View style={styles.memberSavingsAmounts}>
+                      <Text style={styles.memberSavingsTotal}>
+                        {transactionAmount < 0 ? '−' : ''}{currency} {formatMoney(Math.abs(transactionAmount))}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
             </View>
 
             <TouchableOpacity
@@ -1329,7 +1391,7 @@ export default function FinancialTransactionsScreen() {
               onPress={goToNextMember}
               disabled={!hasNextMember || saving || endingMeeting}
             >
-              <Text style={[styles.nextMemberText, !hasNextMember && styles.disabledOutlineText]}>Next Member &gt;</Text>
+              <Text style={styles.nextMemberText}>{isLastPresentMember ? 'Meeting Summary' : 'Next Member >'}</Text>
             </TouchableOpacity>
           </>
         ) : (
