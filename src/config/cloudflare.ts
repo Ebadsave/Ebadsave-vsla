@@ -18,6 +18,8 @@ export const CLOUDFLARE_ENDPOINTS = {
   pendingRegistrations: '/v1/registrations/pending',
   myPassbook: '/v1/passbook/me',
   syncPassbook: '/v1/passbook/sync',
+  // Full list of ACTIVE members (with or without a PIN) for the Support RAW export.
+  syncRoster: '/v1/supervisor/admin/roster',
   backups: '/v1/backups',
 } as const;
 
