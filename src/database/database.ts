@@ -10105,6 +10105,36 @@ export async function getMemberLoanDueDate(
   return null;
 }
 
+export type MeetingLoanDisbursement = {
+  member_id: number;
+  member_number: string;
+  full_name: string;
+  principal_amount: number;
+  due_date: string;
+  issue_date: string;
+};
+
+/** Loans issued during the selected meeting, for the Loan Disbursement screen. */
+export async function getMeetingLoanDisbursements(
+  groupId: number,
+  meetingId: number,
+): Promise<MeetingLoanDisbursement[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<MeetingLoanDisbursement>(
+    `SELECT lr.member_id, m.member_number, m.full_name,
+            lr.principal_amount, lr.due_date, lr.issue_date
+     FROM loan_records lr
+     JOIN members m ON m.id = lr.member_id
+     JOIN financial_transactions ft ON ft.id = lr.disbursement_transaction_id
+     WHERE lr.group_id = ? AND lr.meeting_id = ?
+       AND lr.status IN ('active', 'frozen', 'paid')
+       AND ft.reversed = 0
+     ORDER BY lr.created_at DESC, lr.id DESC`,
+    groupId,
+    meetingId,
+  );
+}
+
 export async function getMemberLoanBalance(
   groupId: number,
   memberId: number,
