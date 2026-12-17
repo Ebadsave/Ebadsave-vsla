@@ -54,6 +54,7 @@ import HistoricalMigrationScreen from './src/screens/HistoricalMigrationScreen';
 import HistoricalMigrationReviewScreen from './src/screens/HistoricalMigrationReviewScreen';
 import ManualFundEntriesScreen from './src/screens/ManualFundEntriesScreen';
 import ShareOutCalculationScreen from './src/screens/ShareOutCalculationScreen';
+import RotatingFundScreen from './src/screens/RotatingFundScreen';
 import MemberPassbookLoginScreen from './src/screens/MemberPassbookLoginScreen';
 import MemberPassbookScreen from './src/screens/MemberPassbookScreen';
 import RemoteMemberRegistrationScreen from './src/screens/RemoteMemberRegistrationScreen';
@@ -84,6 +85,7 @@ export type RootStackParamList = {
   HistoricalMigrationReview: { groupId: number; executiveMemberId: number };
   ManualFundEntries: { groupId: number; executiveMemberId?: number; meetingId?: number };
   ShareOutCalculation: { groupId: number; executiveMemberId: number };
+  RotatingFund: { groupId: number; executiveMemberId?: number; currency?: string };
   PreAppAuthorization: undefined;
   Home: undefined;
   Constitution: undefined;
@@ -644,6 +646,7 @@ export default function App() {
         <Stack.Screen name="HistoricalMigrationReview" component={HistoricalMigrationReviewScreen} />
         <Stack.Screen name="ManualFundEntries" component={ManualFundEntriesScreen} />
         <Stack.Screen name="ShareOutCalculation" component={ShareOutCalculationScreen} />
+        <Stack.Screen name="RotatingFund" component={RotatingFundScreen} options={{ title: 'Rotating Fund', headerTintColor: '#16a34a' }} />
         <Stack.Screen
           name="PreAppAuthorization"
           component={PreAppAuthorizationScreen}
