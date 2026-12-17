@@ -2092,6 +2092,46 @@ status TEXT NOT NULL DEFAULT 'active',
 
     CREATE INDEX IF NOT EXISTS idx_meeting_audit_cycle
       ON meeting_audit_records(group_id, cycle_number);
+
+    CREATE TABLE IF NOT EXISTS rotating_fund_settings (
+      group_id INTEGER PRIMARY KEY,
+      base_amount REAL NOT NULL CHECK(base_amount > 0),
+      payout_timing TEXT NOT NULL CHECK(payout_timing IN ('same_day','next_meeting')),
+      winners_per_meeting INTEGER NOT NULL DEFAULT 1 CHECK(winners_per_meeting BETWEEN 1 AND 4),
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_pots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      meeting_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      base_pot REAL NOT NULL,
+      topup_total REAL NOT NULL DEFAULT 0,
+      winner_status TEXT NOT NULL DEFAULT 'TAKEN',
+      selected_at TEXT NOT NULL,
+      payout_status TEXT NOT NULL DEFAULT 'PENDING',
+      paid_at TEXT,
+      UNIQUE(meeting_id, member_id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_topups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      pot_id INTEGER NOT NULL,
+      giver_member_id INTEGER NOT NULL,
+      amount REAL NOT NULL CHECK(amount > 0),
+      created_at TEXT NOT NULL,
+      refunded_amount REAL NOT NULL DEFAULT 0,
+      refunded_at TEXT,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (pot_id) REFERENCES rotating_fund_pots(id),
+      FOREIGN KEY (giver_member_id) REFERENCES members(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rotating_pots_group_meeting ON rotating_fund_pots(group_id, meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_rotating_topups_pot ON rotating_fund_topups(pot_id);
   `);
 
   // Additive previous-loan detail migration; existing rows are preserved.
@@ -4080,6 +4120,7 @@ const BACKUP_TABLES = [
   'loan_records', 'loan_repayment_schedule', 'loan_contract_interest_charges', 'loan_guarantors',
   'loan_committee_approvals', 'loan_deductions',
   'loan_emergency_freezes', 'loan_audit_log',
+  'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups',
 ] as const;
 
 export async function createDatabaseBackup(): Promise<string> {
@@ -4130,6 +4171,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     'loan_records', 'loan_repayment_schedule', 'loan_contract_interest_charges',
     'loan_guarantors', 'loan_committee_approvals', 'loan_deductions',
     'loan_emergency_freezes', 'loan_audit_log', 'member_opening_balances',
+    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups',
     'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
@@ -4275,7 +4317,7 @@ export async function restoreGroupDatabaseBackup(
     throw new Error('Backup group identity does not match the requested KYA group. No local data was changed.');
   }
 
-  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log']);
+  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups']);
   for (const table of BACKUP_TABLES) {
     if (!Array.isArray(parsed.tables[table])) {
       if (optionalNewTables.has(table)) parsed.tables[table] = [];
@@ -4334,6 +4376,7 @@ export async function restoreGroupDatabaseBackup(
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
     'manual_fund_entries', 'historical_corrections_log',
+    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups',
   ]);
   const backupMeetingIds = new Set(
     (parsed.tables.group_meetings as Record<string, unknown>[]).map((meeting) => Number(meeting.id)),
@@ -10103,36 +10146,6 @@ export async function getMemberLoanDueDate(
   }
 
   return null;
-}
-
-export type MeetingLoanDisbursement = {
-  member_id: number;
-  member_number: string;
-  full_name: string;
-  principal_amount: number;
-  due_date: string;
-  issue_date: string;
-};
-
-/** Loans issued during the selected meeting, for the Loan Disbursement screen. */
-export async function getMeetingLoanDisbursements(
-  groupId: number,
-  meetingId: number,
-): Promise<MeetingLoanDisbursement[]> {
-  const db = await getDatabase();
-  return db.getAllAsync<MeetingLoanDisbursement>(
-    `SELECT lr.member_id, m.member_number, m.full_name,
-            lr.principal_amount, lr.due_date, lr.issue_date
-     FROM loan_records lr
-     JOIN members m ON m.id = lr.member_id
-     JOIN financial_transactions ft ON ft.id = lr.disbursement_transaction_id
-     WHERE lr.group_id = ? AND lr.meeting_id = ?
-       AND lr.status IN ('active', 'frozen', 'paid')
-       AND ft.reversed = 0
-     ORDER BY lr.created_at DESC, lr.id DESC`,
-    groupId,
-    meetingId,
-  );
 }
 
 export async function getMemberLoanBalance(
