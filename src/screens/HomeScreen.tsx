@@ -18,6 +18,8 @@ import {
   getHomeDashboardSummary,
   getLastConcludedMeeting,
   getMembersByGroupId,
+  getGroupMemberCount,
+  hasValidAppAccessAuthorization,
   getOpenMeeting,
   type FundBreakdown,
   type GroupRecord,
@@ -117,17 +119,41 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       ]);
 
       const activeGroups = allGroups.filter(
-        (item: GroupRecord) => item.status?.toLowerCase() === 'active',
+        (item: GroupRecord) => ['active', 'registered'].includes(item.status?.toLowerCase() ?? ''),
       );
 
       setAvailableGroups(activeGroups);
 
       const storedId = savedGroupId ? Number(savedGroupId) : NaN;
       const requestedId = preferredGroupId ?? storedId;
+      const group = Number.isFinite(requestedId)
+        ? activeGroups.find((item: GroupRecord) => item.id === requestedId) || null
+        : activeGroups[0] || null;
 
-      const group = activeGroups.find(
-        (item: GroupRecord) => item.id === requestedId,
-      ) || activeGroups[0] || null;
+      if (!group) {
+        setActiveGroup(null);
+        if (activeGroups.length > 0) {
+          Alert.alert(
+            'Group Authorization required',
+            'Select your registered group through Group Authorization before opening it.',
+          );
+          navigation.reset({ index: 0, routes: [{ name: 'PreAppAuthorization' }] });
+        }
+        return;
+      }
+
+      const groupMemberCount = await getGroupMemberCount(group.id);
+      if (groupMemberCount > 0 && !(await hasValidAppAccessAuthorization(group.id))) {
+        setActiveGroup(null);
+        setDashboard(emptyDashboard);
+        await AsyncStorage.removeItem(ACTIVE_GROUP_STORAGE_KEY);
+        Alert.alert(
+          'Group Authorization required',
+          'This group is already registered. Open it via Group Authorization.',
+        );
+        navigation.reset({ index: 0, routes: [{ name: 'PreAppAuthorization' }] });
+        return;
+      }
 
       setActiveGroup(group);
       setDashboard(emptyDashboard);
@@ -204,17 +230,19 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [navigation]);
 
   const switchToGroup = async (group: GroupRecord) => {
     try {
       setGroupPickerVisible(false);
-
-      await AsyncStorage.setItem(
-        ACTIVE_GROUP_STORAGE_KEY,
-        String(group.id),
-      );
-
+      if (activeGroup?.id === group.id) return;
+      const memberCount = await getGroupMemberCount(group.id);
+      if (memberCount > 0) {
+        await AsyncStorage.removeItem(ACTIVE_GROUP_STORAGE_KEY);
+        navigation.reset({ index: 0, routes: [{ name: 'PreAppAuthorization' }] });
+        return;
+      }
+      await AsyncStorage.setItem(ACTIVE_GROUP_STORAGE_KEY, String(group.id));
       await loadHome(group.id);
 
     } catch (error) {

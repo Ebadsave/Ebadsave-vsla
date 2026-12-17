@@ -90,8 +90,18 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
     (async () => {
       try {
         const registeredGroups = await getAllGroups();
+        const groupsWithMembers = await Promise.all(
+          registeredGroups
+            .filter((group) => ['active', 'registered'].includes(String(group.status).toLowerCase()))
+            .map(async (group) => ({
+              group,
+              members: await getMembersByGroupId(group.id),
+            })),
+        );
         if (mounted) {
-          setGroups(registeredGroups.filter((group) => group.status === 'active'));
+          setGroups(groupsWithMembers
+            .filter(({ members }) => members.length > 0)
+            .map(({ group }) => group));
         }
       } catch (error) {
         Alert.alert(getAuthText().loadFailed, getErrorMessage(error));

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
 import {
   Alert,
   SafeAreaView,
@@ -15,6 +16,7 @@ import {
   initializeDatabase,
   registerGroup,
   getAllGroups,
+  getGroupMemberCount,
   deleteGroup,
   undoDeleteGroup,
   setGroupOnboardingMode,
@@ -106,9 +108,57 @@ export default function ConstitutionScreen({
 
   const signatureValid = signatureCode.trim().length >= 4;
 
+  const refreshDraftGroups = async () => {
+    const groups = await getAllGroups();
+    const withMembers = await Promise.all(groups.map(async (group) => ({
+      group,
+      memberCount: await getGroupMemberCount(group.id),
+    })));
+    const drafts = withMembers
+      .filter(({ group, memberCount }) =>
+        memberCount === 0 &&
+        ['active', 'draft'].includes(String(group.status).toLowerCase()),
+      )
+      .map(({ group }) => group);
+    return drafts;
+  };
+
   const toggleArticle = (index: number) => {
     setExpandedArticle(expandedArticle === index ? null : index);
   };
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!databaseReady) return;
+      let mounted = true;
+      (async () => {
+        try {
+          const groups = await getAllGroups();
+          const withCounts = await Promise.all(groups.map(async (group) => ({
+            group,
+            memberCount: await getGroupMemberCount(group.id),
+          })));
+          const drafts = withCounts
+            .filter(({ group, memberCount }) => memberCount === 0 &&
+              ['active', 'draft'].includes(String(group.status).toLowerCase()))
+            .map(({ group }) => group);
+          if (!mounted) return;
+          setRegisteredGroups(drafts);
+          if (currentGroupId !== null && !drafts.some((group) => group.id === currentGroupId)) {
+            setCurrentGroupId(null);
+            setGroupNumber(null);
+            setGroupName('');
+            setDistrict('');
+            setCountry('');
+            setIsRegisteringNewGroup(false);
+          }
+        } catch (error) {
+          if (mounted) console.warn('Could not refresh Constitution draft groups', error);
+        }
+      })();
+      return () => { mounted = false; };
+    }, [databaseReady, currentGroupId]),
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -121,19 +171,15 @@ export default function ConstitutionScreen({
 
         setDatabaseReady(true);
 
-        const groups = await getAllGroups();
+        const draftGroups = await refreshDraftGroups();
 
         if (!mounted) return;
+        setRegisteredGroups(draftGroups);
 
-        setRegisteredGroups(groups);
-
-        const activeGroups = groups.filter(
-          (group) => group.status === 'active',
-        );
+        const activeGroups = draftGroups;
 
         if (activeGroups.length > 0) {
-          const currentGroup =
-            activeGroups[activeGroups.length - 1];
+          const currentGroup = activeGroups[activeGroups.length - 1];
 
           setGroupName(currentGroup.group_name);
           setDistrict(currentGroup.district);
@@ -240,8 +286,7 @@ export default function ConstitutionScreen({
       setGroupNumber(group.group_number);
       setCurrentGroupId(group.id);
 
-      const updatedGroups = await getAllGroups();
-      setRegisteredGroups(updatedGroups);
+      setRegisteredGroups(await refreshDraftGroups());
       setIsRegisteringNewGroup(false);
 
       setRegistrationMessage(
@@ -273,8 +318,7 @@ export default function ConstitutionScreen({
             try {
               await deleteGroup(group.id);
 
-              const updatedGroups = await getAllGroups();
-              setRegisteredGroups(updatedGroups);
+              setRegisteredGroups(await refreshDraftGroups());
 
               if (currentGroupId === group.id) {
                 setCurrentGroupId(null);
@@ -304,9 +348,21 @@ export default function ConstitutionScreen({
   const handleUndoDelete = async (group: GroupRecord) => {
     try {
       const restored = await undoDeleteGroup(group.id);
-      const updatedGroups = await getAllGroups();
-
-      setRegisteredGroups(updatedGroups);
+      const restoredMemberCount = await getGroupMemberCount(restored.id);
+      setRegisteredGroups(await refreshDraftGroups());
+      if (restoredMemberCount > 0) {
+        setGroupNumber(null);
+        setCurrentGroupId(null);
+        setGroupName('');
+        setDistrict('');
+        setCountry('');
+        Alert.alert(
+          'Group Authorization required',
+          'This group is already registered. Open it via Group Authorization.',
+          [{ text: 'Continue', onPress: () => navigation.navigate('PreAppAuthorization') }],
+        );
+        return;
+      }
       setGroupNumber(restored.group_number);
       setCurrentGroupId(restored.id);
       setGroupName(restored.group_name);
@@ -325,12 +381,45 @@ export default function ConstitutionScreen({
     }
   };
 
-  const enterGroup = (groupId: number) => {
-    navigation.navigate('Home', { groupId });
+  const enterGroup = async (groupId: number) => {
+    try {
+      const groups = await getAllGroups();
+      const group = groups.find((item) => item.id === groupId);
+      if (!group) {
+        Alert.alert('Group not found', 'This group is no longer available.');
+        return;
+      }
+
+      const memberCount = await getGroupMemberCount(groupId);
+      if (memberCount > 0) {
+        Alert.alert(
+          'Group Authorization required',
+          'This group is already registered. Open it via Group Authorization.',
+          [{ text: 'Continue', onPress: () => navigation.navigate('PreAppAuthorization') }],
+        );
+        return;
+      }
+
+      navigation.navigate('Home', { groupId });
+    } catch (error) {
+      Alert.alert(
+        'Unable to open group',
+        error instanceof Error ? error.message : 'Please try again.',
+      );
+    }
   };
 
-  const selectExistingGroup = (group: GroupRecord) => {
-    if (group.status !== 'active') return;
+  const selectExistingGroup = async (group: GroupRecord) => {
+    if (!['active', 'draft'].includes(String(group.status).toLowerCase())) return;
+    const memberCount = await getGroupMemberCount(group.id);
+    if (memberCount > 0) {
+      Alert.alert(
+        'Group Authorization required',
+        'This group is already registered. Open it via Group Authorization.',
+        [{ text: 'Continue', onPress: () => navigation.navigate('PreAppAuthorization') }],
+      );
+      return;
+    }
 
     setGroupName(group.group_name);
     setDistrict(group.district);
@@ -422,7 +511,7 @@ export default function ConstitutionScreen({
                           groupNumber !== null && (
                             <View style={styles.registeredBox}>
                               <Text style={styles.numberLabel}>
-                                Current Group
+                                Draft Group
                               </Text>
                               <Text style={styles.groupNumber}>
                                 KYA {groupNumber}
@@ -437,7 +526,7 @@ export default function ConstitutionScreen({
                                 }}
                               >
                                 <Text style={styles.enterButtonText}>
-                                  Enter Group
+                                  Continue Draft Setup
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -657,10 +746,12 @@ export default function ConstitutionScreen({
         {registeredGroups.length > 0 && (
           <View style={styles.groupsSection}>
             <Text style={styles.sectionTitle}>
-              Registered Groups
+              Draft Groups (No Members Yet)
             </Text>
 
-            {registeredGroups.map((group) => (
+            {registeredGroups
+              .filter((group) => ['active', 'draft'].includes(String(group.status).toLowerCase()))
+              .map((group) => (
               <View
                 key={group.id}
                 style={[
@@ -675,7 +766,7 @@ export default function ConstitutionScreen({
                 <TouchableOpacity
                   style={styles.groupRowInfo}
                   onPress={() => selectExistingGroup(group)}
-                  disabled={group.status !== 'active'}
+                  disabled={!['active', 'draft'].includes(String(group.status).toLowerCase())}
                 >
                   <Text style={styles.savedGroupNumber}>
                     KYA {group.group_number}
@@ -703,17 +794,6 @@ export default function ConstitutionScreen({
                   >
                     {group.status}
                   </Text>
-
-                  {group.status === 'active' && (
-                    <TouchableOpacity
-                      style={styles.smallActionButton}
-                      onPress={() => enterGroup(group.id)}
-                    >
-                      <Text style={styles.smallActionText}>
-                        Enter
-                      </Text>
-                    </TouchableOpacity>
-                  )}
 
                   {group.status === 'active' && (
                     <TouchableOpacity
