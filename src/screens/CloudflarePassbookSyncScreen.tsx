@@ -63,6 +63,53 @@ const describeFailure = (error: unknown): string => {
   return error instanceof Error ? error.message : 'Upload failed';
 };
 
+type RosterResponse = {
+  ok?: boolean;
+  rosterCount?: number;
+  rejected?: Array<{ memberNumber: string; reason: string }>;
+};
+
+/** Every ACTIVE member as a light record (no transactions, no PIN, no phone), PIN or not. */
+const toRoster = (members: Array<Record<string, unknown>>) => members.map((m) => ({
+  memberNumber: String(m.memberNumber),
+  memberName: String(m.memberName),
+  totalSavingsUgx: Math.max(0, Math.round(Number(m.totalSavingsUgx) || 0)),
+  loanBalanceUgx: Math.max(0, Math.round(Number(m.loanBalanceUgx) || 0)),
+  loanDueDate: typeof m.loanDueDate === 'string' ? m.loanDueDate.slice(0, 10) : null,
+}));
+
+/** Uploads the FULL member list together with the group totals, so the Support RAW export
+ * lists the same members that AGGREGATED counts. A timeout or lost connection is retried once. */
+async function uploadMemberRoster(snapshot: {
+  groupSummary: Record<string, string | number>;
+  members: Array<Record<string, unknown>>;
+}): Promise<RosterResponse> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await cloudflareRequest<RosterResponse>(CLOUDFLARE_ENDPOINTS.syncRoster, {
+        method: 'POST',
+        authenticated: true,
+        timeoutMs: CLOUDFLARE_SYNC_TIMEOUT_MS,
+        body: { groupSummary: snapshot.groupSummary, members: toRoster(snapshot.members) },
+      });
+      if (response.ok !== true) throw new Error('Cloudflare did not confirm the member list.');
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (!isRetryable(error)) break;
+    }
+  }
+  throw lastError;
+}
+
+const describeRosterFailure = (error: unknown): string => {
+  if (error instanceof CloudflareApiError && error.status === 404) {
+    return 'The Cloudflare Worker has not been updated yet. Redeploy the Worker, then synchronise again.';
+  }
+  return describeFailure(error);
+};
+
 const PASSCODE_PROBLEMS: Record<string, string> = {
   invalid_passcode: 'The PIN must contain 6 to 12 digits.',
   not_activated: 'This member has no PIN yet. Set one in Add Members first.',
@@ -216,6 +263,21 @@ export default function CloudflarePassbookSyncScreen() {
       const snapshot = await buildRemotePassbookSyncPayload(selectedGroup.id);
       if (!snapshot.members.length) throw new Error('There are no active members to synchronise.');
 
+      // Upload the FULL list of active members first (including members with no PIN yet), so the
+      // Support RAW export lists everyone AGGREGATED counts. A failure here never stops the passbook upload.
+      setStatus('Uploading the full member list…');
+      let rosterNote = '';
+      try {
+        const roster = await uploadMemberRoster(snapshot);
+        rosterNote = `Full member list uploaded: ${roster.rosterCount ?? snapshot.members.length} active members (including members without a PIN).`;
+        if (roster.rejected?.length) {
+          rosterNote += ` ${roster.rejected.length} not accepted: ${roster.rejected.map((r) => r.memberNumber).join(', ')}.`;
+        }
+      } catch (error) {
+        if (error instanceof CloudflareApiError && (error.status === 401 || error.status === 403)) throw error;
+        rosterNote = `Full member list NOT uploaded: ${describeRosterFailure(error)}`;
+      }
+
       // Members already uploaded earlier (retry mode) keep their tick and are never sent again.
       const results: Record<string, MemberSyncState> = retryOnly ? { ...syncResults } : {};
       const hasPinByNumber = new Map<string, boolean>(
@@ -234,7 +296,7 @@ export default function CloudflarePassbookSyncScreen() {
       setSyncResults({ ...results });
 
       if (queue.length === 0) {
-        const nothing = 'Nothing left to upload. Members without a PIN cannot be uploaded until they have one.';
+        const nothing = `No more passbooks to upload. Members without a PIN get a remote passbook only after they have a PIN.\n\n${rosterNote}`;
         setStatus(nothing);
         Alert.alert('Nothing to upload', nothing);
         return;
@@ -335,8 +397,9 @@ export default function CloudflarePassbookSyncScreen() {
         message += `\n\n${failedNumbers.length} not uploaded:\n${failedNumbers.join(', ')}\n\nTap “Retry not uploaded” to send only these again. Members already ticked are not sent again.`;
       }
       if (noPinCount) {
-        message += `\n\n${noPinCount} member${noPinCount === 1 ? ' has' : 's have'} no PIN and cannot be uploaded until they get one.`;
+        message += `\n\n${noPinCount} member${noPinCount === 1 ? ' has' : 's have'} no PIN and gets no remote passbook until they get one.`;
       }
+      message += `\n\n${rosterNote}`;
       setStatus(message);
       Alert.alert(failedNumbers.length ? 'Synchronisation partly complete' : 'Synchronisation complete', message);
     } catch (error) {
@@ -371,7 +434,7 @@ export default function CloudflarePassbookSyncScreen() {
         <View style={styles.card}>
           <Text style={styles.label}>Step 1 — Cloud accounts for members with a PIN</Text>
           <Text style={styles.help}>
-            Only members who have a PIN can have a cloud account. Enter the member’s own PIN (the same one set in Add Members); it is checked against the PIN stored in this app before the account is created under the member’s existing number. Members without a PIN are not uploaded and see nothing remotely until they have one.
+            Only members who have a PIN can have a cloud account. Enter the member’s own PIN (the same one set in Add Members); it is checked against the PIN stored in this app before the account is created under the member’s existing number. Members without a PIN get no cloud account and see nothing remotely until they have one; only their name, savings and loan balance are included in the group’s member list so the group totals can be checked.
           </Text>
 
           {members.length === 0 ? <Text style={styles.note}>No active members found.</Text> : null}
@@ -422,7 +485,7 @@ export default function CloudflarePassbookSyncScreen() {
               <Text style={styles.small}>
                 {withoutPin.map((member) => member.member_number).join(', ')}
               </Text>
-              <Text style={styles.help}>Not uploaded. Set a PIN in Add Members (Edit), then return here.</Text>
+              <Text style={styles.help}>No remote passbook yet. Set a PIN in Add Members (Edit), then return here.</Text>
             </View>
           ) : null}
         </View>
