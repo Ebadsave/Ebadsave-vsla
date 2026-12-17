@@ -3,7 +3,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AppState,
   AppStateStatus,
+  Alert,
   InteractionManager,
+  Linking,
   Platform,
   Pressable,
   SafeAreaView,
@@ -65,6 +67,8 @@ import SupportAccessLogScreen from './src/screens/SupportAccessLogScreen';
 import SupervisorLoginScreen from './src/screens/SupervisorLoginScreen';
 import SupervisorDashboardScreen from './src/screens/SupervisorDashboardScreen';
 import { DATA_STORAGE_NOTICE } from './src/config/legal';
+
+const SUPPORT_ADMIN_URL = 'https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/support-admin';
 
 export type RootStackParamList = {
   Onboarding: undefined;
@@ -231,10 +235,24 @@ function WelcomeScreen({ navigation }: { navigation: any }) {
         contentContainerStyle={welcomeStyles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        <View style={welcomeStyles.header}>
+        <Pressable
+          style={welcomeStyles.header}
+          delayLongPress={5000}
+          onLongPress={() => {
+            Linking.openURL(SUPPORT_ADMIN_URL).catch(() =>
+              Alert.alert(
+                'Unable to open Support',
+                'Check your internet connection and try again.',
+              ),
+            );
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Ebadsave VSLA logo and app title"
+          accessibilityHint="Restricted App Owner access. Press and hold the Ebadsave title area for five seconds."
+        >
           <Text style={welcomeStyles.title}>Ebadsave VSLA</Text>
           <Text style={welcomeStyles.subtitle}>Save together, grow together</Text>
-        </View>
+        </Pressable>
 
         <Text style={welcomeStyles.heading}>Welcome</Text>
         <Text style={welcomeStyles.instruction}>Choose how you want to continue.</Text>
