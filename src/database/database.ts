@@ -10058,6 +10058,49 @@ export async function getMemberLoanIssueDate(
   return dateOnly(ledger.created_at) ?? ledger.created_at;
 }
 
+/** Returns every non-reversed loan disbursed during the selected meeting. */
+export async function getMeetingLoanDisbursements(
+  groupId: number,
+  meetingId: number,
+): Promise<Array<{
+  member_id: number;
+  member_number: string;
+  full_name: string;
+  principal_amount: number;
+  due_date: string;
+  issue_date: string;
+}>> {
+  const db = await getDatabase();
+  return db.getAllAsync<{
+    member_id: number;
+    member_number: string;
+    full_name: string;
+    principal_amount: number;
+    due_date: string;
+    issue_date: string;
+  }>(
+    `SELECT
+       lr.member_id,
+       m.member_number,
+       m.full_name,
+       lr.principal_amount,
+       lr.due_date,
+       substr(lr.issue_date, 1, 10) AS issue_date
+     FROM loan_records lr
+     INNER JOIN members m
+       ON m.id = lr.member_id AND m.group_id = lr.group_id
+     INNER JOIN financial_transactions ft
+       ON ft.id = lr.disbursement_transaction_id AND ft.group_id = lr.group_id
+     WHERE lr.group_id = ?
+       AND lr.meeting_id = ?
+       AND lr.status <> 'cancelled'
+       AND COALESCE(ft.reversed, 0) = 0
+     ORDER BY lr.issue_date DESC, lr.id DESC`,
+    groupId,
+    meetingId,
+  );
+}
+
 export async function getMemberLoanDueDate(
   groupId: number,
   memberId: number,
