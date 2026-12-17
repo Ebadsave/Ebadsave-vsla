@@ -419,6 +419,12 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
   const cards = [
     {
+      title: 'Rotating Fund',
+      value: 'Spin & Payouts',
+      icon: 'R',
+      action: () => navigateWithGroup('RotatingFund'),
+    },
+    {
       title: 'Total Savings',
       value: shown(dashboard.savings),
       icon: 'S',
