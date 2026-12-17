@@ -6165,6 +6165,17 @@ export async function updateVSLASetupRules(
    MEMBERS
    ============================================================ */
 
+/** Counts every saved member row, including inactive members. This is used
+ * to decide whether a group is still a member-free draft. */
+export async function getGroupMemberCount(groupId: number): Promise<number> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ member_count: number }>(
+    `SELECT COUNT(*) AS member_count FROM members WHERE group_id = ?`,
+    groupId,
+  );
+  return Number(row?.member_count ?? 0);
+}
+
 export async function getMembersByGroupId(
   groupId: number,
 ): Promise<MemberRecord[]> {
@@ -13899,7 +13910,7 @@ export async function createAppAccessSession(
     groupId,
   );
 
-  if (!group || group.status !== 'active') {
+  if (!group || !['active', 'registered'].includes(String(group.status).toLowerCase())) {
     throw new Error('Select a registered active group.');
   }
 
@@ -14026,6 +14037,38 @@ export async function authorizeMemberForAppAccess(
   );
 
   return getAppAccessProgress(sessionId);
+}
+
+/**
+ * Returns true only when this group has a currently open app-access session
+ * authorised by exactly two executives and one ordinary active member.
+ */
+export async function hasValidAppAccessAuthorization(
+  groupId: number,
+): Promise<boolean> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{
+    executive_count: number;
+    ordinary_count: number;
+    total_count: number;
+  }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND a.authorizer_role = 'executive' THEN 1 ELSE 0 END), 0) AS executive_count,
+       COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND a.authorizer_role = 'ordinary' THEN 1 ELSE 0 END), 0) AS ordinary_count,
+       COUNT(m.id) AS total_count
+     FROM app_access_sessions s
+     LEFT JOIN app_access_authorizers a ON a.session_id = s.id
+     LEFT JOIN members m ON m.id = a.member_id AND m.status = 'active'
+     WHERE s.group_id = ? AND s.status = 'open'
+     GROUP BY s.id
+     ORDER BY s.id DESC
+     LIMIT 1`,
+    groupId,
+  );
+
+  return Number(row?.executive_count ?? 0) === 2 &&
+    Number(row?.ordinary_count ?? 0) === 1 &&
+    Number(row?.total_count ?? 0) === 3;
 }
 
 export async function getAppAccessProgress(
