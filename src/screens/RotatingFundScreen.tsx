@@ -64,10 +64,11 @@ export default function RotatingFundScreen({ navigation, route }: Props) {
       ]);
       setSettings(config || null); setCycle(activeCycle || null); setMembers(people); setMeeting(openMeeting);
       if (config) { setBase(String(config.base_amount)); setTiming(config.payout_timing); setWinners(config.winners_per_meeting); setFrequency(config.contribution_frequency); setFineAmount(String(config.fine_amount)); }
+      let enrolled: Participant[] = [];
       if (activeCycle) {
         setBase(String(activeCycle.base_amount)); setTiming(activeCycle.payout_timing); setWinners(activeCycle.winners_per_meeting);
         setFrequency(activeCycle.contribution_frequency); setFineAmount(String(activeCycle.fine_amount));
-        const enrolled = await db.getAllAsync<Participant>(`SELECT rp.member_id,m.full_name,m.member_number,rp.status FROM rotating_fund_participants rp JOIN members m ON m.id=rp.member_id WHERE rp.cycle_id=? ORDER BY m.full_name`, activeCycle.id);
+        enrolled = await db.getAllAsync<Participant>(`SELECT rp.member_id,m.full_name,m.member_number,rp.status FROM rotating_fund_participants rp JOIN members m ON m.id=rp.member_id WHERE rp.cycle_id=? ORDER BY m.full_name`, activeCycle.id);
         setParticipants(enrolled);
       } else {
         setParticipants([]);
