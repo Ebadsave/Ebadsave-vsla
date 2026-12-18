@@ -16,6 +16,12 @@ import { useFocusEffect, useRoute } from '@react-navigation/native';
 import {
   getFinancialAccounts,
   getInsuranceContributionStatus,
+  getInsurancePayoutClearanceAudit,
+  type InsurancePayoutClearanceAuditRecord,
+  type InsuranceReplenishmentStatus,
+  beginInsurancePayoutAttempt,
+  getInsuranceReplenishmentStatus,
+  recordInsuranceReplenishmentPayment,
   getMembersByGroupId,
   getNextOfKin,
   getOpenMeeting,
@@ -70,12 +76,19 @@ export default function InsuranceScreen() {
   const [replacementName, setReplacementName] = useState('');
   const [replacementPhone, setReplacementPhone] = useState('');
   const [savingKin, setSavingKin] = useState(false);
+  const [repaymentTargetMemberId, setRepaymentTargetMemberId] = useState<number | null>(null);
+  const [repaymentAmount, setRepaymentAmount] = useState('');
+  const [repaymentOutstanding, setRepaymentOutstanding] = useState(0);
+  const [repaymentDetails, setRepaymentDetails] = useState<InsuranceReplenishmentStatus[]>([]);
+  const [savingRepayment, setSavingRepayment] = useState(false);
+  const [clearanceAudit, setClearanceAudit] = useState<InsurancePayoutClearanceAuditRecord[]>([]);
 
   const selectedMember = useMemo(
     () => members.find((member) => member.id === selectedMemberId) ?? null,
     [members, selectedMemberId],
   );
   const agreedContribution = Number(rules?.insurance_contribution_amount ?? 0);
+  const replenishmentAmount = Number(rules?.insurance_replenishment_amount ?? 0);
 
   const loadData = useCallback(async () => {
     if (!Number.isInteger(groupId) || groupId <= 0) {
@@ -85,11 +98,12 @@ export default function InsuranceScreen() {
 
     try {
       setLoading(true);
-      const [loadedMembers, loadedRules, openMeeting, accounts] = await Promise.all([
+      const [loadedMembers, loadedRules, openMeeting, accounts, loadedClearanceAudit] = await Promise.all([
         getMembersByGroupId(groupId),
         getVSLASetupRules(groupId),
         getOpenMeeting(groupId),
         getFinancialAccounts(groupId),
+        getInsurancePayoutClearanceAudit(groupId),
       ]);
 
       const contributionStatus =
@@ -118,6 +132,7 @@ export default function InsuranceScreen() {
       setRules(loadedRules);
       setMeeting(openMeeting);
       setMembers(withKin);
+      setClearanceAudit(loadedClearanceAudit);
       setSelectedMemberId((current) =>
         current !== null && withKin.some((member) => member.id === current)
           ? current
@@ -199,6 +214,34 @@ export default function InsuranceScreen() {
     }
   };
 
+  const saveReplenishmentPayment = async () => {
+    if (!meeting || !selectedMember || repaymentTargetMemberId !== selectedMember.id) return;
+    const amount = Number(repaymentAmount.trim());
+    if (!Number.isFinite(amount) || amount <= 0) {
+      Alert.alert('Invalid Repayment', 'Enter an instalment amount greater than zero.');
+      return;
+    }
+    try {
+      setSavingRepayment(true);
+      await recordInsuranceReplenishmentPayment(groupId, selectedMember.id, amount, meeting.id);
+      const rows = await getInsuranceReplenishmentStatus(groupId, selectedMember.id);
+      const outstanding = rows.reduce((sum, row) => sum + Number(row.outstanding_amount || 0), 0);
+      setRepaymentDetails(rows);
+      setRepaymentOutstanding(outstanding);
+      setRepaymentAmount('');
+      Alert.alert(
+        outstanding <= 0.0001 ? 'Insurance Replenishment Cleared' : 'Repayment Recorded',
+        outstanding <= 0.0001
+          ? 'The fixed insurance replenishment amount is fully paid. Retry the insurance payout; the clearance will be retained in the permanent red audit trail if the benefit is disbursed.'
+          : `Payment recorded. Remaining insurance replenishment: ${money(currency, outstanding)}.`,
+      );
+    } catch (error) {
+      Alert.alert('Repayment Failed', error instanceof Error ? error.message : 'Unable to record insurance replenishment.');
+    } finally {
+      setSavingRepayment(false);
+    }
+  };
+
   const startReplaceKin = (slot: BenefitSlot) => {
     if (!selectedMember) return;
     const existing = selectedMember.kin.find((item) => Number(item.slot) === slot);
@@ -255,7 +298,7 @@ export default function InsuranceScreen() {
     }
   };
 
-  const confirmPayout = (slot: BenefitSlot) => {
+  const confirmPayout = async (slot: BenefitSlot) => {
     if (!selectedMember) {
       Alert.alert('Select Member', 'Select the member whose insurance entitlement is being used.');
       return;
@@ -264,14 +307,6 @@ export default function InsuranceScreen() {
       Alert.alert('No Open Meeting', 'Insurance benefits can only be disbursed during an open group meeting.');
       return;
     }
-    if (!selectedMember.contributedThisMeeting) {
-      Alert.alert(
-        'Not Eligible',
-        `${selectedMember.full_name} has not paid the agreed insurance contribution for the current collection cycle. No insurance benefit can be paid to or through this member.`,
-      );
-      return;
-    }
-
     const amount = Number(benefitAmount.trim());
     const reason = benefitReason.trim();
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -309,9 +344,30 @@ export default function InsuranceScreen() {
     }
     const beneficiary = `Slot ${slot} — ${kin.name}`;
 
+    // Beneficiary selection is independent of repayment status. Check only now,
+    // when all payout details are valid and the executive is attempting payout.
+    try {
+      const outstanding = await beginInsurancePayoutAttempt(groupId, selectedMember.id);
+      if (outstanding > 0.0001) {
+        setRepaymentTargetMemberId(selectedMember.id);
+        setRepaymentOutstanding(outstanding);
+        setRepaymentAmount('');
+        const obligations = await getInsuranceReplenishmentStatus(groupId, selectedMember.id);
+        setRepaymentDetails(obligations);
+        Alert.alert(
+          'Insurance Replenishment Outstanding',
+          `${selectedMember.full_name} still owes ${money(currency, outstanding)}. The member must clear this balance before this insurance benefit can be disbursed. They may pay in flexible instalments.`,
+        );
+        return;
+      }
+    } catch (error) {
+      Alert.alert('Eligibility Check Failed', error instanceof Error ? error.message : 'Unable to check insurance replenishment.');
+      return;
+    }
+
     Alert.alert(
       'Confirm Insurance Disbursement',
-      `Member: ${selectedMember.full_name}\nBeneficiary: ${beneficiary}\nAmount: ${money(currency, amount)}\nReason: ${reason}\n\nThe Insurance Fund will be debited. A group-wide notification will be queued, and a new contribution cycle begins after this benefit is disbursed.`,
+      `Member: ${selectedMember.full_name}\nBeneficiary: ${beneficiary}\nAmount: ${money(currency, amount)}\nReason: ${reason}\n\nThe Insurance Fund will be debited. A group-wide notification will be queued, and every active member receives the fixed replenishment obligation, payable from the next meeting.`,
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Disburse', style: 'destructive', onPress: () => void savePayout(slot, amount, reason, beneficiary) },
@@ -360,8 +416,8 @@ export default function InsuranceScreen() {
       Alert.alert('No Open Meeting', 'Start a group meeting before recording the Slot 4 disbursement.');
       return;
     }
-    if (agreedContribution <= 0) {
-      Alert.alert('Insurance Amount Not Set', 'Set the agreed insurance contribution in Setup Rules before a Slot 4 disbursement.');
+    if (replenishmentAmount <= 0) {
+      Alert.alert('Insurance Replenishment Not Set', 'Set the fixed replenishment amount per active member in Setup Rules before a Slot 4 disbursement.');
       return;
     }
     if (!Number.isInteger(Number(params.executiveMemberId)) || Number(params.executiveMemberId) <= 0) {
@@ -395,7 +451,7 @@ export default function InsuranceScreen() {
 Amount: ${money(currency, amount)}
 Reason: ${reason}
 
-This whole-sum transfer will debit this group's Insurance Fund and be announced to all members. It is not tied to a selected member. Individual members who have not paid this meeting's contribution remain ineligible for individual benefits. Members contribute again only after an insurance benefit has been disbursed.`,
+This whole-sum transfer will debit this group's Insurance Fund and be announced to all members. It is not tied to a selected member. Every active member receives the fixed replenishment obligation, payable from the next meeting. Individual benefit eligibility is checked only when an individual payout is attempted.`,
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Disburse to Group', style: 'destructive', onPress: () => void saveGroupPayout(target, amount, reason) },
@@ -464,9 +520,9 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
             <Text style={styles.outlineButtonText}>{locked ? 'Permanently Locked' : kin?.name ? 'Edit Contact' : 'Add Beneficiary'}</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.actionButton, (!meeting || !member.contributedThisMeeting || !kin?.name || locked || savingPayout) && styles.disabledButton]}
+            style={[styles.actionButton, (!meeting || !kin?.name || locked || savingPayout) && styles.disabledButton]}
             onPress={() => confirmPayout(slot)}
-            disabled={!meeting || !member.contributedThisMeeting || !kin?.name || locked || savingPayout}
+            disabled={!meeting || !kin?.name || locked || savingPayout}
           >
             <Text style={styles.buttonText}>{savingPayout ? 'Processing…' : 'Disburse Benefit'}</Text>
           </TouchableOpacity>
@@ -501,14 +557,17 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
         <View style={styles.header}>
           <Text style={styles.title}>Insurance Fund</Text>
-          <Text style={styles.subtitle}>One contribution per member per insurance collection cycle. Contributions reopen only after a benefit is disbursed. Executive group-to-group disbursements are managed below.</Text>
+          <Text style={styles.subtitle}>Regular contributions build the Insurance Fund. Replenishment repayments are flexible and are checked only when an insurance benefit is about to be paid. Executive group-to-group disbursements are managed below.</Text>
         </View>
 
         <View style={styles.balanceCard}>
           <Text style={styles.balanceLabel}>Available Insurance Fund</Text>
           <Text style={styles.balanceValue}>{money(currency, insuranceBalance)}</Text>
           <Text style={styles.smallText}>
-            Agreed contribution: {agreedContribution > 0 ? money(currency, agreedContribution) : 'Not set'} per member, once per insurance collection cycle.
+            Regular contribution: {agreedContribution > 0 ? money(currency, agreedContribution) : 'Not set'} per member, once per insurance collection cycle.
+          </Text>
+          <Text style={styles.smallText}>
+            Fixed replenishment obligation: {replenishmentAmount > 0 ? money(currency, replenishmentAmount) : 'Not set'} per active member after a benefit payout.
           </Text>
           <Text style={styles.smallText}>
             {meeting ? `Open meeting #${meeting.meeting_number} • ${meeting.meeting_date}` : 'No open meeting. Start a meeting before collecting contributions or disbursing benefits.'}
@@ -519,6 +578,12 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
           <View style={styles.noticeCard}>
             <Text style={styles.noticeTitle}>Setup Required</Text>
             <Text style={styles.noticeText}>Open Setup Rules and set the agreed insurance contribution per member. Each member contributes once in a collection cycle; contributions become due again only after a benefit has been disbursed.</Text>
+          </View>
+        ) : null}
+        {replenishmentAmount <= 0 ? (
+          <View style={styles.noticeCard}>
+            <Text style={styles.noticeTitle}>Replenishment Rule Required</Text>
+            <Text style={styles.noticeText}>Open Setup Rules and set the fixed replenishment amount per active member and the repayment period before disbursing insurance benefits.</Text>
           </View>
         ) : null}
 
@@ -536,7 +601,7 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
               <Text style={styles.refreshText}>Refresh</Text>
             </TouchableOpacity>
           </View>
-          <Text style={styles.helpText}>Every active member pays the exact amount set in Setup Rules once per insurance collection cycle. A new contribution becomes due only after an insurance benefit has been disbursed. A member who has not contributed in the current cycle cannot receive an individual benefit.</Text>
+          <Text style={styles.helpText}>Every active member pays the exact amount set in Setup Rules once per insurance collection cycle. A new contribution becomes due only after an insurance benefit has been disbursed. Selecting a beneficiary does not check repayment status. The outstanding replenishment check happens only when the executive attempts the actual payout.</Text>
 
           {loading ? <ActivityIndicator color="#15803d" style={styles.loader} /> : null}
           {!loading && members.length === 0 ? <Text style={styles.emptyText}>No active group members were found.</Text> : null}
@@ -570,6 +635,59 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
               </TouchableOpacity>
             );
           })}
+        </View>
+
+        {repaymentTargetMemberId !== null && selectedMember?.id === repaymentTargetMemberId ? (
+          <View style={styles.card}>
+            <Text style={styles.slotTitle}>Clear Insurance Replenishment — {selectedMember.full_name}</Text>
+            <Text style={styles.muted}>Outstanding balance: {money(currency, repaymentOutstanding)}. Pay any amount in flexible instalments. The insurance benefit remains blocked until the full fixed amount is cleared.</Text>
+            {repaymentDetails.filter((item) => Number(item.outstanding_amount) > 0.0001).map((item) => (
+              <View key={item.obligation_id} style={styles.obligationRow}>
+                <Text style={styles.muted}>Fixed obligation: {money(currency, Number(item.required_amount))} • Paid: {money(currency, Number(item.paid_amount))}</Text>
+                <Text style={[styles.muted, new Date(`${item.due_date}T23:59:59`).getTime() < Date.now() ? styles.auditRed : null]}>Due: {item.due_date} • Balance: {money(currency, Number(item.outstanding_amount))}</Text>
+              </View>
+            ))}
+            <Text style={styles.fieldLabel}>Repayment amount</Text>
+            <TextInput
+              style={styles.input}
+              value={repaymentAmount}
+              onChangeText={setRepaymentAmount}
+              keyboardType="decimal-pad"
+              placeholder="Enter any instalment amount"
+              placeholderTextColor="#94a3b8"
+              editable={!savingRepayment && repaymentOutstanding > 0.0001}
+            />
+            <View style={styles.inlineButtons}>
+              <TouchableOpacity
+                style={[styles.actionButton, (savingRepayment || !meeting || repaymentOutstanding <= 0.0001) && styles.disabledButton]}
+                onPress={() => void saveReplenishmentPayment()}
+                disabled={savingRepayment || !meeting || repaymentOutstanding <= 0.0001}
+              >
+                <Text style={styles.buttonText}>{savingRepayment ? 'Recording…' : 'Record Repayment'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.outlineButton} onPress={() => { setRepaymentTargetMemberId(null); setRepaymentOutstanding(0); setRepaymentDetails([]); setRepaymentAmount(''); }}>
+                <Text style={styles.outlineButtonText}>Close</Text>
+              </TouchableOpacity>
+            </View>
+            {repaymentOutstanding <= 0.0001 ? <Text style={styles.successText}>Fully cleared. Retry the beneficiary payout above to complete disbursement.</Text> : null}
+          </View>
+        ) : null}
+
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>Permanent Insurance Payout Clearance Audit</Text>
+          <Text style={styles.helpText}>Red records show beneficiaries who had an outstanding replenishment balance when payout was attempted, cleared it for that payout, and then received the benefit. These audit entries are permanent.</Text>
+          {clearanceAudit.length === 0 ? (
+            <Text style={styles.emptyText}>No payout clearance audit records yet.</Text>
+          ) : clearanceAudit.map((entry) => (
+            <View key={entry.id} style={styles.auditRow}>
+              <View style={styles.auditDot} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.memberName}>{entry.member_name} ({entry.member_number})</Text>
+                <Text style={styles.muted}>Cleared {money(currency, Number(entry.cleared_amount))} before payout • {new Date(entry.cleared_at).toLocaleString()}</Text>
+                <Text style={styles.auditRed}>OUTSTANDING AT PAYOUT — CLEARED</Text>
+              </View>
+            </View>
+          ))}
         </View>
 
         <View style={styles.card}>
@@ -608,11 +726,11 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
               multiline
               editable={!savingGroupPayout}
             />
-            <Text style={styles.helpText}>Group-to-group disbursements are not tied to an individual member's contribution status. A new insurance contribution cycle starts after a benefit has been disbursed.</Text>
+            <Text style={styles.helpText}>Group-to-group disbursements are not tied to an individual member's eligibility. Every active member receives the fixed replenishment obligation, payable from the next meeting.</Text>
             <TouchableOpacity
-              style={[styles.actionButton, (!meeting || agreedContribution <= 0 || savingGroupPayout || Number(groupBenefitAmount) > insuranceBalance) && styles.disabledButton]}
+              style={[styles.actionButton, (!meeting || replenishmentAmount <= 0 || savingGroupPayout || Number(groupBenefitAmount) > insuranceBalance) && styles.disabledButton]}
               onPress={confirmGroupPayout}
-              disabled={!meeting || agreedContribution <= 0 || savingGroupPayout || Number(groupBenefitAmount) > insuranceBalance}
+              disabled={!meeting || replenishmentAmount <= 0 || savingGroupPayout || Number(groupBenefitAmount) > insuranceBalance}
             >
               <Text style={styles.buttonText}>{savingGroupPayout ? 'Recording Group Disbursement…' : 'Executive: Disburse Slot 4 to Another Group'}</Text>
             </TouchableOpacity>
@@ -666,6 +784,11 @@ const styles = StyleSheet.create({
   slotHeadingRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 },
   slotTitle: { flex: 1, fontSize: 15, lineHeight: 20, fontWeight: '800', color: '#111827' },
   kinName: { marginTop: 8, fontSize: 15, fontWeight: '700', color: '#111827' },
+  obligationRow: { paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: '#e2e8f0' },
+  auditRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#fee2e2' },
+  auditDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: '#dc2626', marginTop: 4 },
+  auditRed: { color: '#b91c1c', fontWeight: '800', fontSize: 11, marginTop: 4 },
+  successText: { color: '#15803d', fontWeight: '700', marginTop: 10 },
   warningText: { marginTop: 8, fontSize: 13, lineHeight: 18, color: '#9a3412' },
   inlineButtons: { flexDirection: 'row', gap: 8, marginTop: 10, alignItems: 'stretch' },
   outlineButton: { minHeight: 42, flex: 1, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#16a34a', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 8, backgroundColor: '#ffffff' },

@@ -143,6 +143,8 @@ nonSavingFine: 0,
 nonLoanRepaymentFine: 0,
 nonInsuranceContribution: 0,
 insuranceContributionAmount: 0,
+insuranceRepaymentPeriodMonths: 1,
+insuranceReplenishmentAmount: 0,
 allowSocialFundForLoans: false,
 allowExternalFundForLoans: false,
 allowFinesForLoans: true,
@@ -267,6 +269,8 @@ const current = await getVSLASetupRules(groupId);
     nonLoanRepaymentFine: current.non_loan_repayment_fine,
     nonInsuranceContribution: current.non_insurance_contribution,
     insuranceContributionAmount: current.insurance_contribution_amount,
+    insuranceRepaymentPeriodMonths: Number(current.insurance_repayment_period_months ?? 1),
+    insuranceReplenishmentAmount: Number(current.insurance_replenishment_amount ?? 0),
     allowSocialFundForLoans: Boolean(current.allow_social_fund_for_loans),
     allowExternalFundForLoans: Boolean(current.allow_external_fund_for_loans),
     allowFinesForLoans: Number(current.allow_fines_for_loans ?? 1) === 1,
@@ -399,6 +403,8 @@ try {
     nonLoanRepaymentFine: Number(rules.nonLoanRepaymentFine),
     nonInsuranceContribution: Number(rules.nonInsuranceContribution),
     insuranceContributionAmount: Number(rules.insuranceContributionAmount),
+    insuranceRepaymentPeriodMonths: Number(rules.insuranceRepaymentPeriodMonths ?? 1),
+    insuranceReplenishmentAmount: Number(rules.insuranceReplenishmentAmount ?? 0),
     allowSocialFundForLoans: Boolean(rules.allowSocialFundForLoans),
     allowExternalFundForLoans: Boolean(rules.allowExternalFundForLoans),
     allowFinesForLoans: Boolean(rules.allowFinesForLoans),
@@ -876,15 +882,40 @@ Setup Rules
 
     <Text style={styles.label}>Insurance Contribution per Member per Meeting</Text>
     <Text style={styles.description}>
-      The agreed fixed insurance amount each active member must pay at every meeting. A member who has not paid this meeting’s amount cannot receive an insurance benefit. Set an amount greater than zero before collecting insurance.
+      The regular insurance contribution collected during the group's meetings.
     </Text>
     <TextInput
       style={styles.input}
       value={String(rules.insuranceContributionAmount ?? 0)}
       onChangeText={(value) => updateRule('insuranceContributionAmount', Number(value) || 0)}
       keyboardType="decimal-pad"
-      placeholder="Enter agreed insurance amount"
+      placeholder="Enter regular insurance contribution"
     />
+    <Text style={styles.label}>Fixed Replenishment Amount per Active Member</Text>
+    <Text style={styles.description}>
+      When the Insurance Fund is used for a benefit, every active member receives this fixed replenishment obligation. Members may repay it in flexible instalments; the full amount must be cleared before that member can receive a later insurance benefit.
+    </Text>
+    <TextInput
+      style={styles.input}
+      value={String(rules.insuranceReplenishmentAmount ?? 0)}
+      onChangeText={(value) => updateRule('insuranceReplenishmentAmount', Number(value) || 0)}
+      keyboardType="decimal-pad"
+      placeholder="Enter fixed replenishment amount"
+    />
+    <Text style={styles.label}>Insurance Replenishment Repayment Period</Text>
+    <Text style={styles.description}>Choose how long members have to complete their flexible repayments after an insurance benefit is paid.</Text>
+    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+      {[1, 2, 3, 4, 6].map((months) => (
+        <TouchableOpacity
+          key={months}
+          onPress={() => updateRule('insuranceRepaymentPeriodMonths', months)}
+          disabled={saving}
+          style={{ paddingVertical: 10, paddingHorizontal: 15, borderRadius: 8, borderWidth: 1, borderColor: Number(rules.insuranceRepaymentPeriodMonths ?? 1) === months ? '#16a34a' : '#cbd5e1', backgroundColor: Number(rules.insuranceRepaymentPeriodMonths ?? 1) === months ? '#dcfce7' : '#fff' }}
+        >
+          <Text style={{ color: '#166534', fontWeight: '700' }}>{months} {months === 1 ? 'month' : 'months'}</Text>
+        </TouchableOpacity>
+      ))}
+    </View>
 
     <Text style={styles.label}>Non-Insurance Contribution Fine</Text>
     <TextInput

@@ -615,6 +615,14 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
           <TouchableOpacity
             style={styles.actionButton}
+            onPress={() => navigateWithGroup('SavingsLoansOverview')}
+          >
+            <Text style={styles.actionButtonText}>Savings & Loans</Text>
+            <Text style={styles.buttonSubtext}>Member savings, loan history, rotating fund and insurance</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.actionButton}
             onPress={openLoanDisbursement}
           >
             <Text style={styles.actionButtonText}>
