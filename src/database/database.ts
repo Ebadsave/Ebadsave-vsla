@@ -84,6 +84,8 @@ export type VSLASetupRuleRecord = {
   maximum_loan_repayment_period: number;
   social_fund_contribution: number;
   insurance_contribution_amount: number;
+  insurance_repayment_period_months: number;
+  insurance_replenishment_amount: number;
   absence_fine: number;
   late_fine: number;
   non_saving_fine: number;
@@ -287,6 +289,8 @@ export type VSLASetupRuleUpdates = {
   maximumLoanRepaymentPeriod?: number;
   socialFundContribution?: number;
   insuranceContributionAmount?: number;
+  insuranceRepaymentPeriodMonths?: number;
+  insuranceReplenishmentAmount?: number;
   absenceFine?: number;
   lateFine?: number;
   nonSavingFine?: number;
@@ -1306,6 +1310,8 @@ status TEXT NOT NULL DEFAULT 'active',
       maximum_loan_repayment_period INTEGER NOT NULL DEFAULT 12,
       social_fund_contribution REAL NOT NULL DEFAULT 0,
       insurance_contribution_amount REAL NOT NULL DEFAULT 0,
+      insurance_repayment_period_months INTEGER NOT NULL DEFAULT 1,
+      insurance_replenishment_amount REAL NOT NULL DEFAULT 0,
       absence_fine REAL NOT NULL DEFAULT 0,
       late_fine REAL NOT NULL DEFAULT 0,
       non_saving_fine REAL NOT NULL DEFAULT 0,
@@ -1348,6 +1354,63 @@ status TEXT NOT NULL DEFAULT 'active',
       FOREIGN KEY (group_id) REFERENCES groups(id)
     );
 
+    CREATE TABLE IF NOT EXISTS insurance_replenishment_obligations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      payout_transaction_id INTEGER NOT NULL,
+      payout_meeting_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      required_amount REAL NOT NULL,
+      due_date TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (payout_transaction_id) REFERENCES financial_transactions(id),
+      FOREIGN KEY (payout_meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS insurance_replenishment_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      obligation_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      meeting_id INTEGER NOT NULL,
+      transaction_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      paid_at TEXT NOT NULL,
+      FOREIGN KEY (obligation_id) REFERENCES insurance_replenishment_obligations(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id),
+      FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (transaction_id) REFERENCES financial_transactions(id)
+    );
+    CREATE TABLE IF NOT EXISTS insurance_payout_clearance_pending (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      attempted_at TEXT NOT NULL,
+      outstanding_at_attempt REAL NOT NULL,
+      UNIQUE(group_id, member_id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS insurance_payout_clearance_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      payout_transaction_id INTEGER NOT NULL,
+      cleared_amount REAL NOT NULL,
+      cleared_at TEXT NOT NULL,
+      audit_color TEXT NOT NULL DEFAULT 'red',
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id),
+      FOREIGN KEY (payout_transaction_id) REFERENCES financial_transactions(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_insurance_replenishment_group_member
+      ON insurance_replenishment_obligations(group_id, member_id);
+    CREATE INDEX IF NOT EXISTS idx_insurance_replenishment_payment_obligation
+      ON insurance_replenishment_payments(obligation_id);
+    CREATE INDEX IF NOT EXISTS idx_insurance_clearance_audit_group
+      ON insurance_payout_clearance_audit(group_id, member_id);
     CREATE TABLE IF NOT EXISTS member_credentials (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       member_id INTEGER NOT NULL UNIQUE,
@@ -2252,12 +2315,32 @@ status TEXT NOT NULL DEFAULT 'active',
     CREATE TRIGGER IF NOT EXISTS rotating_fund_participant_identity_locked
       BEFORE UPDATE OF cycle_id, group_id, member_id, joined_at ON rotating_fund_participants
       BEGIN SELECT RAISE(ABORT, 'Rotating-fund enrolment identity is permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_obligation_no_update
+      BEFORE UPDATE ON insurance_replenishment_obligations
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment obligations are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_obligation_no_delete
+      BEFORE DELETE ON insurance_replenishment_obligations
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment obligations are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_payment_no_update
+      BEFORE UPDATE ON insurance_replenishment_payments
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment payment audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_payment_no_delete
+      BEFORE DELETE ON insurance_replenishment_payments
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment payment audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_payout_clearance_audit_no_update
+      BEFORE UPDATE ON insurance_payout_clearance_audit
+      BEGIN SELECT RAISE(ABORT, 'Insurance payout clearance audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_payout_clearance_audit_no_delete
+      BEFORE DELETE ON insurance_payout_clearance_audit
+      BEGIN SELECT RAISE(ABORT, 'Insurance payout clearance audit records are permanent.'); END;
   `);
 
   // Additive previous-loan detail migration; existing rows are preserved.
   // Supervisor setup (who, phone, access level, Allow/Block, SMS switches) lives in the Setup Rules row
   // so every backup and restore carries it to a new phone automatically.
   await addColumnIfMissing(db, 'vsla_setup_rules', 'supervisor_config', 'TEXT');
+  await addColumnIfMissing(db, 'vsla_setup_rules', 'insurance_repayment_period_months', 'INTEGER NOT NULL DEFAULT 1');
+  await addColumnIfMissing(db, 'vsla_setup_rules', 'insurance_replenishment_amount', 'REAL NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_plus_interest', 'REAL');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_due_date', 'TEXT');
@@ -4254,7 +4337,9 @@ const BACKUP_TABLES = [
   'member_auth_attempts', 'member_transaction_signatures', 'app_access_sessions',
   'app_access_authorizers', 'meeting_attendance', 'meeting_closures',
   'financial_accounts', 'financial_collections', 'financial_collection_items',
-  'financial_transactions', 'historical_transaction_imports', 'historical_extra_entries', 'historical_member_loan_balances', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'financial_transaction_reversals', 'receipts',
+  'financial_transactions', 'insurance_replenishment_obligations', 'insurance_replenishment_payments',
+  'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
+  'historical_transaction_imports', 'historical_extra_entries', 'historical_member_loan_balances', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'financial_transaction_reversals', 'receipts',
   'notification_queue', 'notification_delivery', 'meeting_audit_records',
   'sync_queue', 'member_passbook_records', 'member_statement_records',
   'loan_interest_charges', 'meeting_loan_interest_charges', 'loan_policy_settings', 'loan_committee_members', 'loan_applications',
@@ -4304,6 +4389,8 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     'group_registration_attempts', 'group_rules', 'vsla_setup_rules',
     'group_meetings', 'financial_accounts', 'financial_collections',
     'financial_collection_items', 'financial_transactions',
+    'insurance_replenishment_obligations', 'insurance_replenishment_payments',
+    'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
     'financial_transaction_reversals', 'receipts', 'notification_queue',
     'notification_delivery', 'meeting_audit_records', 'sync_queue',
     'member_passbook_records', 'member_statement_records',
@@ -4458,7 +4545,7 @@ export async function restoreGroupDatabaseBackup(
     throw new Error('Backup group identity does not match the requested KYA group. No local data was changed.');
   }
 
-  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines']);
+  const optionalNewTables = new Set(['insurance_replenishment_obligations', 'insurance_replenishment_payments', 'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines']);
   for (const table of BACKUP_TABLES) {
     if (!Array.isArray(parsed.tables[table])) {
       if (optionalNewTables.has(table)) parsed.tables[table] = [];
@@ -4506,7 +4593,9 @@ export async function restoreGroupDatabaseBackup(
   const groupOwnedTables = new Set([
     'group_registration_attempts', 'group_rules', 'vsla_setup_rules', 'group_meetings',
     'financial_accounts', 'financial_collections', 'financial_collection_items',
-    'financial_transactions', 'financial_transaction_reversals', 'receipts',
+    'financial_transactions', 'insurance_replenishment_obligations', 'insurance_replenishment_payments',
+    'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
+    'financial_transaction_reversals', 'receipts',
     'notification_queue', 'notification_delivery', 'meeting_audit_records', 'sync_queue',
     'member_passbook_records', 'member_statement_records', 'loan_interest_charges',
     'meeting_loan_interest_charges', 'loan_policy_settings', 'loan_committee_members',
@@ -5995,6 +6084,20 @@ export async function updateVSLASetupRules(
       ? Number(data.insuranceContributionAmount)
       : Number(current.insurance_contribution_amount ?? 0);
 
+  const insuranceReplenishmentAmount = data.insuranceReplenishmentAmount !== undefined
+    ? Number(data.insuranceReplenishmentAmount)
+    : Number(current.insurance_replenishment_amount ?? 0);
+  if (!Number.isFinite(insuranceReplenishmentAmount) || insuranceReplenishmentAmount < 0) {
+    throw new Error('Insurance replenishment amount cannot be negative.');
+  }
+
+  const insuranceRepaymentPeriodMonths = data.insuranceRepaymentPeriodMonths !== undefined
+    ? Number(data.insuranceRepaymentPeriodMonths)
+    : Number(current.insurance_repayment_period_months ?? 1);
+  if (![1, 2, 3, 4, 6].includes(insuranceRepaymentPeriodMonths)) {
+    throw new Error('Insurance repayment period must be 1, 2, 3, 4, or 6 months.');
+  }
+
   const absenceFine =
     data.absenceFine ??
     current.absence_fine;
@@ -6284,6 +6387,8 @@ export async function updateVSLASetupRules(
        maximum_loan_repayment_period = ?,
        social_fund_contribution = ?,
        insurance_contribution_amount = ?,
+       insurance_repayment_period_months = ?,
+       insurance_replenishment_amount = ?,
        absence_fine = ?,
        late_fine = ?,
        non_insurance_contribution = ?,
@@ -6314,6 +6419,8 @@ export async function updateVSLASetupRules(
     maximumLoanRepaymentPeriod,
     socialFundContribution,
     insuranceContributionAmount,
+    insuranceRepaymentPeriodMonths,
+    insuranceReplenishmentAmount,
     absenceFine,
     lateFine,
     nonInsuranceContribution,
@@ -10904,18 +11011,195 @@ async function assertMemberInsuranceEligible(
     throw new Error('This member must have both required next-of-kin contacts (Slots 1 and 2, each with a name and phone number) completed before any insurance benefit can be disbursed.');
   }
 
-  const requiredAmount = await getAgreedInsuranceContribution(db, groupId);
-  const contribution = await db.getFirstAsync<{ total: number }>(
-    `SELECT COALESCE(SUM(amount), 0) AS total
-     FROM financial_transactions
-     WHERE group_id = ? AND member_id = ? AND meeting_id = ?
-       AND account_type = 'insurance_fund'
-       AND transaction_type = 'insurance_contribution'
-       AND reversed = 0`,
-    groupId, memberId, meetingId,
+  const outstanding = await getInsuranceReplenishmentBalance(groupId, memberId, db);
+  if (outstanding > 0.0001) {
+    throw new Error(`This member still owes ${outstanding.toLocaleString()} in insurance replenishment. The outstanding amount must be fully cleared at the time of payout before the benefit can be disbursed.`);
+  }
+}
+
+async function getInsuranceReplenishmentBalance(
+  groupId: number,
+  memberId: number,
+  dbOverride?: SQLite.SQLiteDatabase,
+): Promise<number> {
+  const db = dbOverride ?? await getDatabase();
+  const row = await db.getFirstAsync<{ outstanding: number }>(
+    `SELECT COALESCE(SUM(o.required_amount - COALESCE(p.paid_amount, 0)), 0) AS outstanding
+     FROM insurance_replenishment_obligations o
+     LEFT JOIN (
+       SELECT p.obligation_id, SUM(p.amount) AS paid_amount
+       FROM insurance_replenishment_payments p
+       INNER JOIN financial_transactions ft ON ft.id = p.transaction_id
+       WHERE ft.reversed = 0
+       GROUP BY p.obligation_id
+     ) p ON p.obligation_id = o.id
+     INNER JOIN financial_transactions payout_tx ON payout_tx.id = o.payout_transaction_id AND payout_tx.reversed = 0
+     WHERE o.group_id = ? AND o.member_id = ?`,
+    groupId, memberId,
   );
-  if (Number(contribution?.total ?? 0) + 0.0001 < requiredAmount) {
-    throw new Error('This member has not paid the agreed insurance contribution for the current meeting and is not eligible to receive an insurance benefit.');
+  return Math.max(0, Number(row?.outstanding ?? 0));
+}
+
+export async function beginInsurancePayoutAttempt(groupId: number, memberId: number): Promise<number> {
+  const db = await getDatabase();
+  const outstanding = await getInsuranceReplenishmentBalance(groupId, memberId, db);
+  if (outstanding <= 0.0001) return 0;
+  await db.runAsync(
+    `INSERT INTO insurance_payout_clearance_pending (group_id, member_id, attempted_at, outstanding_at_attempt)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(group_id, member_id) DO UPDATE SET outstanding_at_attempt = MAX(insurance_payout_clearance_pending.outstanding_at_attempt, excluded.outstanding_at_attempt)`,
+    groupId, memberId, now(), outstanding,
+  );
+  return outstanding;
+}
+
+export type InsuranceReplenishmentStatus = {
+  required_amount: number;
+  paid_amount: number;
+  outstanding_amount: number;
+  due_date: string;
+  payout_date: string;
+  payout_meeting_id: number;
+  obligation_id: number;
+};
+
+export async function getInsuranceReplenishmentStatus(
+  groupId: number,
+  memberId: number,
+): Promise<InsuranceReplenishmentStatus[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<InsuranceReplenishmentStatus>(
+    `SELECT o.id AS obligation_id, o.required_amount,
+       COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0) AS paid_amount,
+       MAX(0, o.required_amount - COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0)) AS outstanding_amount,
+       o.due_date, o.created_at AS payout_date, o.payout_meeting_id
+     FROM insurance_replenishment_obligations o
+     INNER JOIN financial_transactions payout_tx ON payout_tx.id = o.payout_transaction_id AND payout_tx.reversed = 0
+     WHERE o.group_id = ? AND o.member_id = ?
+     ORDER BY o.id ASC`,
+    groupId, memberId,
+  );
+}
+
+export type InsurancePayoutClearanceAuditRecord = {
+  id: number;
+  member_id: number;
+  member_name: string;
+  member_number: string;
+  payout_transaction_id: number;
+  cleared_amount: number;
+  cleared_at: string;
+  audit_color: 'red';
+};
+
+export async function getInsurancePayoutClearanceAudit(
+  groupId: number,
+): Promise<InsurancePayoutClearanceAuditRecord[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<InsurancePayoutClearanceAuditRecord>(
+    `SELECT a.id, a.member_id, m.full_name AS member_name, m.member_number,
+       a.payout_transaction_id, a.cleared_amount, a.cleared_at, a.audit_color
+     FROM insurance_payout_clearance_audit a
+     INNER JOIN members m ON m.id = a.member_id
+     WHERE a.group_id = ?
+     ORDER BY a.id DESC`, groupId,
+  );
+}
+
+export async function recordInsuranceReplenishmentPayment(
+  groupId: number,
+  memberId: number,
+  amount: number,
+  meetingId: number,
+): Promise<number> {
+  const db = await getDatabase();
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error('Enter a repayment amount greater than zero.');
+  await requireOpenInsuranceMeeting(db, groupId, meetingId);
+  const member = await db.getFirstAsync<{ status: string; group_id: number }>(
+    'SELECT status, group_id FROM members WHERE id = ? LIMIT 1', memberId,
+  );
+  if (!member || Number(member.group_id) !== groupId || String(member.status).toLowerCase() !== 'active') {
+    throw new Error('Only active members of this group can repay insurance replenishment.');
+  }
+  const obligations = await db.getAllAsync<{ id: number; required_amount: number; paid_amount: number; payout_meeting_id: number }>(
+    `SELECT o.id, o.required_amount,
+       COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0) AS paid_amount,
+       o.payout_meeting_id
+     FROM insurance_replenishment_obligations o
+     INNER JOIN financial_transactions payout_tx ON payout_tx.id = o.payout_transaction_id AND payout_tx.reversed = 0
+     WHERE o.group_id = ? AND o.member_id = ? AND o.payout_meeting_id < ?
+       AND o.required_amount > COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0)
+     ORDER BY o.id ASC`, groupId, memberId, meetingId,
+  );
+  if (!obligations.length) throw new Error('This member has no outstanding insurance replenishment balance.');
+  let outstanding = obligations.reduce((sum, item) => sum + Number(item.required_amount) - Number(item.paid_amount), 0);
+  if (amount > outstanding + 0.0001) throw new Error(`Repayment cannot exceed the outstanding balance of ${outstanding.toLocaleString()}.`);
+  if (!obligations.some((item) => Number(meetingId) > Number(item.payout_meeting_id))) {
+    throw new Error('Insurance replenishment starts at the next meeting after the benefit payout.');
+  }
+
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    const transactionId = await recordFinancialIncome(
+      groupId, 'insurance_fund', amount, 'Insurance replenishment repayment', memberId, meetingId, 'insurance_replenishment',
+    );
+    let remaining = amount;
+    for (const obligation of obligations) {
+      if (remaining <= 0.0001) break;
+      const due = Number(obligation.required_amount) - Number(obligation.paid_amount);
+      const allocated = Math.min(due, remaining);
+      if (allocated <= 0) continue;
+      await db.runAsync(
+        `INSERT INTO insurance_replenishment_payments
+          (obligation_id, group_id, member_id, meeting_id, transaction_id, amount, paid_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        obligation.id, groupId, memberId, meetingId, transactionId, allocated, now(),
+      );
+      remaining -= allocated;
+    }
+    await db.execAsync('COMMIT;');
+    return transactionId;
+  } catch (error) {
+    await db.execAsync('ROLLBACK;').catch(() => undefined);
+    throw error;
+  }
+}
+
+async function createInsuranceReplenishmentObligations(
+  db: SQLite.SQLiteDatabase,
+  groupId: number,
+  payoutTransactionId: number,
+  meetingId: number,
+): Promise<void> {
+  const setup = await db.getFirstAsync<{ insurance_replenishment_amount: number; insurance_repayment_period_months: number }>(
+    'SELECT insurance_replenishment_amount, insurance_repayment_period_months FROM vsla_setup_rules WHERE group_id = ? LIMIT 1', groupId,
+  );
+  const fixedAmount = Number(setup?.insurance_replenishment_amount ?? 0);
+  if (!Number.isFinite(fixedAmount) || fixedAmount <= 0) {
+    throw new Error('Set the fixed insurance replenishment amount per active member in Setup Rules before disbursing an insurance benefit.');
+  }
+  const periodMonths = [1, 2, 3, 4, 6].includes(Number(setup?.insurance_repayment_period_months))
+    ? Number(setup?.insurance_repayment_period_months) : 1;
+  const payoutMeeting = await db.getFirstAsync<{ meeting_date: string }>(
+    'SELECT meeting_date FROM group_meetings WHERE id = ? LIMIT 1', meetingId,
+  );
+  const due = new Date(`${payoutMeeting?.meeting_date ?? new Date().toISOString().slice(0, 10)}T12:00:00`);
+  const originalDay = due.getDate();
+  due.setDate(1);
+  due.setMonth(due.getMonth() + periodMonths);
+  const lastDayOfTargetMonth = new Date(due.getFullYear(), due.getMonth() + 1, 0).getDate();
+  due.setDate(Math.min(originalDay, lastDayOfTargetMonth));
+  const dueDate = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+  const activeMembers = await db.getAllAsync<{ id: number }>(
+    `SELECT id FROM members WHERE group_id = ? AND LOWER(status) = 'active' ORDER BY id ASC`, groupId,
+  );
+  for (const member of activeMembers) {
+    await db.runAsync(
+      `INSERT INTO insurance_replenishment_obligations
+        (group_id, payout_transaction_id, payout_meeting_id, member_id, required_amount, due_date, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      groupId, payoutTransactionId, meetingId, member.id, fixedAmount, dueDate, now(),
+    );
   }
 }
 
@@ -11025,6 +11309,23 @@ async function recordInsurancePayout(
       meetingId,
       'insurance_benefit',
     );
+    const pendingClearance = await db.getFirstAsync<{ id: number; outstanding_at_attempt: number }>(
+      'SELECT id, outstanding_at_attempt FROM insurance_payout_clearance_pending WHERE group_id = ? AND member_id = ? LIMIT 1',
+      groupId, memberId,
+    );
+    if (pendingClearance) {
+      await db.runAsync(
+        `INSERT INTO insurance_payout_clearance_audit
+          (group_id, member_id, payout_transaction_id, cleared_amount, cleared_at, audit_color)
+         VALUES (?, ?, ?, ?, ?, 'red')`,
+        groupId, memberId, transactionId, Number(pendingClearance.outstanding_at_attempt), now(),
+      );
+    }
+    // A different member may have been attempted earlier. Only the current
+    // beneficiary's successful clearance is audited; other pending attempts
+    // are discarded when this payout completes.
+    await db.runAsync('DELETE FROM insurance_payout_clearance_pending WHERE group_id = ?', groupId);
+    await createInsuranceReplenishmentObligations(db, groupId, transactionId, Number(meetingId));
 
     if (kinSlot !== undefined) {
       await db.runAsync(
@@ -11047,7 +11348,7 @@ async function recordInsurancePayout(
     }
 
     const currency = normalizeText(group?.currency ?? '') || 'UGX';
-    const message = `Executive insurance disbursement for ${member?.full_name ?? 'a group member'}; beneficiary: ${beneficiaryLabel}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}. A new insurance contribution is due from each member at the next meeting.`;
+    const message = `Executive insurance disbursement for ${member?.full_name ?? 'a group member'}; beneficiary: ${beneficiaryLabel}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}. Every active member now has a fixed insurance replenishment obligation due within the setup-defined repayment period.`;
     // member_id = NULL marks this as a group-wide notification in the existing queue.
     await queueNotification(
       groupId,
@@ -11105,7 +11406,12 @@ export async function recordInsuranceGroupBenefit(
   if (!cleanReason) throw new Error('A reason is required for every insurance group disbursement.');
 
   await requireOpenInsuranceMeeting(db, groupId, meetingId);
-  await getAgreedInsuranceContribution(db, groupId);
+  const replenishmentRule = await db.getFirstAsync<{ insurance_replenishment_amount: number }>(
+    'SELECT insurance_replenishment_amount FROM vsla_setup_rules WHERE group_id = ? LIMIT 1', groupId,
+  );
+  if (Number(replenishmentRule?.insurance_replenishment_amount ?? 0) <= 0) {
+    throw new Error('Set the fixed insurance replenishment amount per active member in Setup Rules before a Slot 4 disbursement.');
+  }
 
   const group = await db.getFirstAsync<{ group_name: string; currency: string }>(
     `SELECT group_name, currency FROM groups WHERE id = ? LIMIT 1`,
@@ -11160,8 +11466,12 @@ export async function recordInsuranceGroupBenefit(
       meetingId,
       'insurance_benefit',
     );
+    await createInsuranceReplenishmentObligations(db, groupId, transactionId, Number(meetingId));
+    // A different beneficiary was paid. Pending checks for other members are
+    // discarded; their repayment balances remain untouched.
+    await db.runAsync('DELETE FROM insurance_payout_clearance_pending WHERE group_id = ?', groupId);
 
-    const message = `Executive Slot 4 insurance disbursement from ${group.group_name} to ${targetGroup}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}; authorized by: ${executive.full_name}. This is a whole-sum group-to-group benefit and is not an individual member payout. Every member must contribute the agreed insurance amount again at the next meeting. Individual members who have not contributed for the current meeting remain ineligible for individual insurance benefits.`;
+    const message = `Executive Slot 4 insurance disbursement from ${group.group_name} to ${targetGroup}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}; authorized by: ${executive.full_name}. This is a whole-sum group-to-group benefit and is not an individual member payout. Every active member receives the fixed replenishment obligation, payable from the next meeting. Individual benefit eligibility is checked only at payout.`;
     await queueNotification(
       groupId,
       null,
@@ -15360,4 +15670,84 @@ export async function closeHistoricalMigration(input: {
 /** Shared SQLite handle for small service modules (e.g. SMS history). */
 export async function getAppDatabase(): Promise<SQLite.SQLiteDatabase> {
   return getDatabase();
+}
+
+/** Read-only financial overview used by the Savings & Loans dashboard. */
+export async function getSavingsLoansOverview(groupId: number) {
+  const db = await getDatabase();
+  const members = await db.getAllAsync<any>(
+    `SELECT id, member_number, full_name, status FROM members
+     WHERE group_id = ? AND LOWER(COALESCE(status, 'active')) = 'active'
+     ORDER BY full_name COLLATE NOCASE`, groupId,
+  );
+  const savings = await db.getAllAsync<any>(
+    `SELECT t.id, t.member_id, t.amount, t.reason, t.created_at, t.meeting_id
+     FROM financial_transactions t
+     WHERE t.group_id = ? AND t.account_type = 'savings' AND t.transaction_type = 'savings_contribution'
+       AND t.reversed = 0 AND t.member_id IS NOT NULL
+     ORDER BY t.created_at DESC, t.id DESC`, groupId,
+  );
+  const loans = await db.getAllAsync<any>(
+    `SELECT lr.id, lr.member_id, lr.principal_amount, lr.total_interest, lr.total_due,
+            lr.issue_date, lr.due_date, lr.status, lr.reason,
+            COALESCE((SELECT SUM(s.principal_due + s.interest_due - s.principal_paid - s.interest_paid)
+              FROM loan_repayment_schedule s WHERE s.loan_id = lr.id AND s.is_voided = 0),
+              CASE WHEN lr.status = 'paid' THEN 0 ELSE lr.total_due END) AS outstanding,
+            COALESCE((SELECT SUM(s.principal_paid + s.interest_paid)
+              FROM loan_repayment_schedule s WHERE s.loan_id = lr.id AND s.is_voided = 0), 0) AS repaid
+     FROM loan_records lr WHERE lr.group_id = ? AND lr.status != 'cancelled'
+     ORDER BY lr.issue_date DESC, lr.id DESC`, groupId,
+  );
+  const loanTransactions = await db.getAllAsync<any>(
+    `SELECT id, member_id, amount, reason, transaction_type, created_at
+     FROM financial_transactions WHERE group_id = ? AND reversed = 0
+       AND transaction_type IN ('loan_issued','loan_repayment')
+     ORDER BY created_at DESC, id DESC`, groupId,
+  );
+  const loanInterest = await db.getAllAsync<any>(
+    `SELECT member_id, interest_amount AS amount, created_at AS charged_at, 'Monthly interest' AS source
+       FROM loan_interest_charges WHERE group_id = ?
+     UNION ALL
+     SELECT member_id, interest_amount AS amount, charge_date AS charged_at, 'Meeting interest' AS source
+       FROM meeting_loan_interest_charges WHERE group_id = ?
+     UNION ALL
+     SELECT member_id, interest_amount AS amount, charge_date AS charged_at, 'Loan contract interest' AS source
+       FROM loan_contract_interest_charges WHERE group_id = ?
+     ORDER BY charged_at DESC`, groupId, groupId, groupId,
+  );
+  const insurance = await db.getAllAsync<any>(
+    `SELECT id, member_id, amount, reason, transaction_type, created_at
+     FROM financial_transactions WHERE group_id = ? AND account_type = 'insurance_fund'
+       AND reversed = 0 ORDER BY created_at DESC, id DESC`, groupId,
+  );
+  const insuranceBalance = await db.getFirstAsync<any>(
+    `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'insurance_fund' LIMIT 1`, groupId,
+  );
+  const pots = await db.getAllAsync<any>(
+    `SELECT p.id, p.member_id, p.base_pot, p.topup_total, p.selected_at, p.payout_status,
+            p.paid_at, p.ticket_no, p.winner_status
+     FROM rotating_fund_pots p WHERE p.group_id = ?
+     ORDER BY p.selected_at DESC, p.id DESC`, groupId,
+  );
+  const topups = await db.getAllAsync<any>(
+    `SELECT t.id, t.pot_id, t.giver_member_id, t.amount, t.created_at,
+            t.refunded_amount, t.refunded_at, t.ticket_no, t.refund_ticket_no,
+            p.member_id AS winner_member_id, p.paid_at AS winner_paid_at, p.payout_status,
+            CASE WHEN COALESCE(t.refunded_amount, 0) >= t.amount - 0.0001
+                       AND t.refunded_at IS NOT NULL AND COALESCE(t.refund_ticket_no, '') <> ''
+                  THEN 'CLEARED' ELSE 'PENDING' END AS clearance_status
+     FROM rotating_fund_topups t JOIN rotating_fund_pots p ON p.id = t.pot_id
+     WHERE t.group_id = ? ORDER BY t.created_at DESC, t.id DESC`, groupId,
+  );
+  return {
+    members,
+    savings,
+    loans,
+    loanTransactions,
+    loanInterest,
+    insurance,
+    insuranceBalance: Number(insuranceBalance?.balance ?? 0),
+    pots,
+    topups,
+  };
 }
