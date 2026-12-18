@@ -41,6 +41,7 @@ import InsuranceScreen from './src/screens/InsuranceScreen';
 import ExternalFundsScreen from './src/screens/ExternalFundsScreen';
 import LoanRepaymentScreen from './src/screens/LoanRepaymentScreen';
 import LoansScreen from './src/screens/LoansScreen';
+import SavingsLoansOverviewScreen from './src/screens/SavingsLoansOverviewScreen';
 import MiscellaneousExpenseScreen from './src/screens/MiscellaneousExpenseScreen';
 import ExpenditureScreen from './src/screens/ExpenditureScreen';
 import MiscellaneousTransactionsScreen from './src/screens/MiscellaneousTransactionsScreen';
@@ -126,6 +127,7 @@ export type RootStackParamList = {
   ExternalFunds: { groupId: number; executiveMemberId: number };
   Repayment: { groupId: number; executiveMemberId: number };
   Loans: { groupId: number; executiveMemberId: number };
+  SavingsLoansOverview: { groupId: number; executiveMemberId?: number; currency?: string };
   MiscellaneousExpense: { groupId: number; executiveMemberId: number };
   Expenditure: { groupId: number; meetingId: number };
   MiscellaneousTransactions: {
@@ -684,6 +686,7 @@ export default function App() {
         <Stack.Screen name="ExternalFunds" component={ExternalFundsScreen} />
         <Stack.Screen name="Repayment" component={LoanRepaymentScreen} />
         <Stack.Screen name="Loans" component={LoansScreen} />
+        <Stack.Screen name="SavingsLoansOverview" component={SavingsLoansOverviewScreen} options={{ title: 'Savings & Loans', headerTintColor: '#16a34a' }} />
         <Stack.Screen name="MiscellaneousExpense" component={MiscellaneousExpenseScreen} />
         <Stack.Screen name="Expenditure" component={ExpenditureScreen} />
         <Stack.Screen
