@@ -4321,6 +4321,182 @@ export async function getMemberShareOutBasis(
 }
 
 /* ============================================================
+   PROFIT PER SHARE
+   Total Profit = Loan Interest + Fines + Other Income - Expenses
+   Profit Per Share = Total Profit / Total Shares
+   Member Profit = Member Shares x Profit Per Share
+   Profit is PAID only on share-out day; before then it is an estimate.
+   ============================================================ */
+
+export type ProfitPerShareMember = {
+  memberId: number;
+  memberNumber: string;
+  memberName: string;
+  shares: number;
+  sharesEstimated: boolean;
+  savings: number;
+  profit: number;
+  savingsPlusProfit: number;
+};
+
+export type ProfitPerShareSummary = {
+  groupId: number;
+  currency: string;
+  shareValue: number;
+  shareOutDate: string | null;
+  /** True only when a share-out date is set and today is on or after it. */
+  isShareOutDay: boolean;
+  loanInterest: number;
+  fines: number;
+  otherIncome: number;
+  expenses: number;
+  /** Raw result of the formula; negative means the group made a net loss. */
+  totalProfit: number;
+  totalShares: number;
+  /** 0 when there are no shares or the group made no profit. */
+  profitPerShare: number;
+  members: ProfitPerShareMember[];
+  calculatedAt: string;
+};
+
+/**
+ * Splits `total` (whole currency units) across weights so that the parts add
+ * up exactly to `total` (largest-remainder method, ties broken by index).
+ */
+export function allocateByWeight(total: number, weights: number[]): number[] {
+  const sumWeights = weights.reduce((a, b) => a + b, 0);
+  if (!(total > 0) || !(sumWeights > 0)) return weights.map(() => 0);
+  const whole = Math.round(total);
+  const raw = weights.map((w) => (whole * w) / sumWeights);
+  const parts = raw.map((r) => Math.floor(r));
+  let remaining = whole - parts.reduce((a, b) => a + b, 0);
+  const order = raw
+    .map((r, index) => ({ index, remainder: r - Math.floor(r) }))
+    .sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+  for (let i = 0; remaining > 0 && order.length > 0; i = (i + 1) % order.length) {
+    parts[order[i].index] += 1;
+    remaining -= 1;
+  }
+  return parts;
+}
+
+export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPerShareSummary> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ currency: string | null }>(
+    `SELECT currency FROM groups WHERE id = ? LIMIT 1`, groupId,
+  );
+  if (!group) throw new Error('Group was not found.');
+  const rules = await getVSLASetupRules(groupId);
+  await recalculateFinancialAccountsForGroup(db, groupId);
+
+  const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string }>(
+    `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
+  );
+
+  // 1) Loan interest actually collected. A repayment pays principal and
+  // interest together, so interest received = interest charged x the share
+  // of (principal + interest) that has been repaid. Unpaid interest is NOT
+  // profit yet.
+  let loanInterest = 0;
+  for (const member of members) {
+    const loan = await getMemberLoanBalance(groupId, Number(member.id));
+    const total = Number(loan.principal || 0) + Number(loan.interest || 0);
+    const interest = Number(loan.interest || 0);
+    if (total <= 0 || interest <= 0) continue;
+    const repaidFraction = Math.min(1, Math.max(0, (total - Number(loan.balance || 0)) / total));
+    loanInterest += interest * repaidFraction;
+  }
+
+  // 2) Fines that members have actually paid.
+  const finesRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     LEFT JOIN financial_transactions original
+       ON ft.transaction_type = 'reversal' AND original.id = ft.reversed_transaction_id
+     WHERE ft.group_id = ? AND ft.account_type = 'fines'
+       AND CASE WHEN ft.transaction_type = 'reversal'
+                THEN COALESCE(original.transaction_type, 'reversal')
+                ELSE ft.transaction_type END = 'fine_payment'
+       AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
+
+  // 3) Other income: manual "other income" entries plus income posted to the
+  // loan fund. External-fund money is a loan the group must repay, not income.
+  const manualRows = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT category, COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category IN ('other_income', 'expenditure')
+     GROUP BY category`,
+    groupId,
+  );
+  const manual: Record<string, number> = {};
+  for (const row of manualRows) manual[row.category] = Number(row.total) || 0;
+  const directIncomeRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.account_type = 'loan_fund'
+       AND ft.transaction_type = 'income' AND ft.reversed = 0`,
+    groupId,
+  );
+  const otherIncome = (manual.other_income || 0) + (Number(directIncomeRow?.total) || 0);
+
+  // 4) Expenses, exactly as Total Fund counts them (expenditure_fund is a
+  // negative balance, manual expenditure entries are positive).
+  const expenseAccount = await db.getFirstAsync<{ balance: number }>(
+    `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'expenditure_fund' LIMIT 1`,
+    groupId,
+  );
+  const expenses = Math.max(0, (manual.expenditure || 0) - (Number(expenseAccount?.balance) || 0));
+
+  // Shares per active member (existing share basis: imported history,
+  // opening shares and app-entered savings / share value).
+  const active = members.filter((m) => m.status === 'active');
+  const basis = await Promise.all(active.map((m) => getMemberShareOutBasis(groupId, Number(m.id))));
+  const shares = basis.map((b) => Math.max(0, Math.round(Number(b.shares) || 0)));
+  const totalShares = shares.reduce((a, b) => a + b, 0);
+
+  const totalProfit = loanInterest + Number(finesRow?.total || 0) + otherIncome - expenses;
+  const payableProfit = totalProfit > 0 ? totalProfit : 0;
+  const profitPerShare = totalShares > 0 ? payableProfit / totalShares : 0;
+  const profits = allocateByWeight(payableProfit, shares);
+
+  const today = new Date();
+  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const shareOutDate = rules?.share_out_date ? String(rules.share_out_date) : null;
+
+  return {
+    groupId,
+    currency: group.currency || 'UGX',
+    shareValue: Number(rules?.share_value ?? 0),
+    shareOutDate,
+    isShareOutDay: !!shareOutDate && todayIso >= shareOutDate,
+    loanInterest: Math.round(loanInterest),
+    fines: Math.round(Number(finesRow?.total || 0)),
+    otherIncome: Math.round(otherIncome),
+    expenses: Math.round(expenses),
+    totalProfit: Math.round(totalProfit),
+    totalShares,
+    profitPerShare,
+    members: active.map((m, i) => {
+      const savings = Math.round(Number(basis[i].savings) || 0);
+      return {
+        memberId: Number(m.id),
+        memberNumber: m.member_number,
+        memberName: m.full_name,
+        shares: shares[i],
+        sharesEstimated: basis[i].sharesEstimated,
+        savings,
+        profit: profits[i],
+        savingsPlusProfit: savings + profits[i],
+      };
+    }),
+    calculatedAt: new Date().toISOString(),
+  };
+}
+
+/* ============================================================
    BACKUP / RESTORE
    ============================================================ */
 
@@ -8094,6 +8270,10 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
     `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
   );
   const financial = await getFinancialSummary(groupId);
+  // Profit per share travels to each member's passbook as one summary row
+  // (type 'profit_summary'). A failure here must never block the sync.
+  let profitSummary: ProfitPerShareSummary | null = null;
+  try { profitSummary = await getGroupProfitPerShare(groupId); } catch { profitSummary = null; }
   const activeMembers = members.filter((m) => m.status === 'active');
   let outstandingLoansUgx = 0;
   const memberSnapshots: Array<Record<string, unknown>> = [];
@@ -8115,11 +8295,30 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
       totalSavingsUgx: Math.max(0, Math.round(savings)),
       loanBalanceUgx: Math.max(0, Math.round(loan.balance || 0)),
       loanDueDate: dueDate,
-      transactions: txs.map((tx) => ({
-        transactionId: String(tx.id), transactionType: tx.transaction_type,
-        amountUgx: Math.max(0, Math.round(Math.abs(Number(tx.amount) || 0))),
-        description: tx.reason || '', transactionDate: tx.created_at,
-      })),
+      transactions: [
+        ...(() => {
+          const row = profitSummary?.members.find((p) => p.memberId === Number(member.id));
+          if (!profitSummary || !row) return [];
+          return [{
+            transactionId: `PPS-${groupId}-${member.id}`,
+            transactionType: 'profit_summary',
+            amountUgx: Math.max(0, Math.round(row.profit)),
+            // Kept under the Worker's 240-character description limit.
+            description: JSON.stringify({
+              v: 1, sh: row.shares, ts: profitSummary.totalShares,
+              pps: Math.round(profitSummary.profitPerShare * 100) / 100,
+              p: row.profit, sv: row.savings,
+              pay: profitSummary.isShareOutDay ? 1 : 0, d: profitSummary.shareOutDate,
+            }),
+            transactionDate: new Date().toISOString(),
+          }];
+        })(),
+        ...txs.map((tx) => ({
+          transactionId: String(tx.id), transactionType: tx.transaction_type,
+          amountUgx: Math.max(0, Math.round(Math.abs(Number(tx.amount) || 0))),
+          description: tx.reason || '', transactionDate: tx.created_at,
+        })),
+      ],
     });
   }
   const now = new Date();
@@ -15751,3 +15950,4 @@ export async function getSavingsLoansOverview(groupId: number) {
     topups,
   };
 }
+
