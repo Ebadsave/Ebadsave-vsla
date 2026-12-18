@@ -26,6 +26,7 @@ import {
   approveMeetingSummary,
   getMeetingCashReconciliation,
   applyMeetingDayLoanInterest,
+  postponeMeetingDate,
 } from '../database/database';
 import { exportDatabaseBackup } from '../database/backup';
 
@@ -68,6 +69,11 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
   const [cashInBox, setCashInBox] = useState('');
   const [cashCheck, setCashCheck] = useState<{ expectedCash: number; difference: number; balanced: boolean } | null>(null);
   const [checkingCash, setCheckingCash] = useState(false);
+  const localToday = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
+  const [postponeOriginalDate, setPostponeOriginalDate] = useState(localToday);
+  const [postponeNewDate, setPostponeNewDate] = useState('');
+  const [postponeReason, setPostponeReason] = useState('');
+  const [postponing, setPostponing] = useState(false);
 
   const [groupName, setGroupName] = useState('');
   const [previousMeeting, setPreviousMeeting] =
@@ -175,6 +181,38 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
     } finally {
       setOpeningRollCall(false);
     }
+  };
+
+  const handlePostponeMeeting = () => {
+    if (postponing) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(postponeOriginalDate) || !/^\d{4}-\d{2}-\d{2}$/.test(postponeNewDate)) {
+      Alert.alert('Meeting Dates', 'Enter both dates using YYYY-MM-DD format.');
+      return;
+    }
+    if (!postponeReason.trim()) {
+      Alert.alert('Reason Required', 'Enter why the meeting is being postponed.');
+      return;
+    }
+    Alert.alert(
+      'Confirm Meeting Postponement',
+      `Move the meeting from ${postponeOriginalDate} to ${postponeNewDate}? Only loans due on ${postponeOriginalDate} will be protected. Their due dates and future interest dates will move by the same number of days.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Confirm Postponement', onPress: () => { void (async () => {
+          try {
+            setPostponing(true);
+            const result = await postponeMeetingDate(groupId, executiveMemberId, postponeOriginalDate, postponeNewDate, postponeReason);
+            Alert.alert('Meeting Postponed', `Meeting moved to ${postponeNewDate}. ${result.protectedLoanCount} loan(s) due on the original date were protected for ${result.daysPostponed} day(s).`);
+            setPostponeReason('');
+            setPostponeNewDate('');
+          } catch (error) {
+            Alert.alert('Unable to Postpone Meeting', error instanceof Error ? error.message : 'The meeting could not be postponed.');
+          } finally {
+            setPostponing(false);
+          }
+        })(); } },
+      ],
+    );
   };
 
   const handleStartMeeting = async () => {
@@ -690,6 +728,20 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
               </View>
             )}
 
+            <View style={styles.postponeCard}>
+              <Text style={styles.postponeTitle}>Postpone a Meeting</Text>
+              <Text style={styles.postponeDescription}>Use this when a holiday, disaster or emergency prevents the scheduled meeting. Only loans due on the original meeting date will be protected; other loan dates remain unchanged.</Text>
+              <Text style={styles.postponeLabel}>Original meeting date (YYYY-MM-DD)</Text>
+              <TextInput value={postponeOriginalDate} onChangeText={setPostponeOriginalDate} placeholder="2026-12-20" style={styles.postponeInput} autoCapitalize="none" />
+              <Text style={styles.postponeLabel}>New meeting date (YYYY-MM-DD)</Text>
+              <TextInput value={postponeNewDate} onChangeText={setPostponeNewDate} placeholder="2026-12-27" style={styles.postponeInput} autoCapitalize="none" />
+              <Text style={styles.postponeLabel}>Reason for postponement</Text>
+              <TextInput value={postponeReason} onChangeText={setPostponeReason} placeholder="Public holiday, disaster, emergency..." style={[styles.postponeInput, styles.postponeReasonInput]} multiline />
+              <TouchableOpacity style={[styles.postponeButton, postponing && styles.disabledStartButton]} onPress={handlePostponeMeeting} disabled={postponing}>
+                {postponing ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.postponeButtonText}>Confirm Meeting Postponement</Text>}
+              </TouchableOpacity>
+            </View>
+
             <TouchableOpacity
               style={[
                 styles.startButton,
@@ -996,6 +1048,14 @@ const styles = StyleSheet.create({
     color: '#6b7280',
     fontSize: 13,
   },
+  postponeCard: { marginTop: 18, padding: 14, borderRadius: 12, backgroundColor: '#fff7ed', borderWidth: 1, borderColor: '#fdba74' },
+  postponeTitle: { color: '#9a3412', fontSize: 17, fontWeight: '800', marginBottom: 6 },
+  postponeDescription: { color: '#7c2d12', fontSize: 13, lineHeight: 19, marginBottom: 10 },
+  postponeLabel: { color: '#374151', fontSize: 12, fontWeight: '700', marginTop: 8, marginBottom: 5 },
+  postponeInput: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 8, backgroundColor: '#ffffff', minHeight: 44, paddingHorizontal: 11, color: '#111827', fontSize: 15 },
+  postponeReasonInput: { minHeight: 66, textAlignVertical: 'top', paddingTop: 10 },
+  postponeButton: { marginTop: 12, backgroundColor: '#c2410c', borderRadius: 9, paddingVertical: 13, alignItems: 'center' },
+  postponeButtonText: { color: '#ffffff', fontSize: 14, fontWeight: '800' },
   startButton: {
     backgroundColor: '#16a34a',
     borderRadius: 10,
