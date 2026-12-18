@@ -19,8 +19,6 @@ import {
   getFinancialSummary,
   getLoanPolicySettings,
   getMemberLoanBalance,
-  getMemberLoanDueDate,
-  getMeetingLoanDisbursements,
   getMemberSavings,
   getMembersByGroupId,
   getOpenMeeting,
@@ -46,11 +44,6 @@ type Member = {
   member_number: string;
   full_name: string;
   status: string;
-};
-type LoanMember = Member & { balance: number; dueDate: string | null };
-type RecentlyDisbursedMember = {
-  member_id: number; member_number: string; full_name: string;
-  principal_amount: number; due_date: string; issue_date: string;
 };
 
 function money(value: number, currency: string): string {
@@ -125,8 +118,6 @@ export default function LoanDisbursementScreen() {
   const [rules, setRules] = useState<VSLASetupRuleRecord | null>(null);
   const [policy, setPolicy] = useState<LoanPolicySettings | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
-  const [ineligibleMembers, setIneligibleMembers] = useState<LoanMember[]>([]);
-  const [recentlyDisbursed, setRecentlyDisbursed] = useState<RecentlyDisbursedMember[]>([]);
   const [guarantorMembers, setGuarantorMembers] = useState<Member[]>([]);
   const [selectedGuarantorIds, setSelectedGuarantorIds] = useState<number[]>([]);
   const [signatureFlow, setSignatureFlow] = useState<{ applicationId: number; memberIds: number[]; index: number; requestedAmount: number; borrowerName: string } | null>(null);
@@ -212,22 +203,11 @@ export default function LoanDisbursementScreen() {
       );
       setGuarantorMembers(activeMembers);
       const eligibility = await Promise.all(activeMembers.map(async (member) => {
-        const [balance, dueDate] = await Promise.all([
-          getMemberLoanBalance(groupId, member.id),
-          getMemberLoanDueDate(groupId, member.id),
-        ]);
-        return { member, balance: Number(balance?.balance ?? 0), dueDate };
+        const balance = await getMemberLoanBalance(groupId, member.id);
+        return { member, eligible: Number(balance?.balance ?? 0) <= 0 };
       }));
-      const eligibleMembers = eligibility.filter((item) => item.balance <= 0).map((item) => item.member);
-      const membersWithLoans = eligibility
-        .filter((item) => item.balance > 0)
-        .map((item) => ({ ...item.member, balance: item.balance, dueDate: item.dueDate }));
+      const eligibleMembers = eligibility.filter((item) => item.eligible).map((item) => item.member);
       setMembers(eligibleMembers);
-      setIneligibleMembers(membersWithLoans);
-      const recent = resolvedMeetingId
-        ? await getMeetingLoanDisbursements(groupId, resolvedMeetingId)
-        : [];
-      setRecentlyDisbursed(recent);
       if (selectedMemberId !== null && !eligibleMembers.some((member) => member.id === selectedMemberId)) {
         setSelectedMemberId(null);
         setMemberSavings(0);
@@ -254,7 +234,7 @@ export default function LoanDisbursementScreen() {
   const handleMemberSelect = async (memberId: number) => {
     if (!groupId || saving) return;
     setSelectedMemberId(memberId);
-    setSelectedGuarantorIds([]);
+    setSelectedGuarantorIds((current) => current.filter((id) => id !== memberId));
     setAmount('');
     try {
       const [savings, loan] = await Promise.all([
@@ -423,7 +403,7 @@ export default function LoanDisbursementScreen() {
         setSignatureStep('borrower');
         Alert.alert(
           'Loan Disbursed',
-          `Loan issued to ${signatureFlow.borrowerName}.\nIssue date: ${result.issueDate}\nPrincipal: ${money(signatureFlow.requestedAmount, currency)}\nInterest charged initially: ${money(result.totalInterest, currency)}\nCurrent balance after initial interest: ${money(result.totalDue, currency)}\nDue date: ${result.dueDate}`,
+          `Loan issued to ${signatureFlow.borrowerName}.\nPermanent ticket: LOAN-${String(result.loanId).padStart(7, '0')}\nIssue date: ${result.issueDate}\nPrincipal: ${money(signatureFlow.requestedAmount, currency)}\nInterest charged initially: ${money(result.totalInterest, currency)}\nCurrent balance after initial interest: ${money(result.totalDue, currency)}\nDue date: ${result.dueDate}`,
         );
         setAmount('');
         setReason('Agriculture');
@@ -584,72 +564,33 @@ export default function LoanDisbursementScreen() {
           </Text>
         </View>
 
-        {!selectedMember ? (
-          <>
-            <Text style={styles.sectionTitle}>Eligible Members to Take Loan ({members.length})</Text>
-            <TextInput style={styles.input} value={search} onChangeText={setSearch} placeholder="Search eligible member name or number" placeholderTextColor="#6b7280" editable={!saving} />
-            {filteredMembers.length === 0 ? (
-              <Text style={styles.emptyText}>No eligible members found.</Text>
-            ) : filteredMembers.map((member) => (
-              <TouchableOpacity
-                key={member.id}
-                style={styles.memberButton}
-                onPress={() => { void handleMemberSelect(member.id); }}
-                disabled={saving}
-              >
-                <Text style={styles.memberNumber}>{member.member_number}</Text>
-                <Text style={styles.memberName}>{member.full_name}</Text>
-                <Text style={styles.smallNote}>Tap to open this member’s loan form</Text>
-              </TouchableOpacity>
-            ))}
+        <Text style={styles.sectionTitle}>Select Member</Text>
+        <TextInput style={styles.input} value={search} onChangeText={setSearch} placeholder="Search member name or number" placeholderTextColor="#6b7280" editable={!saving} />
+        {filteredMembers.length === 0 ? (
+          <Text style={styles.emptyText}>No eligible members found. Members with outstanding loans cannot receive another loan.</Text>
+        ) : filteredMembers.map((member) => (
+          <TouchableOpacity
+            key={member.id}
+            style={[styles.memberButton, selectedMemberId === member.id && styles.selectedMember]}
+            onPress={() => { void handleMemberSelect(member.id); }}
+            disabled={saving}
+          >
+            <Text style={styles.memberNumber}>{member.member_number}</Text>
+            <Text style={styles.memberName}>{member.full_name}</Text>
+          </TouchableOpacity>
+        ))}
 
-            <Text style={styles.sectionTitle}>Ineligible Members — Already Have Loans ({ineligibleMembers.length})</Text>
-            {ineligibleMembers.length === 0 ? (
-              <Text style={styles.emptyText}>No members currently have an outstanding loan.</Text>
-            ) : ineligibleMembers.map((member) => (
-              <View key={`ineligible-${member.id}`} style={styles.loanMemberCard}>
-                <Text style={styles.memberNumber}>{member.member_number}</Text>
-                <Text style={styles.memberName}>{member.full_name}</Text>
-                <Text style={styles.infoText}>Outstanding loan: {money(member.balance, currency)}</Text>
-                <Text style={styles.infoText}>Due date: {member.dueDate || 'Not recorded'}</Text>
-              </View>
-            ))}
+        {selectedMember && (
+          <View style={styles.memberInfo}>
+            <Text style={styles.cardTitle}>Selected Member</Text>
+            <Text style={styles.infoText}>{selectedMember.full_name}</Text>
+            <Text style={styles.infoText}>{selectedMember.member_number}</Text>
+            <Text style={styles.infoText}>Savings: {money(memberSavings, currency)}</Text>
+            <Text style={styles.infoText}>Outstanding loan balance: {money(currentLoanBalance, currency)}</Text>
+            <Text style={styles.maximumLoan}>Maximum additional loan: {money(maximumMemberLoan, currency)}</Text>
+          </View>
+        )}
 
-            <Text style={styles.sectionTitle}>Members Who Just Took a Loan ({recentlyDisbursed.length})</Text>
-            {recentlyDisbursed.length === 0 ? (
-              <Text style={styles.emptyText}>No loans have been disbursed in this meeting yet.</Text>
-            ) : recentlyDisbursed.map((loan) => (
-              <View key={`recent-loan-${loan.member_id}`} style={styles.loanMemberCard}>
-                <Text style={styles.memberNumber}>{loan.member_number}</Text>
-                <Text style={styles.memberName}>{loan.full_name}</Text>
-                <Text style={styles.infoText}>Amount taken: {money(Number(loan.principal_amount), currency)}</Text>
-                <Text style={styles.infoText}>Due date: {loan.due_date || 'Not recorded'}</Text>
-              </View>
-            ))}
-          </>
-        ) : (
-          <>
-            <TouchableOpacity
-              accessibilityRole="button"
-              style={styles.backToListButton}
-              onPress={() => {
-                setSelectedMemberId(null);
-                setSelectedGuarantorIds([]);
-                setMemberSavings(0);
-                setCurrentLoanBalance(0);
-                setAmount('');
-              }}
-              disabled={saving || signatureFlow !== null}
-            >
-              <Text style={styles.backToListText}>← Back to Eligible Members</Text>
-            </TouchableOpacity>
-            <Text style={styles.sectionTitle}>Loan Application — {selectedMember.full_name}</Text>
-            <View style={styles.memberInfo}>
-              <Text style={styles.infoText}>{selectedMember.member_number}</Text>
-              <Text style={styles.infoText}>Savings: {money(memberSavings, currency)}</Text>
-              <Text style={styles.infoText}>Outstanding loan balance: {money(currentLoanBalance, currency)}</Text>
-              <Text style={styles.maximumLoan}>Maximum loan: {money(maximumMemberLoan, currency)}</Text>
-            </View>
         <Text style={styles.sectionTitle}>Loan Guarantors</Text>
         <Text style={styles.smallNote}>Select 1–3 active members of this VSLA group.</Text>
         {guarantorMembers.filter((member) => member.id !== selectedMemberId).map((member) => {
@@ -751,8 +692,6 @@ export default function LoanDisbursementScreen() {
         >
           {saving ? <ActivityIndicator color="#ffffff" /> : <Text style={styles.buttonText}>Continue</Text>}
         </TouchableOpacity>
-          </>
-        )}
         <Modal visible={interestDayVisible} transparent animationType="fade" onRequestClose={() => setInterestDayVisible(false)}>
           <View style={styles.modalBackdrop}>
             <View style={styles.calendarCard}>
@@ -1001,9 +940,6 @@ const styles = StyleSheet.create({
   sectionTitle: { fontSize: 16, fontWeight: '800', color: '#166534', marginTop: 12, marginBottom: 8 },
   input: { borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 12, fontSize: 16, color: '#111827', backgroundColor: '#ffffff' },
   memberButton: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, padding: 13, marginTop: 8, backgroundColor: '#ffffff' },
-  loanMemberCard: { borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10, padding: 13, marginTop: 8, backgroundColor: '#f8fafc' },
-  backToListButton: { alignSelf: 'flex-start', borderWidth: 1, borderColor: '#16a34a', borderRadius: 9, paddingVertical: 10, paddingHorizontal: 13, marginTop: 8, marginBottom: 8 },
-  backToListText: { color: '#166534', fontSize: 14, fontWeight: '800' },
   selectedMember: { borderColor: '#16a34a', backgroundColor: '#f0fdf4' },
   memberNumber: { fontSize: 13, fontWeight: '800', color: '#16a34a' },
   memberName: { fontSize: 16, fontWeight: '600', color: '#111827', marginTop: 3 },

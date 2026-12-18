@@ -100,6 +100,10 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
     navigation.navigate('ShareOutCalculation', { groupId, executiveMemberId });
   };
 
+  const openRotatingFund = () => {
+    navigation.navigate('RotatingFund', { groupId, executiveMemberId, currency: dashboardSummary?.currency || 'UGX' });
+  };
+
   const openMemberCollection = async () => {
     if (!executiveMemberId) {
       Alert.alert('Executive Required', 'Assign an active executive before opening Member Collection.');
@@ -319,6 +323,15 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           <View style={styles.menuTextArea}>
             <Text style={styles.menuTitle}>Review Historical Records</Text>
             <Text style={styles.menuDescription}>Review saved historical records for this group.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.menuButton} onPress={openRotatingFund} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>R</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Rotating Fund & Spin Payout</Text>
+            <Text style={styles.menuDescription}>Manage cycle rules, member enrolment, contributions, fines, spins, payouts and permanent audit tickets.</Text>
           </View>
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
