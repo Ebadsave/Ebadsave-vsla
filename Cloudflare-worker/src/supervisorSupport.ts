@@ -1297,19 +1297,56 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
   const localDateParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Kampala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
   const datePart = (type: string) => localDateParts.find((part) => part.type === type)?.value ?? '';
   const today = `${datePart('year')}-${datePart('month')}-${datePart('day')}`;
-  const numberedAccounts = await env.DB.prepare(
+  // RAW lists EVERY active member: synced passbook accounts plus the roster uploaded
+  // during Remote Passbook Synchronisation (members without a PIN / cloud account yet).
+  type RawRow = { memberNumber: string; name: string; savings: number; loan: number; dueDate: string | null };
+  const accountRows = await env.DB.prepare(
     `SELECT member_number AS memberNumber, member_name AS name, total_savings_ugx AS savings,
             loan_balance_ugx AS loan, loan_due_date AS dueDate
-     FROM passbook_accounts WHERE group_id = ? ORDER BY member_name COLLATE NOCASE LIMIT 2000`,
-  ).bind(groupId).all<{ memberNumber: string; name: string; savings: number; loan: number; dueDate: string | null }>();
-  const rawMembers = (numberedAccounts.results ?? []).map((row) => {
-    const due = row.dueDate ? String(row.dueDate).slice(0, 10) : '';
-    const overdueDays = due && due < today && Number(row.loan) > 0
-      ? Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${due}T00:00:00Z`)) / 86400000)
-      : 0;
-    const phoneKey = row.memberNumber.replace(/\s/g, '').toUpperCase();
-    return { name: row.name, savings: Number(row.savings) || 0, loan: Number(row.loan) || 0, dueDate: due || '—', overdueDays, phone: (phoneMap as Record<string, string> | undefined)?.[phoneKey] ?? '' };
-  });
+     FROM passbook_accounts WHERE group_id = ? LIMIT 2000`,
+  ).bind(groupId).all<RawRow>();
+  let rosterRows: RawRow[] = [];
+  try {
+    const roster = await env.DB.prepare(
+      `SELECT member_number AS memberNumber, member_name AS name, total_savings_ugx AS savings,
+              loan_balance_ugx AS loan, loan_due_date AS dueDate
+       FROM group_member_roster WHERE group_id = ? LIMIT 2000`,
+    ).bind(groupId).all<RawRow>();
+    rosterRows = roster.results ?? [];
+  } catch {
+    rosterRows = []; // migration 0011 not applied yet
+  }
+  const memberKey = (value: string) => String(value ?? '').replace(/\s/g, '').toUpperCase();
+  const merged = new Map<string, { row: RawRow; synced: boolean }>();
+  rosterRows.forEach((row) => merged.set(memberKey(row.memberNumber), { row, synced: false }));
+  (accountRows.results ?? []).forEach((row) => merged.set(memberKey(row.memberNumber), { row, synced: true }));
+  const rawMembers = Array.from(merged.entries())
+    .map(([key, { row, synced }]) => {
+      const due = row.dueDate ? String(row.dueDate).slice(0, 10) : '';
+      const loan = Number(row.loan) || 0;
+      const overdueDays = due && due < today && loan > 0
+        ? Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${due}T00:00:00Z`)) / 86400000)
+        : 0;
+      return {
+        name: row.name,
+        savings: Number(row.savings) || 0,
+        loan,
+        dueDate: due || '-',
+        overdueDays,
+        status: synced ? 'Synced' : 'Not Synced Yet',
+        phone: (phoneMap as Record<string, string> | undefined)?.[key] ?? '',
+      };
+    })
+    .sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base' }));
+
+  // RAW must equal AGGREGATED: never export a RAW file that disagrees with Total Members.
+  const expectedMembers = Number(summary?.registeredMembers ?? 0);
+  if (type === 'raw' && expectedMembers > 0 && rawMembers.length !== expectedMembers) {
+    return reply({
+      error: 'raw_aggregated_mismatch',
+      message: `Warning: RAW lists ${rawMembers.length} members but AGGREGATED Total Members is ${expectedMembers}. Ask the Chairman to run Remote Passbook Synchronisation again, then retry. File not exported.`,
+    }, 409);
+  }
   const overdueMembers = rawMembers.filter((row) => row.overdueDays > 0 && row.loan > 0);
   const totalOverdueAmount = overdueMembers.reduce((sum, row) => sum + row.loan, 0);
   const generatedAt = `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Kampala', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(now)} EAT`;
@@ -1324,21 +1361,23 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
       content.push(pdfText(42, 787, 9, `${group.groupName} | ${group.district}, ${group.country}`));
       content.push(pdfText(42, 765, 9, 'Member-by-member analysis data'));
       content.push(pdfText(42, 740, 8, 'Name'));
-      content.push(pdfText(190, 740, 8, 'Savings'));
-      content.push(pdfText(270, 740, 8, 'Loan'));
-      content.push(pdfText(345, 740, 8, 'Due Date'));
-      content.push(pdfText(420, 740, 8, 'Overdue Days'));
-      content.push(pdfText(500, 740, 8, 'Phone'));
+      content.push(pdfText(170, 740, 8, 'Savings'));
+      content.push(pdfText(230, 740, 8, 'Loan'));
+      content.push(pdfText(285, 740, 8, 'Due Date'));
+      content.push(pdfText(340, 740, 8, 'Overdue Days'));
+      content.push(pdfText(400, 740, 8, 'Status'));
+      content.push(pdfText(480, 740, 8, 'Phone'));
       content.push('0.55 w 42 732 m 553 732 l S\n');
       const chunk = rawMembers.slice(page * rowsPerPage, (page + 1) * rowsPerPage);
       chunk.forEach((row, index) => {
         const y = 714 - index * 24;
         content.push(pdfText(42, y, 7, row.name));
-        content.push(pdfText(190, y, 7, row.savings));
-        content.push(pdfText(270, y, 7, row.loan));
-        content.push(pdfText(345, y, 7, row.dueDate));
-        content.push(pdfText(430, y, 7, row.overdueDays));
-        content.push(pdfText(495, y, 7, row.phone));
+        content.push(pdfText(170, y, 7, row.savings));
+        content.push(pdfText(230, y, 7, row.loan));
+        content.push(pdfText(285, y, 7, row.dueDate));
+        content.push(pdfText(345, y, 7, row.overdueDays));
+        content.push(pdfText(400, y, 7, row.status));
+        content.push(pdfText(480, y, 7, row.phone));
       });
       content.push(pdfText(42, 48, 8, `Members listed: ${rawMembers.length} | Page ${page + 1} of ${pageCount}`));
       pages.push(content);
