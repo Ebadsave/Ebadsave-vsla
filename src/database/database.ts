@@ -2098,12 +2098,15 @@ status TEXT NOT NULL DEFAULT 'active',
       base_amount REAL NOT NULL CHECK(base_amount > 0),
       payout_timing TEXT NOT NULL CHECK(payout_timing IN ('same_day','next_meeting')),
       winners_per_meeting INTEGER NOT NULL DEFAULT 1 CHECK(winners_per_meeting BETWEEN 1 AND 4),
+      contribution_frequency TEXT NOT NULL DEFAULT 'per_meeting' CHECK(contribution_frequency IN ('per_meeting','monthly')),
+      fine_amount REAL NOT NULL DEFAULT 0 CHECK(fine_amount >= 0),
       updated_at TEXT NOT NULL,
       FOREIGN KEY (group_id) REFERENCES groups(id)
     );
     CREATE TABLE IF NOT EXISTS rotating_fund_pots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id INTEGER NOT NULL,
+      cycle_id INTEGER,
       meeting_id INTEGER NOT NULL,
       member_id INTEGER NOT NULL,
       base_pot REAL NOT NULL,
@@ -2112,6 +2115,9 @@ status TEXT NOT NULL DEFAULT 'active',
       selected_at TEXT NOT NULL,
       payout_status TEXT NOT NULL DEFAULT 'PENDING',
       paid_at TEXT,
+      ticket_no TEXT,
+      signature_name TEXT,
+      signed_at TEXT,
       UNIQUE(meeting_id, member_id),
       FOREIGN KEY (group_id) REFERENCES groups(id),
       FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
@@ -2126,12 +2132,126 @@ status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT NOT NULL,
       refunded_amount REAL NOT NULL DEFAULT 0,
       refunded_at TEXT,
+      ticket_no TEXT,
+      signature_name TEXT,
+      refund_ticket_no TEXT,
+      refund_signature_name TEXT,
       FOREIGN KEY (group_id) REFERENCES groups(id),
       FOREIGN KEY (pot_id) REFERENCES rotating_fund_pots(id),
       FOREIGN KEY (giver_member_id) REFERENCES members(id)
     );
+    CREATE TABLE IF NOT EXISTS rotating_fund_cycles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      cycle_number INTEGER NOT NULL,
+      base_amount REAL NOT NULL CHECK(base_amount > 0),
+      payout_timing TEXT NOT NULL CHECK(payout_timing IN ('same_day','next_meeting')),
+      winners_per_meeting INTEGER NOT NULL CHECK(winners_per_meeting BETWEEN 1 AND 4),
+      contribution_frequency TEXT NOT NULL CHECK(contribution_frequency IN ('per_meeting','monthly')),
+      fine_amount REAL NOT NULL DEFAULT 0 CHECK(fine_amount >= 0),
+      started_at TEXT NOT NULL,
+      ended_at TEXT,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','COMPLETED')),
+      UNIQUE(group_id, cycle_number),
+      FOREIGN KEY (group_id) REFERENCES groups(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_participants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','OPT_OUT_REQUESTED')),
+      joined_at TEXT NOT NULL,
+      opt_out_requested_at TEXT,
+      UNIQUE(cycle_id, member_id),
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      meeting_id INTEGER,
+      period_key TEXT NOT NULL,
+      payment_type TEXT NOT NULL CHECK(payment_type IN ('CONTRIBUTION','FINE')),
+      fine_id INTEGER,
+      amount REAL NOT NULL CHECK(amount > 0),
+      ticket_no TEXT NOT NULL UNIQUE,
+      signature_name TEXT NOT NULL,
+      paid_at TEXT NOT NULL,
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_fines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      meeting_id INTEGER,
+      period_key TEXT NOT NULL,
+      amount REAL NOT NULL CHECK(amount > 0),
+      ticket_no TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'UNPAID' CHECK(status IN ('UNPAID','PAID')),
+      created_at TEXT NOT NULL,
+      paid_at TEXT,
+      UNIQUE(cycle_id, member_id, period_key),
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_declines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      meeting_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      ticket_no TEXT NOT NULL UNIQUE,
+      reason TEXT NOT NULL DEFAULT '',
+      declined_at TEXT NOT NULL,
+      UNIQUE(cycle_id, meeting_id, member_id),
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
     CREATE INDEX IF NOT EXISTS idx_rotating_pots_group_meeting ON rotating_fund_pots(group_id, meeting_id);
     CREATE INDEX IF NOT EXISTS idx_rotating_topups_pot ON rotating_fund_topups(pot_id);
+    CREATE INDEX IF NOT EXISTS idx_rotating_payments_cycle_period ON rotating_fund_payments(cycle_id, period_key, member_id);
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_payments_no_update
+      BEFORE UPDATE ON rotating_fund_payments BEGIN SELECT RAISE(ABORT, 'Rotating-fund payment audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_fines_ticket_immutable
+      BEFORE UPDATE OF cycle_id, group_id, member_id, meeting_id, period_key, amount, ticket_no, created_at ON rotating_fund_fines
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund fine ticket details are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_declines_no_update
+      BEFORE UPDATE ON rotating_fund_declines BEGIN SELECT RAISE(ABORT, 'Rotating-fund decline audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_topups_amount_immutable
+      BEFORE UPDATE OF group_id, pot_id, giver_member_id, amount, created_at, ticket_no, signature_name ON rotating_fund_topups
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund top-up details are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_pots_ticket_immutable
+      BEFORE UPDATE OF group_id, cycle_id, meeting_id, member_id, base_pot, selected_at, ticket_no ON rotating_fund_pots
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund winner ticket details are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_payout_signature_immutable
+      BEFORE UPDATE OF signature_name, signed_at ON rotating_fund_pots
+      WHEN OLD.signature_name IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'Winner payout acknowledgement is permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_paid_status_immutable
+      BEFORE UPDATE OF payout_status, paid_at ON rotating_fund_pots
+      WHEN OLD.payout_status = 'PAID'
+      BEGIN SELECT RAISE(ABORT, 'A recorded winner payout cannot be changed.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_settings_locked
+      BEFORE UPDATE ON rotating_fund_settings
+      WHEN EXISTS (SELECT 1 FROM rotating_fund_cycles WHERE group_id = OLD.group_id AND status = 'ACTIVE')
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund settings are locked until the cycle is completed.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_cycle_rules_locked
+      BEFORE UPDATE OF cycle_number, base_amount, payout_timing, winners_per_meeting, contribution_frequency, fine_amount, started_at ON rotating_fund_cycles
+      WHEN OLD.status = 'ACTIVE'
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund rules are locked until the cycle is completed.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_participant_identity_locked
+      BEFORE UPDATE OF cycle_id, group_id, member_id, joined_at ON rotating_fund_participants
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund enrolment identity is permanent.'); END;
   `);
 
   // Additive previous-loan detail migration; existing rows are preserved.
@@ -2147,6 +2267,27 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_issued_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_due_date', 'TEXT');
   await addColumnIfMissing(db, 'historical_member_loan_balances', 'book_entry_date', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_settings', 'contribution_frequency', "TEXT NOT NULL DEFAULT 'per_meeting'");
+  await addColumnIfMissing(db, 'rotating_fund_settings', 'fine_amount', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'ticket_no', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'signature_name', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'refund_ticket_no', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'refund_signature_name', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'cycle_id', 'INTEGER');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'ticket_no', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'signature_name', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'signed_at', 'TEXT');
+  await addColumnIfMissing(db, 'loan_records', 'ticket_no', 'TEXT');
+  await db.execAsync(`
+    DROP TRIGGER IF EXISTS rotating_fund_pots_ticket_immutable;
+    CREATE TRIGGER rotating_fund_pots_ticket_immutable
+      BEFORE UPDATE OF group_id, cycle_id, meeting_id, member_id, base_pot, selected_at, ticket_no ON rotating_fund_pots
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund winner ticket details are permanent.'); END;
+    DROP TRIGGER IF EXISTS rotating_fund_topups_amount_immutable;
+    CREATE TRIGGER rotating_fund_topups_amount_immutable
+      BEFORE UPDATE OF group_id, pot_id, giver_member_id, amount, created_at, ticket_no, signature_name ON rotating_fund_topups
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund top-up details are permanent.'); END;
+  `);
 
   // Indexes for historical import and member/category lookups used by Check All Records / Home.
   // Other incomes, box counts and expenditures that are NOT in the old book are entered
@@ -4120,7 +4261,7 @@ const BACKUP_TABLES = [
   'loan_records', 'loan_repayment_schedule', 'loan_contract_interest_charges', 'loan_guarantors',
   'loan_committee_approvals', 'loan_deductions',
   'loan_emergency_freezes', 'loan_audit_log',
-  'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups',
+  'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
 ] as const;
 
 export async function createDatabaseBackup(): Promise<string> {
@@ -4171,7 +4312,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     'loan_records', 'loan_repayment_schedule', 'loan_contract_interest_charges',
     'loan_guarantors', 'loan_committee_approvals', 'loan_deductions',
     'loan_emergency_freezes', 'loan_audit_log', 'member_opening_balances',
-    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups',
+    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
     'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
@@ -4317,7 +4458,7 @@ export async function restoreGroupDatabaseBackup(
     throw new Error('Backup group identity does not match the requested KYA group. No local data was changed.');
   }
 
-  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups']);
+  const optionalNewTables = new Set(['historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines']);
   for (const table of BACKUP_TABLES) {
     if (!Array.isArray(parsed.tables[table])) {
       if (optionalNewTables.has(table)) parsed.tables[table] = [];
@@ -4376,7 +4517,7 @@ export async function restoreGroupDatabaseBackup(
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
     'manual_fund_entries', 'historical_corrections_log',
-    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups',
+    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
   ]);
   const backupMeetingIds = new Set(
     (parsed.tables.group_meetings as Record<string, unknown>[]).map((meeting) => Number(meeting.id)),
@@ -9078,6 +9219,7 @@ export async function disburseApprovedLoanApplication(
       contractInterestPeriod === 'per month' ? 1 : 0, timestamp, timestamp,
     );
     const loanId = contract.lastInsertRowId;
+    await db.runAsync('UPDATE loan_records SET ticket_no = ? WHERE id = ?', `LOAN-${String(loanId).padStart(7, '0')}`, loanId);
     await db.runAsync(
       `UPDATE loan_interest_schedule_dates SET loan_id = ? WHERE application_id = ? AND loan_id IS NULL`,
       loanId, applicationId,
@@ -9244,6 +9386,7 @@ export async function createLoanContract(
       contractInterestPeriod === 'per month' ? 1 : 0, timestamp, timestamp,
     );
     const loanId = inserted.lastInsertRowId;
+    await db.runAsync('UPDATE loan_records SET ticket_no = ? WHERE id = ?', `LOAN-${String(loanId).padStart(7, '0')}`, loanId);
     for (let index = 0; index < schedule.length; index += 1) {
       const item = schedule[index];
       await db.runAsync(
