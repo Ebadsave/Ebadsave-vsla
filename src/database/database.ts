@@ -351,6 +351,8 @@ export type FinancialTransactionRecord = {
   transaction_type: string;
   reversed_transaction_id?: number | null;
   reversed?: number;
+  repayment_principal?: number;
+  repayment_interest?: number;
   created_at: string;
 };
 
@@ -641,12 +643,14 @@ export type TotalFundBreakdown = {
  *
  * Cash in Box = physical cash, including funds the group has chosen to keep
  * separate, less loan principal issued and expenditure.
- * Loan Fund = the portion eligible for lending under the group's Setup Rules.
+ * Loan Fund = the portion eligible for lending under the group's Setup Rules;
+ * collected loan interest is profit and is excluded from returned principal.
  * Total Fund = Cash in Box + outstanding loans (principal + interest).
  * Insurance is deliberately excluded.
  */
 export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown> {
   const db = await getDatabase();
+  await migrateHistoricalLoanRepaymentSplits(db);
   await recalculateFinancialAccountsForGroup(db, groupId);
 
   const [boxRow, manualRows, accountRows, issuedRow, directIncomeRow, paidFinesRow, members] =
@@ -750,7 +754,17 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
 
   const previousBox = Number(boxRow?.amount) || 0;
   const savings = accounts.savings || 0;
+  // Full repayments remain cash in the box; only principal returns to the lending pool.
   const repayments = accounts.loan_repayment || 0;
+  const principalRepaymentsRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.repayment_principal), 0) AS total
+     FROM financial_transactions ft
+     WHERE group_id = ? AND account_type = 'loan_repayment'
+       AND transaction_type = 'loan_repayment' AND reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
+  const principalRepayments = Number(principalRepaymentsRow?.total) || 0;
   const paidFines = Number(paidFinesRow?.total) || 0;
   const income =
     (accounts.external_fund || 0) +
@@ -781,7 +795,7 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
     0,
     previousBox +
       savings +
-      repayments +
+      principalRepayments +
       finesForLoans +
       socialFundForLoans +
       externalFundForLoans +
@@ -2730,6 +2744,10 @@ status TEXT NOT NULL DEFAULT 'active',
     'INTEGER NOT NULL DEFAULT 0',
   );
   await addColumnIfMissing(db, 'financial_transactions', 'reversal_reason', "TEXT NOT NULL DEFAULT ''");
+  // Preserve the principal/interest composition of every repayment ledger row.
+  await addColumnIfMissing(db, 'financial_transactions', 'repayment_principal', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'financial_transactions', 'repayment_interest', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'groups', 'loan_repayment_split_migrated_at', 'TEXT');
   await addColumnIfMissing(db, 'loan_repayment_schedule', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'loan_interest_schedule_dates', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'loan_contract_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
@@ -2749,6 +2767,8 @@ status TEXT NOT NULL DEFAULT 'active',
        AND id IN (SELECT transaction_id FROM historical_extra_entries
                   WHERE entry_type = 'fine' AND transaction_id IS NOT NULL)`,
   );
+
+  await migrateHistoricalLoanRepaymentSplits(db);
 
   await ensureFinancialAccountsForAllGroups(db);
 
@@ -4387,25 +4407,25 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
   );
   if (!group) throw new Error('Group was not found.');
   const rules = await getVSLASetupRules(groupId);
+  await migrateHistoricalLoanRepaymentSplits(db);
   await recalculateFinancialAccountsForGroup(db, groupId);
 
   const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string }>(
     `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
   );
 
-  // 1) Loan interest actually collected. A repayment pays principal and
-  // interest together, so interest received = interest charged x the share
-  // of (principal + interest) that has been repaid. Unpaid interest is NOT
-  // profit yet.
-  let loanInterest = 0;
-  for (const member of members) {
-    const loan = await getMemberLoanBalance(groupId, Number(member.id));
-    const total = Number(loan.principal || 0) + Number(loan.interest || 0);
-    const interest = Number(loan.interest || 0);
-    if (total <= 0 || interest <= 0) continue;
-    const repaidFraction = Math.min(1, Math.max(0, (total - Number(loan.balance || 0)) / total));
-    loanInterest += interest * repaidFraction;
-  }
+  // 1) Interest actually received, recorded as the interest component of each
+  // repayment. This is authoritative; do not estimate it from the remaining
+  // loan balance because that can misstate profit when repayments are flexible.
+  const collectedInterestRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.repayment_interest), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.account_type = 'loan_repayment'
+       AND ft.transaction_type = 'loan_repayment' AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
+  const loanInterest = Number(collectedInterestRow?.total || 0);
 
   // 2) Fines that members have actually paid.
   const finesRow = await db.getFirstAsync<{ total: number }>(
@@ -10328,6 +10348,140 @@ export async function isLoanDisbursementFrozen(groupId: number, memberId?: numbe
   return Boolean(row);
 }
 
+/**
+ * One-time, idempotent migration for repayment transactions created before
+ * principal/interest components were stored on each ledger row. It replays
+ * repayments in chronological order against the original installment schedule
+ * (interest first, then principal), and uses legacy loan interest records only
+ * for amounts not represented by a schedule.
+ */
+async function migrateHistoricalLoanRepaymentSplits(db: SQLite.SQLiteDatabase): Promise<void> {
+  const groups = await db.getAllAsync<{ id: number }>(
+    `SELECT id FROM groups WHERE loan_repayment_split_migrated_at IS NULL ORDER BY id`,
+  );
+  for (const group of groups) {
+    await db.execAsync('BEGIN TRANSACTION;');
+    try {
+      const members = await db.getAllAsync<{ member_id: number }>(
+        `SELECT DISTINCT member_id FROM financial_transactions
+         WHERE group_id = ? AND account_type = 'loan_repayment'
+           AND transaction_type = 'loan_repayment' AND reversed = 0
+           AND member_id IS NOT NULL ORDER BY member_id`, group.id,
+      );
+      for (const member of members) {
+        const memberId = Number(member.member_id);
+        const schedule = await db.getAllAsync<{
+          id: number; issue_date: string; due_date: string;
+          interest_due: number; principal_due: number;
+        }>(
+          `SELECT s.id, lr.issue_date, s.due_date, s.interest_due, s.principal_due
+           FROM loan_repayment_schedule s
+           JOIN loan_records lr ON lr.id = s.loan_id
+           JOIN financial_transactions disbursement ON disbursement.id = lr.disbursement_transaction_id
+           WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status <> 'cancelled'
+             AND disbursement.reversed = 0 AND s.is_voided = 0
+           ORDER BY lr.issue_date ASC, s.due_date ASC, s.installment_number ASC, s.id ASC`,
+          group.id, memberId,
+        );
+        const scheduleInterest = schedule.reduce((sum, row) => sum + Math.max(0, Number(row.interest_due) || 0), 0);
+        const schedulePrincipal = schedule.reduce((sum, row) => sum + Math.max(0, Number(row.principal_due) || 0), 0);
+
+        const totalInterestRow = await db.getFirstAsync<{ total: number }>(
+          `SELECT
+             COALESCE((SELECT SUM(lic.interest_amount) FROM loan_interest_charges lic
+               WHERE lic.group_id = ? AND lic.member_id = ? AND lic.is_voided = 0), 0)
+             + COALESCE((SELECT SUM(lr.total_interest) FROM loan_records lr
+               JOIN financial_transactions d ON d.id = lr.disbursement_transaction_id
+               WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status <> 'cancelled' AND d.reversed = 0), 0)
+             + COALESCE((SELECT SUM(mlic.interest_amount) FROM meeting_loan_interest_charges mlic
+               WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.is_voided = 0), 0)
+             + COALESCE((SELECT SUM(hi.historical_interest) FROM historical_transaction_imports hi
+               WHERE hi.group_id = ? AND hi.member_id = ? AND hi.historical_type = 'loan_disbursement'
+                 AND COALESCE(hi.is_deleted, 0) = 0), 0) AS total`,
+          group.id, memberId, group.id, memberId, group.id, memberId, group.id, memberId,
+        );
+        const issuedRow = await db.getFirstAsync<{ total: number }>(
+          `SELECT COALESCE(SUM(ABS(amount)), 0) AS total FROM financial_transactions
+           WHERE group_id = ? AND member_id = ? AND account_type = 'loan_fund'
+             AND transaction_type = 'loan_issued' AND reversed = 0`, group.id, memberId,
+        );
+        const openingRow = await db.getFirstAsync<{ total: number }>(
+          `SELECT COALESCE(opening_loan_balance, 0) AS total FROM member_opening_balances
+           WHERE group_id = ? AND member_id = ? LIMIT 1`, group.id, memberId,
+        );
+        const legacyInterest = Math.max(0, (Number(totalInterestRow?.total) || 0) - scheduleInterest);
+        const legacyPrincipal = Math.max(0, (Number(issuedRow?.total) || 0) + (Number(openingRow?.total) || 0) - schedulePrincipal);
+        let remainingLegacyInterest = legacyInterest;
+        let remainingLegacyPrincipal = legacyPrincipal;
+        const remainingSchedule = schedule.map(row => ({
+          id: Number(row.id),
+          issueDate: String(row.issue_date || '').slice(0, 10),
+          interest: Math.max(0, Number(row.interest_due) || 0),
+          principal: Math.max(0, Number(row.principal_due) || 0),
+        }));
+        const repayments = await db.getAllAsync<{ id: number; amount: number; created_at: string }>(
+          `SELECT id, amount, created_at FROM financial_transactions
+           WHERE group_id = ? AND member_id = ? AND account_type = 'loan_repayment'
+             AND transaction_type = 'loan_repayment' AND reversed = 0
+           ORDER BY created_at ASC, id ASC`, group.id, memberId,
+        );
+        for (const repayment of repayments) {
+          let remaining = Math.max(0, Number(repayment.amount) || 0);
+          let interestPaid = 0;
+          let principalPaid = 0;
+          const paymentDate = String(repayment.created_at || '').slice(0, 10);
+          for (const item of remainingSchedule) {
+            if (remaining <= 0.000001) break;
+            if (item.issueDate && paymentDate && item.issueDate > paymentDate) continue;
+            const interestPart = Math.min(remaining, item.interest);
+            item.interest -= interestPart;
+            remaining -= interestPart;
+            interestPaid += interestPart;
+            const principalPart = Math.min(remaining, item.principal);
+            item.principal -= principalPart;
+            remaining -= principalPart;
+            principalPaid += principalPart;
+          }
+          if (remaining > 0.000001) {
+            const legacyInterestPart = Math.min(remaining, remainingLegacyInterest);
+            remainingLegacyInterest -= legacyInterestPart;
+            remaining -= legacyInterestPart;
+            interestPaid += legacyInterestPart;
+            const legacyPrincipalPart = Math.min(remaining, remainingLegacyPrincipal);
+            remainingLegacyPrincipal -= legacyPrincipalPart;
+            remaining -= legacyPrincipalPart;
+            principalPaid += legacyPrincipalPart;
+          }
+          // A repayment can include a small legacy overpayment/rounding residue.
+          // Preserve the ledger total and classify any such residue as principal,
+          // never as unverified profit.
+          if (remaining > 0.000001) principalPaid += remaining;
+          await db.runAsync(
+            `UPDATE financial_transactions SET repayment_principal = ?, repayment_interest = ? WHERE id = ?`,
+            principalPaid, interestPaid, repayment.id,
+          );
+        }
+      }
+      // Unassigned group-level repayments cannot be attributed to a member's
+      // loan interest; retain them as principal rather than inventing profit.
+      await db.runAsync(
+        `UPDATE financial_transactions
+         SET repayment_principal = amount, repayment_interest = 0
+         WHERE group_id = ? AND account_type = 'loan_repayment'
+           AND transaction_type = 'loan_repayment' AND reversed = 0 AND member_id IS NULL`,
+        group.id,
+      );
+      await db.runAsync(
+        `UPDATE groups SET loan_repayment_split_migrated_at = ? WHERE id = ?`, now(), group.id,
+      );
+      await db.execAsync('COMMIT;');
+    } catch (error) {
+      await db.execAsync('ROLLBACK;');
+      throw error;
+    }
+  }
+}
+
 export async function recordLoanRepayment(
   groupId: number,
   memberId: number,
@@ -10341,6 +10495,7 @@ export async function recordLoanRepayment(
 
   const db = await getDatabase();
   if (!normalizeText(reason)) throw new Error('A reason is required for every financial transaction.');
+  await migrateHistoricalLoanRepaymentSplits(db);
   await ensureFinancialAccountsForGroup(db, groupId);
   const timestamp = now();
   await db.execAsync('BEGIN TRANSACTION;');
@@ -10386,8 +10541,9 @@ export async function recordLoanRepayment(
     const result = await db.runAsync(
       `INSERT INTO financial_transactions (
         group_id, account_type, amount, reason, member_id, meeting_id,
-        transaction_type, reversed_transaction_id, reversed, created_at
-      ) VALUES (?, 'loan_repayment', ?, ?, ?, ?, 'loan_repayment', NULL, 0, ?)`,
+        transaction_type, reversed_transaction_id, reversed, created_at,
+        repayment_principal, repayment_interest
+      ) VALUES (?, 'loan_repayment', ?, ?, ?, ?, 'loan_repayment', NULL, 0, ?, 0, 0)`,
       groupId, amount, normalizeText(reason), memberId, meetingId, timestamp,
     );
     const transactionId = result.lastInsertRowId;
@@ -10400,6 +10556,8 @@ export async function recordLoanRepayment(
 
     // Apply the payment to the oldest scheduled installments first, interest then principal.
     let remainingPayment = amount;
+    let repaymentInterest = 0;
+    let repaymentPrincipal = 0;
     const installments = await db.getAllAsync<{
       id: number; loan_id: number; interest_due: number; interest_paid: number;
       principal_due: number; principal_paid: number; due_date: string; installment_number: number;
@@ -10420,10 +10578,12 @@ export async function recordLoanRepayment(
       const interestOutstanding = Math.max(0, Number(installment.interest_due) - interestPaid);
       const interestPayment = Math.min(remainingPayment, interestOutstanding);
       interestPaid += interestPayment;
+      repaymentInterest += interestPayment;
       remainingPayment -= interestPayment;
       const principalOutstanding = Math.max(0, Number(installment.principal_due) - principalPaid);
       const principalPayment = Math.min(remainingPayment, principalOutstanding);
       principalPaid += principalPayment;
+      repaymentPrincipal += principalPayment;
       remainingPayment -= principalPayment;
       const fullyPaid = interestPaid + 0.000001 >= Number(installment.interest_due)
         && principalPaid + 0.000001 >= Number(installment.principal_due);
@@ -10443,6 +10603,24 @@ export async function recordLoanRepayment(
         await db.runAsync(`UPDATE loan_records SET status = 'paid', updated_at = ? WHERE id = ? AND status = 'active'`, timestamp, loanId);
       }
     }
+    if (remainingPayment > 0.000001) {
+      const previouslyCollected = await db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(repayment_interest), 0) AS total FROM financial_transactions
+         WHERE group_id = ? AND member_id = ? AND account_type = 'loan_repayment'
+           AND transaction_type = 'loan_repayment' AND reversed = 0 AND id <> ?`,
+        groupId, memberId, transactionId,
+      );
+      const interestStillOwed = Math.max(0, Number(loan.interest || 0) - Number(previouslyCollected?.total || 0) - repaymentInterest);
+      const interestPart = Math.min(remainingPayment, interestStillOwed);
+      repaymentInterest += interestPart;
+      remainingPayment -= interestPart;
+      repaymentPrincipal += remainingPayment;
+      remainingPayment = 0;
+    }
+    await db.runAsync(
+      `UPDATE financial_transactions SET repayment_principal = ?, repayment_interest = ? WHERE id = ?`,
+      repaymentPrincipal, repaymentInterest, transactionId,
+    );
     await db.runAsync("UPDATE groups SET status = 'active', last_activity_at = ? WHERE id = ?", timestamp, groupId);
     await db.execAsync('COMMIT;');
     return transactionId;
@@ -11908,6 +12086,7 @@ export async function getMeetingTransactionSummary(
   meetingId: number,
 ): Promise<MeetingTransactionSummary> {
   const db = await getDatabase();
+  await migrateHistoricalLoanRepaymentSplits(db);
 
   const meeting = await db.getFirstAsync<{ group_id: number }>(
     `SELECT group_id FROM group_meetings WHERE id = ? LIMIT 1`,
@@ -11930,6 +12109,7 @@ export async function getMeetingTransactionSummary(
     transaction_type: string;
     original_transaction_type: string | null;
     amount: number;
+    repayment_principal: number | null;
     member_id: number | null;
   }>(
     `SELECT
@@ -11937,6 +12117,7 @@ export async function getMeetingTransactionSummary(
        ft.transaction_type,
        original.transaction_type AS original_transaction_type,
        ft.amount,
+       ft.repayment_principal,
        ft.member_id
      FROM financial_transactions ft
      LEFT JOIN financial_transactions original
@@ -11949,6 +12130,7 @@ export async function getMeetingTransactionSummary(
   let savings = 0;
   let fines = 0;
   let loanRepayment = 0;
+  let loanRepaymentPrincipal = 0;
   let socialFund = 0;
   let externalFund = 0;
   const otherIncomeRow = meeting
@@ -11995,6 +12177,7 @@ export async function getMeetingTransactionSummary(
       effectiveType === 'loan_repayment'
     ) {
       loanRepayment += amount;
+      loanRepaymentPrincipal += Number(row.repayment_principal ?? 0) || 0;
       totalCollected += amount;
     }
 
@@ -12046,7 +12229,7 @@ export async function getMeetingTransactionSummary(
   const loanFundCollections =
     savings +
     (allowFinesForLoans ? fines : 0) +
-    loanRepayment +
+    loanRepaymentPrincipal +
     (allowSocialFundForLoans ? socialFund : 0) +
     (allowExternalFundForLoans ? externalFund : 0) +
     (allowOtherIncomeForLoans ? otherIncome : 0) +
@@ -12163,8 +12346,8 @@ async function recalculateFinancialAccountsForGroup(
   );
   balances.savings += Number(openingSavings?.total) || 0;
 
-  // Loan Fund follows the agreed formula:
-  // savings + paid fines + all other Loan Fund collections - loan disbursements.
+  // Loan Fund follows the agreed formula: savings + paid fines + permitted
+  // collections + repayment principal (not interest) - loan disbursements.
   // Insurance is separate. Expenditure Fund is also tracked separately and
   // is not subtracted from the Loan Fund formula.
   const issued = await db.getFirstAsync<{ total: number }>(
@@ -12193,6 +12376,14 @@ async function recalculateFinancialAccountsForGroup(
   );
   const otherIncome = Number(otherIncomeRow?.total) || 0;
 
+  const principalRepayments = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.repayment_principal), 0) AS total
+     FROM financial_transactions ft
+     WHERE group_id = ? AND account_type = 'loan_repayment'
+       AND transaction_type = 'loan_repayment' AND reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
   balances.loan_fund = Math.max(
     0,
     balances.savings +
@@ -12201,7 +12392,7 @@ async function recalculateFinancialAccountsForGroup(
       (allowExternalFundForLoans ? balances.external_fund : 0) +
       (allowOtherIncomeForLoans ? otherIncome : 0) +
       balances.loan_fund +
-      balances.loan_repayment -
+      (Number(principalRepayments?.total) || 0) -
       issuedAmount,
   );
 
@@ -15307,6 +15498,11 @@ export async function approveHistoricalMigrationImport(input: {
           groupId, accountType, signedAmount, reason, member?.id ?? null, transactionType, ledgerDate,
         );
         transactionId = Number(inserted.lastInsertRowId);
+        if (draft.category === 'loan_repayment') {
+          // Re-run the chronological split migration when the next financial
+          // summary is requested, including this newly approved backdated row.
+          await db.runAsync('UPDATE groups SET loan_repayment_split_migrated_at = NULL WHERE id = ?', groupId);
+        }
         await db.runAsync(
           'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
           signedAmount, timestamp, groupId, accountType,
