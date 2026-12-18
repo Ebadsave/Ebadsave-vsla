@@ -1477,6 +1477,20 @@ status TEXT NOT NULL DEFAULT 'active',
       FOREIGN KEY (member_id) REFERENCES members(id)
     );
 
+    CREATE TABLE IF NOT EXISTS meeting_postponements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      original_meeting_date TEXT NOT NULL,
+      rescheduled_meeting_date TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      authorized_by_member_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      protected_loan_count INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (authorized_by_member_id) REFERENCES members(id),
+      UNIQUE(group_id, original_meeting_date)
+    );
+
     CREATE TABLE IF NOT EXISTS meeting_attendance (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       meeting_id INTEGER NOT NULL,
@@ -4529,7 +4543,7 @@ export type EbadsaveBackup = {
 const BACKUP_TABLES = [
   'groups', 'group_registration_attempts', 'members', 'member_opening_balances', 'onboarding_balance_audit',
   'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history', 'next_of_kin_benefits', 'group_rules',
-  'vsla_setup_rules', 'group_meetings', 'member_credentials',
+  'vsla_setup_rules', 'group_meetings', 'meeting_postponements', 'member_credentials',
   'member_auth_attempts', 'member_transaction_signatures', 'app_access_sessions',
   'app_access_authorizers', 'meeting_attendance', 'meeting_closures',
   'financial_accounts', 'financial_collections', 'financial_collection_items',
@@ -4583,7 +4597,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
   // empty, so adding a table cannot accidentally leak other groups' data.
   const groupTables = new Set([
     'group_registration_attempts', 'group_rules', 'vsla_setup_rules',
-    'group_meetings', 'financial_accounts', 'financial_collections',
+    'group_meetings', 'meeting_postponements', 'financial_accounts', 'financial_collections',
     'financial_collection_items', 'financial_transactions',
     'insurance_replenishment_obligations', 'insurance_replenishment_payments',
     'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
@@ -4787,7 +4801,7 @@ export async function restoreGroupDatabaseBackup(
   }
 
   const groupOwnedTables = new Set([
-    'group_registration_attempts', 'group_rules', 'vsla_setup_rules', 'group_meetings',
+    'group_registration_attempts', 'group_rules', 'vsla_setup_rules', 'group_meetings', 'meeting_postponements',
     'financial_accounts', 'financial_collections', 'financial_collection_items',
     'financial_transactions', 'insurance_replenishment_obligations', 'insurance_replenishment_payments',
     'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
@@ -4821,7 +4835,7 @@ export async function restoreGroupDatabaseBackup(
   ]);
   for (const table of BACKUP_TABLES) {
     if (table === 'groups') continue;
-    const rows = parsed.tables[table] as Record<string, unknown>[];
+    const rows = Array.isArray(parsed.tables[table]) ? parsed.tables[table] as Record<string, unknown>[] : [];
     const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${table}")`);
     const names = new Set(columns.map((column) => column.name));
     for (const row of rows) {
@@ -4852,7 +4866,7 @@ export async function restoreGroupDatabaseBackup(
   await db.execAsync('BEGIN TRANSACTION;');
   try {
     for (const table of BACKUP_TABLES) {
-      const rows = parsed.tables[table] as Record<string, unknown>[];
+      const rows = Array.isArray(parsed.tables[table]) ? parsed.tables[table] as Record<string, unknown>[] : [];
       for (const row of rows) {
         const keys = Object.keys(row);
         if (!keys.length) continue;
@@ -6012,7 +6026,19 @@ export async function applyMeetingDayLoanInterest(
     const referenceDate = referenceDates.length ? referenceDates[referenceDates.length - 1] : null;
     if (!referenceDate) continue;
 
-    const days = daysBetweenDates(referenceDate, meetingDate);
+    // For legacy member-level loans, evaluate the monthly window against
+    // the cancelled meeting date, but record the charge on the actual meeting
+    // date. This avoids missing a legitimate monthly charge when a postponement
+    // pushes the meeting just beyond the normal 27–35 day window.
+    const postponedDueDate = await db.getFirstAsync<{ original_meeting_date: string }>(
+      `SELECT original_meeting_date FROM meeting_postponements
+       WHERE group_id = ? AND date(rescheduled_meeting_date) <= date(?)
+         AND date(original_meeting_date) > date(?)
+       ORDER BY id DESC LIMIT 1`,
+      groupId, meetingDate, referenceDate,
+    );
+    const interestWindowDate = dateOnly(postponedDueDate?.original_meeting_date) ?? meetingDate;
+    const days = daysBetweenDates(referenceDate, interestWindowDate);
     if (days < 27 || days > 35) continue;
 
     // The old 'fixed' method remains a one-time charge for legacy loans.
@@ -7610,7 +7636,7 @@ export async function deleteMeetingRecordsPermanently(
   if (!group) throw new Error('Group not found.');
   const members = await db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM members WHERE group_id = ?', groupId);
   const meetingTables = [
-    'group_meetings', 'meeting_attendance', 'financial_collections',
+    'group_meetings', 'meeting_postponements', 'meeting_attendance', 'financial_collections',
     'financial_collection_corrections', 'meeting_audit_records', 'meeting_loan_interest_charges',
     'receipts',
   ];
@@ -12821,6 +12847,115 @@ export async function getOpenMeeting(
   );
 }
 
+/**
+ * Records a postponed group meeting and shifts only loan obligations whose
+ * due date exactly matched the cancelled meeting date. This preserves the
+ * original interest already accrued while moving future scheduled dates by
+ * the same number of days, preventing an extra charge caused by postponement.
+ */
+export async function postponeMeetingDate(
+  groupId: number,
+  authorizedByMemberId: number,
+  originalMeetingDate: string,
+  rescheduledMeetingDate: string,
+  reason: string,
+): Promise<{ protectedLoanCount: number; daysPostponed: number }> {
+  const db = await getDatabase();
+  const originalDate = dateOnly(originalMeetingDate);
+  const newDate = dateOnly(rescheduledMeetingDate);
+  const cleanReason = normalizeText(reason);
+  if (!originalDate || !newDate) throw new Error('Enter both meeting dates in YYYY-MM-DD format.');
+  const originalParsed = new Date(`${originalDate}T00:00:00.000Z`);
+  const newParsed = new Date(`${newDate}T00:00:00.000Z`);
+  if (!Number.isFinite(originalParsed.getTime()) || originalParsed.toISOString().slice(0, 10) !== originalDate ||
+      !Number.isFinite(newParsed.getTime()) || newParsed.toISOString().slice(0, 10) !== newDate) {
+    throw new Error('One or both meeting dates are not valid calendar dates.');
+  }
+  if (newDate <= originalDate) throw new Error('The new meeting date must be after the original meeting date.');
+  if (!cleanReason) throw new Error('A reason for postponing the meeting is required.');
+
+  const actor = await db.getFirstAsync<{ status: string; role: string | null; assigned_roles: string | null; is_super_user: number | null }>(
+    `SELECT status, role, assigned_roles, is_super_user FROM members WHERE id = ? AND group_id = ? LIMIT 1`,
+    authorizedByMemberId, groupId,
+  );
+  const roles = (actor?.assigned_roles || '').split(',').map((value) => value.trim().toLowerCase());
+  if (!actor || String(actor.status).toLowerCase() !== 'active' ||
+      (!(Number(actor.is_super_user) === 1) && String(actor.role || '').toLowerCase() !== 'executive' && roles.length === 0)) {
+    throw new Error('Only an active group executive can record a meeting postponement.');
+  }
+  const openMeeting = await getOpenMeeting(groupId);
+  if (openMeeting) throw new Error('Close the currently open meeting before postponing another meeting date.');
+
+  const daysPostponed = daysBetweenDates(originalDate, newDate);
+  const existing = await db.getFirstAsync<{ id: number }>(
+    `SELECT id FROM meeting_postponements WHERE group_id = ? AND original_meeting_date = ? LIMIT 1`,
+    groupId, originalDate,
+  );
+  if (existing) throw new Error('This meeting date has already been postponed.');
+
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    const affectedLoans = await db.getAllAsync<{ id: number }>(
+      `SELECT id FROM loan_records
+       WHERE group_id = ? AND status IN ('active', 'frozen')
+         AND (date(due_date) = date(?) OR id IN (
+           SELECT loan_id FROM loan_repayment_schedule
+           WHERE date(due_date) = date(?) AND is_voided = 0
+         ))`,
+      groupId, originalDate, originalDate,
+    );
+    const loanIds = affectedLoans.map((loan) => Number(loan.id));
+    for (const loanId of loanIds) {
+      await db.runAsync(
+        `UPDATE loan_records SET due_date = date(due_date, ?), updated_at = ?
+         WHERE id = ? AND date(due_date) >= date(?)`,
+        `+${daysPostponed} days`, now(), loanId, originalDate,
+      );
+      await db.runAsync(
+        `UPDATE loan_repayment_schedule
+         SET due_date = date(due_date, ?),
+             status = CASE
+               WHEN date(due_date) = date(?) AND status = 'overdue'
+                 THEN CASE WHEN (principal_paid + interest_paid) > 0 THEN 'partial' ELSE 'pending' END
+               ELSE status
+             END,
+             updated_at = ?
+         WHERE loan_id = ? AND date(due_date) >= date(?) AND is_voided = 0`,
+        `+${daysPostponed} days`, originalDate, now(), loanId, originalDate,
+      );
+      await db.runAsync(
+        `UPDATE loan_interest_schedule_dates SET scheduled_date = date(scheduled_date, ?)
+         WHERE loan_id = ? AND date(scheduled_date) >= date(?) AND is_voided = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM loan_contract_interest_charges c
+             WHERE c.loan_id = loan_interest_schedule_dates.loan_id
+               AND c.scheduled_interest_date = loan_interest_schedule_dates.scheduled_date
+               AND c.is_voided = 0
+           )`,
+        `+${daysPostponed} days`, loanId, originalDate,
+      );
+    }
+    // Also move legacy member-level due dates for exactly the same original date.
+    await db.runAsync(
+      `UPDATE members SET loan_due_date = date(loan_due_date, ?)
+       WHERE group_id = ? AND loan_due_date IS NOT NULL AND date(loan_due_date) = date(?)`,
+      `+${daysPostponed} days`, groupId, originalDate,
+    );
+    await db.runAsync(
+      `INSERT INTO meeting_postponements (
+        group_id, original_meeting_date, rescheduled_meeting_date, reason,
+        authorized_by_member_id, created_at, protected_loan_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      groupId, originalDate, newDate, cleanReason, authorizedByMemberId, now(), loanIds.length,
+    );
+    await db.execAsync('COMMIT;');
+    return { protectedLoanCount: loanIds.length, daysPostponed };
+  } catch (error) {
+    await db.execAsync('ROLLBACK;');
+    throw error;
+  }
+}
+
 export async function getLastConcludedMeeting(
   groupId: number,
 ): Promise<GroupMeetingRecord | null> {
@@ -13485,6 +13620,18 @@ export async function startNewMeeting(
     throw new Error(
       'A meeting is already open for this group.',
     );
+  }
+
+  const pendingPostponement = await db.getFirstAsync<{ rescheduled_meeting_date: string }>(
+    `SELECT rescheduled_meeting_date FROM meeting_postponements
+     WHERE group_id = ? ORDER BY id DESC LIMIT 1`, groupId,
+  );
+  if (pendingPostponement) {
+    const rescheduledDate = dateOnly(pendingPostponement.rescheduled_meeting_date);
+    const today = formatLocalDate(new Date());
+    if (rescheduledDate && today < rescheduledDate) {
+      throw new Error(`This meeting was postponed until ${rescheduledDate}. The group cannot open it before that date.`);
+    }
   }
 
   const previousMeeting =
