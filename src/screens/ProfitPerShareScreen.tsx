@@ -20,6 +20,9 @@ type Props = NativeStackScreenProps<RootStackParamList, 'ProfitPerShare'>;
 const money = (currency: string, value: number): string =>
   `${currency} ${Math.round(Number(value) || 0).toLocaleString()}`;
 
+const moneyWithTwoDecimals = (currency: string, value: number): string =>
+  `${currency} ${Number(value || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
 /** YYYY-MM-DD -> DD/MM/YYYY */
 const dateLabel = (iso: string | null): string => {
   const match = iso ? iso.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
@@ -69,7 +72,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
       <ScrollView contentContainerStyle={styles.content}>
         <View style={styles.header}>
           <Text style={styles.eyebrow}>PROFIT PER SHARE</Text>
-          <Text style={styles.title}>{money(c, summary.profitPerShare)} per share</Text>
+          <Text style={styles.title}>{moneyWithTwoDecimals(c, summary.profitPerShare)} per share</Text>
           <Text style={styles.subtitle}>1 share = {money(c, summary.shareValue)} · Share-out day: {dateLabel(summary.shareOutDate)}</Text>
         </View>
 
@@ -90,7 +93,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           <Line label="− Expenses" value={money(c, summary.expenses)} />
           <Line label="Total profit" value={money(c, summary.totalProfit)} strong danger={loss} />
           <Line label="Total shares" value={summary.totalShares.toLocaleString()} strong />
-          <Line label="Profit per share" value={money(c, summary.profitPerShare)} strong />
+          <Line label="Profit per share" value={moneyWithTwoDecimals(c, summary.profitPerShare)} strong />
           {loss ? <Text style={styles.lossText}>The group has a net loss, so no profit is shared. Members still receive their savings.</Text> : null}
           {summary.totalShares === 0 ? <Text style={styles.lossText}>No member shares are recorded yet.</Text> : null}
         </View>
