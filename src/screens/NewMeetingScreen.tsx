@@ -14,7 +14,7 @@ import {
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import *  as FileSystem from 'expo-file-system/legacy';
 import { RootStackParamList } from '../../App'; 
-import { autoOpenMeeting, autoCloseMeeting } from '../services/BluetoothNearby';
+import { offerOpeningSummary } from '../services/MeetingBroadcast';
 import {
   getGroupById,
   getOpenMeeting,
@@ -218,6 +218,10 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
       setBackupReceipt(null);
       setCashInBox('');
       setCashCheck(null);
+
+      // Opening summary (money kept in the box) - offered by Bluetooth. Never blocks the meeting.
+      await offerOpeningSummary(groupId, Number(createdMeeting.id));
+
       await openRollCallForMeeting(createdMeeting);
     } catch (error) {
       Alert.alert(

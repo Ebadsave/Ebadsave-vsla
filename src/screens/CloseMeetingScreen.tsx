@@ -28,6 +28,7 @@ import {
 import { getExecutivePost, sendMeetingClosingSms } from '../services/meetingSms';
 import { exportDatabaseBackup, runAutomaticCloudBackup } from '../database/backup';
 import { sendSupervisorSmsAfterMeeting } from '../services/supervisorSms';
+import { prepareClosingSummary, promptShareSummary } from '../services/MeetingBroadcast';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'CloseMeeting'>;
 
@@ -249,6 +250,10 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
             if (!latestCashCheck.balanced) throw new Error('Cash no longer balances. Recheck the cash before closing.');
             const receipt = await verifyBackupBeforeClose();
 
+            // Closing summary for Bluetooth sharing (box, savings, expenses, members present).
+            // Built before closing from the same figures the cash check used; null if it fails.
+            const closingSummary = await prepareClosingSummary(groupId, meetingId, cashAmount);
+
             let smsStatus = '';
             try {
               const sms = await sendMeetingClosingSms({
@@ -275,6 +280,9 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
 
             // Supervisor SMS (aggregated only). Never blocks or fails the meeting.
             const supervisorSmsStatus = await sendSupervisorSmsAfterMeeting({ groupId, meetingId });
+
+            // Offer the closing summary by Bluetooth. The meeting is already closed and recorded.
+            if (closingSummary) await promptShareSummary(closingSummary);
 
             Alert.alert(
               'Meeting Closed',
