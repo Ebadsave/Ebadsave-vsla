@@ -71,8 +71,32 @@ function isSavings(item: RemotePassbookTransaction) {
 function isRepayment(item: RemotePassbookTransaction) {
   return /repay/i.test(item.transactionType);
 }
+/** One row per member written by the administrator's sync: shares, profit per
+ * share and the member's profit. It is a calculation, not a payment. */
+function isProfitSummary(item: RemotePassbookTransaction) {
+  return item.transactionType === 'profit_summary';
+}
+type ProfitSummary = {
+  shares: number; totalShares: number; profitPerShare: number;
+  profit: number; savings: number; payable: boolean; shareOutDate: string | null;
+};
+function parseProfitSummary(item: RemotePassbookTransaction | undefined): ProfitSummary | null {
+  if (!item) return null;
+  try {
+    const raw = JSON.parse(item.description ?? '{}') as Record<string, unknown>;
+    const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+    return {
+      shares: num(raw.sh), totalShares: num(raw.ts), profitPerShare: num(raw.pps),
+      profit: num(raw.p), savings: num(raw.sv), payable: raw.pay === 1,
+      shareOutDate: typeof raw.d === 'string' ? raw.d : null,
+    };
+  } catch {
+    return null;
+  }
+}
 function isProfitShare(item: RemotePassbookTransaction) {
   return (
+    !isProfitSummary(item) &&
     /(share|profit|dividend)/i.test(item.transactionType) &&
     !/(repay|loan)/i.test(item.transactionType)
   );
@@ -187,7 +211,10 @@ export default function MemberPassbookScreen({ navigation }: Props) {
   };
 
   const sections = useMemo(() => {
-    const all = data?.transactions ?? [];
+    const everything = data?.transactions ?? [];
+    const profitSummary = parseProfitSummary(everything.find(isProfitSummary));
+    // The summary row is a calculation; it never appears in payment lists.
+    const all = everything.filter((item) => !isProfitSummary(item));
     const savings = all.filter(isSavings);
     const repayments = all.filter(isRepayment);
     const profitShare = all.filter(isProfitShare);
@@ -204,6 +231,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
       profitShare,
       loansIssued,
       broughtForward,
+      profitSummary,
       totalRepaid: sumOf(repayments),
       totalProfitShare: sumOf(profitShare),
     };
@@ -250,6 +278,30 @@ export default function MemberPassbookScreen({ navigation }: Props) {
         <View style={[styles.amountCard, compact && styles.compactCard]}>
           <Text style={styles.cardLabel}>My Profit / Share Received</Text>
           <Text style={[styles.cardValue, { color: '#166534' }]}>{money(sections.totalProfitShare)}</Text>
+        </View>
+        <View style={[styles.datesCard, compact && styles.compactCard]}>
+          <Text style={styles.sectionTitleInside}>My profit per share</Text>
+          {sections.profitSummary ? (
+            <>
+              <Row label="My shares" value={sections.profitSummary.shares.toLocaleString()} />
+              <Row label="Group total shares" value={sections.profitSummary.totalShares.toLocaleString()} />
+              <Row label="Profit per share" value={money(sections.profitSummary.profitPerShare)} />
+              <Row
+                label={sections.profitSummary.payable ? 'My profit (payable now)' : 'My profit (estimate)'}
+                value={money(sections.profitSummary.profit)}
+              />
+              <Row label="My total savings + profit" value={money(sections.profitSummary.savings + sections.profitSummary.profit)} />
+              <Text style={styles.updated}>
+                {sections.profitSummary.payable
+                  ? 'Profit is paid on share-out day.'
+                  : sections.profitSummary.shareOutDate
+                    ? `Profit is paid only on share-out day (${dateLabel(sections.profitSummary.shareOutDate)}). This figure can still change.`
+                    : 'Profit is paid only on share-out day. This figure can still change.'}
+              </Text>
+            </>
+          ) : (
+            <Text style={styles.empty}>Profit per share has not been synced by the administrator yet.</Text>
+          )}
         </View>
         <View style={[styles.amountCard, compact && styles.compactCard, isOverdue && styles.overdueCard]}>
           <Text style={styles.cardLabel}>My Unpaid Loan Balance</Text>
@@ -344,3 +396,4 @@ const styles = StyleSheet.create({
   phoneLink: { color: '#166534', fontWeight: '900', textDecorationLine: 'underline' },
   compactCard: { padding: 10, marginBottom: 6 }, primaryButton: { backgroundColor: '#16a34a', paddingVertical: 13, paddingHorizontal: 28, borderRadius: 12, marginBottom: 18 }, primaryText: { color: '#fff', fontWeight: '800' }, backText: { color: '#166534', fontWeight: '700' },
 });
+

@@ -100,6 +100,10 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
     navigation.navigate('ShareOutCalculation', { groupId, executiveMemberId });
   };
 
+  const openProfitPerShare = () => {
+    navigation.navigate('ProfitPerShare', { groupId, executiveMemberId });
+  };
+
   const openRotatingFund = () => {
     navigation.navigate('RotatingFund', { groupId, executiveMemberId, currency: dashboardSummary?.currency || 'UGX' });
   };
@@ -336,6 +340,15 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
 
+        <TouchableOpacity style={styles.menuButton} onPress={openProfitPerShare} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>★</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Profit Per Share</Text>
+            <Text style={styles.menuDescription}>Total shares, total profit, profit per share and each member's profit. Paid on share-out day only.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
+
         <TouchableOpacity style={styles.menuButton} onPress={openShareOutPreview} activeOpacity={0.85}>
           <View style={styles.iconCircle}><Text style={styles.iconText}>%</Text></View>
           <View style={styles.menuTextArea}>
@@ -485,3 +498,4 @@ const styles = StyleSheet.create({
   cancelButton: { marginTop: 10, borderWidth: 1, borderColor: '#d1d5db', borderRadius: 9, paddingVertical: 13, alignItems: 'center' },
   cancelButtonText: { color: '#374151', fontSize: 14, fontWeight: '700' },
 });
+
