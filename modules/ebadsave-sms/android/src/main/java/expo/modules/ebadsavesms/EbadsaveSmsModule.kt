@@ -1,116 +1,151 @@
 package expo.modules.ebadsavesms
 
 import android.Manifest
-import android.app.Activity
-import android.app.PendingIntent
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.telephony.SmsManager
-import androidx.core.content.ContextCompat
-import expo.modules.kotlin.Promise
+import android.net.Uri
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 /**
- * Sends a text through the phone's own SIM with SmsManager. No internet, no gateway.
- * The promise resolves "sent" once the radio has accepted every message part, and
- * rejects with a code (E_NO_PERMISSION, E_NO_SIGNAL, E_RADIO_OFF, E_GENERIC, E_TIMEOUT...)
- * so the app can mark that member as Failed and carry on.
+ * JS bridge for the subscription. All logic lives in BillingCore.kt (tested) and the
+ * background MomoSmsReceiver; this file only moves JSON strings across.
  */
 class EbadsaveSmsModule : Module() {
+  private fun context(): Context =
+    appContext.reactContext?.applicationContext ?: throw IllegalStateException("App context is not available.")
+
+  private fun resultJson(r: BillingResult): String =
+    JSONObject()
+      .put("outcome", r.outcome.name)
+      .put("amount", r.amount)
+      .put("txId", r.txId)
+      .put("required", r.required)
+      .put("paidUntil", r.paidUntil)
+      .put("members", r.members)
+      .put("group", r.group)
+      .toString()
+
+  private fun rank(o: Outcome): Int = when (o) {
+    Outcome.UNLOCKED -> 7
+    Outcome.DUPLICATE -> 6
+    Outcome.AMOUNT_TOO_LOW -> 5
+    Outcome.TOO_OLD -> 4
+    Outcome.NO_SNAPSHOT -> 3
+    Outcome.WRONG_RECEIVER -> 2
+    else -> 0
+  }
+
   override fun definition() = ModuleDefinition {
     Name("EbadsaveSms")
 
-    AsyncFunction("sendSms") { phone: String, message: String, promise: Promise ->
-      val context = appContext.reactContext
-      if (context == null) {
-        promise.reject("E_NO_CONTEXT", "App context is not available.", null)
-        return@AsyncFunction
+    /** Everything JS needs to work out the status (trial / active / grace / locked). */
+    Function("getBillingState") { ->
+      val store = PrefsStore(context())
+      val state = JSONObject()
+        .put("trialStart", store.getLong(BillingKeys.TRIAL_START, 0L))
+        .put("paidUntil", store.getLong(BillingKeys.PAID_UNTIL, 0L))
+        .put("lastSeen", store.getLong(BillingKeys.LAST_SEEN, 0L))
+        .put("fee", store.getLong(BillingKeys.FEE, 0L))
+        .put("members", store.getLong(BillingKeys.MEMBERS, 0L))
+        .put("group", store.getString(BillingKeys.GROUP) ?: "")
+        .put("usedCount", BillingEngine.usedTx(store).size)
+      val last = store.getString(BillingKeys.LAST_PAYMENT)
+      if (last != null) {
+        try { state.put("lastPayment", JSONObject(last)) } catch (_: Exception) {}
       }
-      if (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS)
-        != PackageManager.PERMISSION_GRANTED
-      ) {
-        promise.reject("E_NO_PERMISSION", "SEND_SMS permission was not granted.", null)
-        return@AsyncFunction
-      }
-      sendThroughSim(context, phone, message, promise)
-    }
-  }
-
-  private fun smsManager(context: Context): SmsManager =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      context.getSystemService(SmsManager::class.java)
-    } else {
-      @Suppress("DEPRECATION") SmsManager.getDefault()
+      state.toString()
     }
 
-  private fun sendThroughSim(context: Context, phone: String, message: String, promise: Promise) {
-    try {
-      val manager = smsManager(context)
-      val parts = manager.divideMessage(message)
-      val total = parts.size
-      val action = "expo.modules.ebadsavesms.SENT_" + UUID.randomUUID()
-      val finished = AtomicBoolean(false)
-      val received = AtomicInteger(0)
-      val handler = Handler(Looper.getMainLooper())
-      var receiver: BroadcastReceiver? = null
-
-      fun finish(error: Pair<String, String>?) {
-        if (!finished.compareAndSet(false, true)) return
-        handler.removeCallbacksAndMessages(null)
-        try { receiver?.let { context.unregisterReceiver(it) } } catch (_: Exception) {}
-        if (error == null) promise.resolve("sent") else promise.reject(error.first, error.second, null)
+    /** The app writes the fee it counted from the member register; the receiver trusts only this. */
+    Function("setBillingSnapshot") { json: String ->
+      val input = JSONObject(json)
+      synchronized(BillingActions.LOCK) {
+        val store = PrefsStore(context())
+        store.putLong(BillingKeys.FEE, input.optLong("fee", 0L))
+        store.putLong(BillingKeys.MEMBERS, input.optLong("members", 0L))
+        store.putString(BillingKeys.GROUP, input.optString("group", ""))
+        val trialStart = input.optLong("trialStart", 0L)
+        if (trialStart > 0L && store.getLong(BillingKeys.TRIAL_START, 0L) <= 0L) {
+          store.putLong(BillingKeys.TRIAL_START, trialStart) // set once, never moved
+        }
+        store.putLong(BillingKeys.LAST_SEEN, BillingEngine.effectiveNow(store, System.currentTimeMillis()))
       }
+      "ok"
+    }
 
-      val sentReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, intent: Intent?) {
-          if (resultCode != Activity.RESULT_OK) {
-            val code = when (resultCode) {
-              SmsManager.RESULT_ERROR_NO_SERVICE -> "E_NO_SIGNAL"
-              SmsManager.RESULT_ERROR_RADIO_OFF -> "E_RADIO_OFF"
-              SmsManager.RESULT_ERROR_NULL_PDU -> "E_BAD_NUMBER"
-              else -> "E_GENERIC"
-            }
-            finish(Pair(code, "SMS was not sent (code $resultCode)."))
-          } else if (received.incrementAndGet() >= total) {
-            finish(null)
+    /** Remembers the latest time seen so rolling the phone clock back gains nothing. */
+    Function("touchClock") { ->
+      synchronized(BillingActions.LOCK) {
+        val store = PrefsStore(context())
+        store.putLong(BillingKeys.LAST_SEEN, BillingEngine.effectiveNow(store, System.currentTimeMillis()))
+      }
+      "ok"
+    }
+
+    /** MANUAL BACKUP: scans the SMS inbox (last N days) for the MoMo payment and unlocks if valid. */
+    AsyncFunction("verifyFromInbox") { maxAgeDays: Int ->
+      val ctx = context()
+      if (ctx.checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+        return@AsyncFunction JSONObject().put("outcome", "NO_PERMISSION").toString()
+      }
+      val now = System.currentTimeMillis()
+      val since = now - maxAgeDays.toLong() * BillingConfig.DAY_MS
+      var best = BillingResult(Outcome.NOT_PAYMENT)
+      var scanned = 0
+      val cursor = ctx.contentResolver.query(
+        Uri.parse("content://sms/inbox"),
+        arrayOf("address", "body", "date"),
+        "date >= ?",
+        arrayOf(since.toString()),
+        "date DESC",
+      )
+      cursor?.use { c ->
+        val addressIdx = c.getColumnIndex("address")
+        val bodyIdx = c.getColumnIndex("body")
+        val dateIdx = c.getColumnIndex("date")
+        while (c.moveToNext() && scanned < 300) {
+          scanned++
+          val address = if (addressIdx >= 0) c.getString(addressIdx) else null
+          val body = if (bodyIdx >= 0) c.getString(bodyIdx) else null
+          val received = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
+          if (address == null || body == null || !MomoParser.isAllowedSender(address)) continue
+          val result = synchronized(BillingActions.LOCK) {
+            BillingEngine.process(PrefsStore(ctx), address, body, received, now, maxAgeDays)
+          }
+          if (rank(result.outcome) > rank(best.outcome)) best = result
+          if (result.outcome == Outcome.UNLOCKED) {
+            BillingActions.onUnlocked(ctx, result, false)
+            break
           }
         }
       }
-      receiver = sentReceiver
-      ContextCompat.registerReceiver(
-        context, sentReceiver, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED,
-      )
+      resultJson(best)
+    }
 
-      val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT
-      val sentIntents = ArrayList<PendingIntent>()
-      for (i in 0 until total) {
-        val intent = Intent(action).setPackage(context.packageName)
-        sentIntents.add(PendingIntent.getBroadcast(context, i, intent, flags))
+    /** Manual unlock code: JS has checked the code; this applies the period once per code. */
+    Function("grantDays") { days: Int, refId: String ->
+      synchronized(BillingActions.LOCK) {
+        val store = PrefsStore(context())
+        if (BillingEngine.usedTx(store).contains(refId)) {
+          JSONObject().put("ok", false).put("reason", "USED").toString()
+        } else {
+          val until = BillingEngine.grantPeriod(store, System.currentTimeMillis(), days)
+          BillingEngine.markUsed(store, refId)
+          JSONObject().put("ok", true).put("paidUntil", until).toString()
+        }
       }
+    }
 
-      handler.postDelayed({ finish(Pair("E_TIMEOUT", "The phone did not confirm the SMS in time.")) }, 45_000)
+    /** Sends one SMS through the SIM with no screen and no internet. Returns sent / no_permission / failed. */
+    AsyncFunction("sendSmsDirect") { phone: String, text: String ->
+      BillingActions.sendSms(context(), phone, text)
+    }
 
-      if (total == 1) {
-        manager.sendTextMessage(phone, null, message, sentIntents[0], null)
-      } else {
-        manager.sendMultipartTextMessage(phone, null, parts, sentIntents, null)
-      }
-    } catch (e: SecurityException) {
-      promise.reject("E_NO_PERMISSION", "SEND_SMS permission was refused.", e)
-    } catch (e: IllegalArgumentException) {
-      promise.reject("E_BAD_NUMBER", "Invalid phone number or message.", e)
-    } catch (e: Exception) {
-      promise.reject("E_GENERIC", e.message ?: "SMS failed.", e)
+    /** Older name kept so nothing that already calls it breaks. */
+    AsyncFunction("sendSms") { phone: String, message: String ->
+      BillingActions.sendSms(context(), phone, message)
     }
   }
 }
