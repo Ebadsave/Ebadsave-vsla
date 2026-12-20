@@ -1447,7 +1447,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px;border:1px solid #cbd5
 .legend{margin:4px 0 8px}
 .val.st-over,.badge.st-over{color:#b91c1c}.val.st-due,.badge.st-due{color:#a16207}
 .badge.st-over{background:#fee2e2}.badge.st-due{background:#fef9c3}.badge.st-run{background:#dcfce7;color:#15803d}.badge.st-none{background:#f1f5f9;color:#475569}
-.mem.st-over-row{border-left-color:#dc2626;background:#fef2f2}.mem.st-due-row{border-left-color:#eab308;background:#fefce8}.mem.st-run-row{border-left-color:#16a34a}
+.small.od{color:#b91c1c;font-weight:700}.mem.st-over-row{border-left-color:#dc2626;background:#fef2f2}.mem.st-due-row{border-left-color:#eab308;background:#fefce8}.mem.st-run-row{border-left-color:#16a34a}
 </style></head><body>
 <header><h1>Ebadsave Supervisor View</h1><div class="small" style="color:#dcfce7">View only</div></header>
 <main id="app"><div class="card">Loading…</div></main>
@@ -1514,7 +1514,7 @@ function start(){api('/v1/supervisor/view').then(function(res){
    var r=el('div','mem '+st[1]+'-row');
    var t=x.memberName+' - '+x.memberNumber+(x.phone?' - '+x.phone:'');
    var top=el('div','memtop');top.appendChild(el('div','val',t));top.appendChild(el('span','badge '+st[1],st[0]));r.appendChild(top);
-   r.appendChild(el('div','small','Savings '+money(x.savingsUgx)+' | Loan '+money(x.loanBalanceUgx)+(x.loanBalanceUgx>0?' | Due '+fd(x.loanDueDate):'')));
+   r.appendChild(el('div',x.loanStatus==='overdue'?'small od':'small','Savings '+money(x.savingsUgx)+' | Loan '+money(x.loanBalanceUgx)+(x.loanBalanceUgx>0?' | '+(x.loanStatus==='overdue'?'OVERDUE ':'Due ')+fd(x.loanDueDate):'')));
    var box=el('div','small');r.appendChild(box);
    r.onclick=function(){
     if(x.hasPassbook===false){box.textContent='Passbook not synced yet.';return;}
