@@ -15,6 +15,7 @@ import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import *  as FileSystem from 'expo-file-system/legacy';
 import { RootStackParamList } from '../../App'; 
 import { offerOpeningSummary } from '../services/MeetingBroadcast';
+import { sendMeetingOpeningSms } from '../services/meetingSms';
 import {
   getGroupById,
   getOpenMeeting,
@@ -218,6 +219,10 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
       setBackupReceipt(null);
       setCashInBox('');
       setCashCheck(null);
+
+      // Opening SMS to every member, silently from the SIM. Runs in the background and can never block the meeting.
+      void sendMeetingOpeningSms({ groupId, meetingId: Number(createdMeeting.id) })
+        .catch((smsError) => console.log('[SMS] opening SMS skipped', smsError));
 
       // Opening summary (money kept in the box) - offered by Bluetooth. Never blocks the meeting.
       await offerOpeningSummary(groupId, Number(createdMeeting.id));
