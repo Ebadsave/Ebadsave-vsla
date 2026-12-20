@@ -5,6 +5,7 @@ import { CLOUDFLARE_ENDPOINTS } from '../config/cloudflare';
 import * as SQLite from 'expo-sqlite';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
+import { guardDatabase } from '../subscription/readOnlyGuard';
 function generateLocalId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
@@ -1164,7 +1165,8 @@ async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
       throw error;
     });
   }
-  return databaseReadyPromise;
+  // READ-ONLY lock: while the subscription is overdue, every write through this handle is refused.
+  return guardDatabase(await databaseReadyPromise);
 }
 
 async function initializeDatabaseSchema(): Promise<SQLite.SQLiteDatabase> {
@@ -6723,7 +6725,7 @@ export async function updateMemberRole(
   memberId: number,
   role: string,
 ): Promise<void> {
-  const db = await dbPromise;
+  const db = await getDatabase();
 
   await db.runAsync(
     `UPDATE members
