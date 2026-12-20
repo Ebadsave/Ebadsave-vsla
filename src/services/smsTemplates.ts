@@ -77,6 +77,40 @@ export function meetingSummarySms(d: MeetingSmsData): string {
   return text.slice(0, SMS_MAX);
 }
 
+export interface MeetingOpeningSmsData {
+  groupName: string;
+  meetingDate: string;
+  memberName: string;
+  loanBalance: number;
+  loanDueDate: string | null;
+  /** Money kept in the box from the previous meeting(s). */
+  previousCashInBox: number;
+}
+
+/**
+ * Sent to each member when a meeting is OPENED. At most 160 characters.
+ * "Kyamusoni Vsla 20/12/26 meeting opened. Tukaheirwa J: loan bal 11,600 OVERDUE 13/11/26. Previous money kept 54,000"
+ * A loan past its due date is written OVERDUE in capital letters; no loan -> "no loan".
+ */
+export function meetingOpeningSms(d: MeetingOpeningSmsData): string {
+  const todayKey = dateKey(d.meetingDate) || dateKey(new Date().toISOString());
+  const dueKey = dateKey(d.loanDueDate);
+  const overdue = d.loanBalance > 0 && dueKey !== '' && dueKey < todayKey;
+  const build = (group: string, member: string) => {
+    const loan = d.loanBalance > 0
+      ? `loan bal ${num(d.loanBalance)}${dueKey ? ` ${overdue ? 'OVERDUE' : 'due'} ${dmy(d.loanDueDate)}` : ''}`
+      : 'no loan';
+    return `${group} ${dmy(d.meetingDate)} meeting opened. ${member}: ${loan}. Previous money kept ${num(d.previousCashInBox)}`;
+  };
+  let group = plain(d.groupName);
+  let member = shortMember(d.memberName);
+  let text = build(group, member);
+  const trim = (v: string) => v.slice(0, -1).trim();
+  while (text.length > SMS_MAX && group.length > 6) { group = trim(group); text = build(group, member); }
+  while (text.length > SMS_MAX && member.length > 4) { member = trim(member); text = build(group, member); }
+  return text.slice(0, SMS_MAX);
+}
+
 /** Group announcement, e.g. "Kampala Women Group: Meeting tomorrow at 5pm". */
 export function announcementSms(groupName: string, text: string): string {
   return `${groupName}: ${text.trim()}`;

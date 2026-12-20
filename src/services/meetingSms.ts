@@ -1,6 +1,7 @@
 import {
   getAppDatabase,
   getGroupById,
+  getMeetingCashReconciliation,
   getMemberLoanBalance,
   getMemberLoanDueDate,
   getMemberSavings,
@@ -13,7 +14,7 @@ import {
   type OutgoingSms,
   type SmsRunSummary,
 } from './smsSender';
-import { announcementSms, meetingSummarySms } from './smsTemplates';
+import { announcementSms, meetingOpeningSms, meetingSummarySms } from './smsTemplates';
 
 const EXECUTIVE_POSTS: Array<[string, string]> = [
   ['chairperson', 'Chairperson'], ['chair', 'Chairperson'],
@@ -106,6 +107,55 @@ export async function sendMeetingClosingSms(params: {
     });
   }
 
+  const summary = await sendSmsList(items, onProgress);
+  return { ...summary, recipients: items.length, noPhone };
+}
+
+/**
+ * One individual SMS per member when a meeting is OPENED: the member's own loan balance
+ * (OVERDUE in capitals when past due) and the money kept in the box from before.
+ * Ids are `open-<meetingId>-member-<id>`: a re-run skips members already sent.
+ */
+export async function sendMeetingOpeningSms(params: {
+  groupId: number;
+  meetingId: number;
+  onProgress?: (done: number, total: number) => void;
+}): Promise<SmsRunResult> {
+  const { groupId, meetingId, onProgress } = params;
+  const [group, members] = await Promise.all([getGroupById(groupId), getMembersByGroupId(groupId)]);
+  const database = await getAppDatabase();
+  const meeting = await database.getFirstAsync<{ meeting_date: string }>(
+    `SELECT meeting_date FROM group_meetings WHERE id = ? LIMIT 1`, meetingId,
+  );
+  if (!meeting) throw new Error('Meeting not found for SMS.');
+  // Nothing is recorded yet, so the expected cash is exactly what was kept from before.
+  const recon = await getMeetingCashReconciliation(meetingId, 0);
+
+  const groupName = group?.group_name || 'Ebadsave VSLA';
+  const items: OutgoingSms[] = [];
+  let noPhone = 0;
+  for (const member of members) {
+    if (!isValidUgandaPhone(member.phone)) { noPhone += 1; continue; }
+    const [loan, due] = await Promise.all([
+      getMemberLoanBalance(groupId, member.id),
+      getMemberLoanDueDate(groupId, member.id),
+    ]);
+    items.push({
+      id: `open-${meetingId}-member-${member.id}`,
+      to: member.phone as string,
+      text: meetingOpeningSms({
+        groupName,
+        meetingDate: meeting.meeting_date,
+        memberName: member.full_name,
+        loanBalance: Number(loan.balance || 0),
+        loanDueDate: due,
+        previousCashInBox: Number(recon.openingCash || 0),
+      }),
+      kind: 'meeting_opening',
+      memberName: member.full_name,
+      groupId, meetingId, memberId: member.id,
+    });
+  }
   const summary = await sendSmsList(items, onProgress);
   return { ...summary, recipients: items.length, noPhone };
 }

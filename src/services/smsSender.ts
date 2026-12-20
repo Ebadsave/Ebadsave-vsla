@@ -7,7 +7,7 @@ import { PermissionsAndroid, Platform } from 'react-native';
 import { sendSmsDirect } from '../../modules/ebadsave-sms/billing';
 import { getAppDatabase } from '../database/database';
 
-export type SmsKind = 'meeting_summary' | 'announcement' | 'supervisor_meeting' | 'supervisor_alert' | 'meeting_postponed';
+export type SmsKind = 'meeting_summary' | 'meeting_opening' | 'announcement' | 'supervisor_meeting' | 'supervisor_alert' | 'meeting_postponed';
 
 export interface OutgoingSms {
   /** Stable id. A message already marked 'sent' under this id is never sent twice. */
