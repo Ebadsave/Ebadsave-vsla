@@ -26,8 +26,10 @@ import {
   getMembersByGroupId,
   getOpenMeeting,
   getHomeDashboardSummary,
+  postponeMeetingDate,
   verifyHistoricalChairpersonPin,
 } from '../database/database';
+import { sendPostponementSms, type PostponementSmsParams } from '../services/postponementSms';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'GroupManagement'>;
 type MemberForApproval = {
@@ -52,6 +54,15 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
   const [dashboardSummary, setDashboardSummary] = useState<Awaited<ReturnType<typeof getHomeDashboardSummary>> | null>(null);
   const [onboardingMode, setOnboardingMode] = useState<'new' | 'existing'>('new');
   const [onboardingLocked, setOnboardingLocked] = useState(false);
+
+  const [postponeOpen, setPostponeOpen] = useState(false);
+  const localToday = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
+  const [postponeOriginalDate, setPostponeOriginalDate] = useState(localToday);
+  const [postponeNewDate, setPostponeNewDate] = useState('');
+  const [postponeReason, setPostponeReason] = useState('');
+  const [postponing, setPostponing] = useState(false);
+  const [postponePin, setPostponePin] = useState('');
+  const [postponeProgress, setPostponeProgress] = useState('');
 
   const [deleteSheetVisible, setDeleteSheetVisible] = useState(false);
   const [deleteAction, setDeleteAction] = useState<'historical' | 'meetings'>('historical');
@@ -83,6 +94,98 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
   }, [groupId]);
 
   useFocusEffect(useCallback(() => { loadManagementState(); }, [loadManagementState]));
+
+  const runPostponementSms = async (details: PostponementSmsParams) => {
+    const result = await sendPostponementSms(details, (done, total) => setPostponeProgress(`Sending SMS ${done}/${total}...`));
+    const lines = [
+      `Members: ${result.sent > 0 || result.skipped > 0 ? `${result.sent + result.skipped} sent` : 'none sent'}${result.failed > 0 ? `, ${result.failed} failed` : ''}${result.noPhone > 0 ? `, ${result.noPhone} without a valid phone` : ''}.`,
+      result.supervisor === 'sent' ? 'Supervisor: sent.' : result.supervisor === 'failed' ? 'Supervisor: failed.' : 'Supervisor: not set up.',
+    ];
+    if (result.permissionDenied) lines.push('SMS permission was refused, so nothing could be sent.');
+    return { result, text: lines.join('\n') };
+  };
+
+  const handlePostponeMeeting = () => {
+    if (postponing) return;
+    if (!executiveMemberId) {
+      Alert.alert('Executive Required', 'Assign an active executive before postponing a meeting.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(postponeOriginalDate) || !/^\d{4}-\d{2}-\d{2}$/.test(postponeNewDate)) {
+      Alert.alert('Meeting Dates', 'Enter both dates using YYYY-MM-DD format.');
+      return;
+    }
+    if (!postponeReason.trim()) {
+      Alert.alert('Reason Required', 'Enter why the meeting is being postponed.');
+      return;
+    }
+    if (!postponePin.trim()) {
+      Alert.alert('Executive Signature Required', 'The executive must enter their PIN to sign this postponement. Nothing changes until it is signed.');
+      return;
+    }
+    Alert.alert(
+      'Confirm Meeting Postponement',
+      `Move the meeting from ${postponeOriginalDate} to ${postponeNewDate}? Loans scheduled for repayment on ${postponeOriginalDate} will be FROZEN (no new interest) and their repayment date will move to next month. All active members and the supervisor will be sent an SMS.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Sign & Postpone', style: 'destructive', onPress: () => { void (async () => {
+          try {
+            setPostponing(true);
+            setPostponeProgress('Signing...');
+            // Throws (and changes nothing) when the PIN is wrong.
+            const result = await postponeMeetingDate(groupId, executiveMemberId, postponeOriginalDate, postponeNewDate, postponeReason, postponePin.trim());
+            setPostponePin('');
+            const details: PostponementSmsParams = {
+              groupId,
+              postponementId: result.postponementId,
+              originalDate: postponeOriginalDate,
+              newDate: postponeNewDate,
+              repaymentDate: result.newRepaymentDate,
+              reason: postponeReason,
+            };
+            let smsText = '';
+            let failed = 0;
+            try {
+              const sms = await runPostponementSms(details);
+              smsText = `\n\n${sms.text}`;
+              failed = sms.result.failed + (sms.result.supervisor === 'failed' ? 1 : 0);
+            } catch (smsError) {
+              smsText = '\n\nSMS could not be sent this time.';
+              failed = 1;
+            }
+            const message = `Signed. Meeting moved to ${postponeNewDate}. ${result.frozenLoanCount} loan(s) scheduled for the original date were frozen and their repayment date moved to ${result.newRepaymentDate}.${smsText}`;
+            setPostponeReason('');
+            setPostponeNewDate('');
+            setPostponeOpen(false);
+            if (failed > 0) {
+              Alert.alert('Meeting Postponed', message, [
+                { text: 'Close', style: 'cancel' },
+                { text: 'Retry failed SMS', onPress: () => { void (async () => {
+                  try {
+                    setPostponing(true);
+                    const retry = await runPostponementSms(details);
+                    Alert.alert('Postponement SMS', retry.text);
+                  } catch (retryError) {
+                    Alert.alert('Postponement SMS', retryError instanceof Error ? retryError.message : 'SMS could not be sent.');
+                  } finally {
+                    setPostponing(false);
+                    setPostponeProgress('');
+                  }
+                })(); } },
+              ]);
+            } else {
+              Alert.alert('Meeting Postponed', message);
+            }
+          } catch (error) {
+            Alert.alert('Unable to Postpone Meeting', error instanceof Error ? error.message : 'The meeting could not be postponed.');
+          } finally {
+            setPostponing(false);
+            setPostponeProgress('');
+          }
+        })(); } },
+      ],
+    );
+  };
 
   const handleAddMembers = () => navigation.navigate('AddMembers', { groupId });
 
@@ -376,6 +479,31 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
 
+        <TouchableOpacity style={styles.postponeMenuButton} onPress={() => setPostponeOpen((open) => !open)} activeOpacity={0.85}>
+          <View style={styles.postponeIconCircle}><Text style={styles.postponeIconText}>!</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.postponeMenuTitle}>Postpone a Meeting</Text>
+            <Text style={styles.postponeMenuDescription}>Holiday, disaster or emergency. The executive signs with their PIN; loans due that day are frozen and moved to next month, and members and supervisor get an SMS.</Text>
+          </View>
+          <Text style={styles.postponeArrow}>{postponeOpen ? '⌄' : '›'}</Text>
+        </TouchableOpacity>
+
+        {postponeOpen && (
+          <View style={styles.postponeCard}>
+            <Text style={styles.postponeLabel}>Original meeting date (YYYY-MM-DD)</Text>
+            <TextInput value={postponeOriginalDate} onChangeText={setPostponeOriginalDate} placeholder="2026-12-20" style={styles.postponeInput} autoCapitalize="none" />
+            <Text style={styles.postponeLabel}>New meeting date (YYYY-MM-DD)</Text>
+            <TextInput value={postponeNewDate} onChangeText={setPostponeNewDate} placeholder="2026-12-27" style={styles.postponeInput} autoCapitalize="none" />
+            <Text style={styles.postponeLabel}>Reason for postponement</Text>
+            <TextInput value={postponeReason} onChangeText={setPostponeReason} placeholder="Public holiday, disaster, emergency..." style={[styles.postponeInput, styles.postponeReasonInput]} multiline />
+            <Text style={styles.postponeLabel}>Executive signature: enter your PIN</Text>
+            <TextInput value={postponePin} onChangeText={setPostponePin} placeholder="Executive PIN" style={styles.postponeInput} secureTextEntry keyboardType="number-pad" maxLength={12} autoCapitalize="none" />
+            <TouchableOpacity style={[styles.postponeButton, postponing && { opacity: 0.6 }]} onPress={handlePostponeMeeting} disabled={postponing}>
+              {postponing ? <View style={{ flexDirection: 'row', alignItems: 'center' }}><ActivityIndicator color="#ffffff" /><Text style={[styles.postponeButtonText, { marginLeft: 8 }]}>{postponeProgress || 'Working...'}</Text></View> : <Text style={styles.postponeButtonText}>Sign & Confirm Postponement</Text>}
+            </TouchableOpacity>
+          </View>
+        )}
+
         <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()} activeOpacity={0.8}>
           <Text style={styles.backButtonText}>Back</Text>
         </TouchableOpacity>
@@ -424,6 +552,18 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
 }
 
 const styles = StyleSheet.create({
+  postponeMenuButton: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fef2f2', borderWidth: 2, borderColor: '#dc2626', borderRadius: 14, padding: 14, marginTop: 4, marginBottom: 12 },
+  postponeIconCircle: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#dc2626', alignItems: 'center', justifyContent: 'center', marginRight: 12 },
+  postponeIconText: { color: '#ffffff', fontSize: 20, fontWeight: '900' },
+  postponeMenuTitle: { color: '#b91c1c', fontSize: 16, fontWeight: '800' },
+  postponeMenuDescription: { color: '#991b1b', fontSize: 12, lineHeight: 17, marginTop: 3 },
+  postponeArrow: { color: '#dc2626', fontSize: 26, fontWeight: '800', marginLeft: 8 },
+  postponeCard: { marginBottom: 14, padding: 14, borderRadius: 12, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fca5a5' },
+  postponeLabel: { color: '#374151', fontSize: 12, fontWeight: '700', marginTop: 8, marginBottom: 5 },
+  postponeInput: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 8, backgroundColor: '#ffffff', minHeight: 44, paddingHorizontal: 11, color: '#111827', fontSize: 15 },
+  postponeReasonInput: { minHeight: 66, textAlignVertical: 'top', paddingTop: 10 },
+  postponeButton: { marginTop: 12, backgroundColor: '#dc2626', borderRadius: 9, paddingVertical: 13, alignItems: 'center' },
+  postponeButtonText: { color: '#ffffff', fontSize: 14, fontWeight: '800' },
   container: { flex: 1, backgroundColor: '#ffffff' },
   loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   loadingText: { marginTop: 12, color: '#374151', fontSize: 15 },
@@ -498,4 +638,3 @@ const styles = StyleSheet.create({
   cancelButton: { marginTop: 10, borderWidth: 1, borderColor: '#d1d5db', borderRadius: 9, paddingVertical: 13, alignItems: 'center' },
   cancelButtonText: { color: '#374151', fontSize: 14, fontWeight: '700' },
 });
-
