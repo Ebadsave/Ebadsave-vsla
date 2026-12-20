@@ -70,6 +70,7 @@ import SupportAccessLogScreen from './src/screens/SupportAccessLogScreen';
 import SupervisorLoginScreen from './src/screens/SupervisorLoginScreen';
 import SupervisorDashboardScreen from './src/screens/SupervisorDashboardScreen';
 import { DATA_STORAGE_NOTICE } from './src/config/legal';
+import SubscriptionGate from './src/subscription/SubscriptionGate';
 
 const SUPPORT_ADMIN_URL = 'https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/support-admin';
 
@@ -611,6 +612,7 @@ export default function App() {
   }
 
   return (
+    <SubscriptionGate>
     <NavigationContainer
       ref={navigationRef}
       initialState={initialNavigationState}
@@ -699,6 +701,7 @@ export default function App() {
         />
       </Stack.Navigator>
     </NavigationContainer>
+    </SubscriptionGate>
   );
 }
 
