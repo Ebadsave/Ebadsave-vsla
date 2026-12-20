@@ -4,7 +4,7 @@ import { normalizePhone } from '../utils/phone';
 // Sending is NEVER blocked by SMS credit, and the app never touches airtime or Mobile Money.
 
 import { PermissionsAndroid, Platform } from 'react-native';
-import SimSms from '../../modules/ebadsave-sms';
+import { sendSmsDirect } from '../../modules/ebadsave-sms/billing';
 import { getAppDatabase } from '../database/database';
 
 export type SmsKind = 'meeting_summary' | 'announcement' | 'supervisor_meeting' | 'supervisor_alert' | 'meeting_postponed';
@@ -189,11 +189,12 @@ export async function sendSmsList(
         if (!phone) error = 'E_BAD_NUMBER';
         else if (!allowed) { error = 'E_NO_PERMISSION'; summary.permissionDenied = true; }
         else {
-          try {
-            await SimSms(phone, item.text);
-          } catch (e) {
-            error = (e as { code?: string })?.code || 'E_GENERIC';
-          }
+          // Silent send through the SIM (native SmsManager). The old expo-sms call only opened
+          // the message composer, so nothing was sent until a person pressed Send.
+          // The native call does not throw: it returns 'sent' | 'no_permission' | 'failed'.
+          const outcome = await sendSmsDirect(phone, item.text);
+          if (outcome === 'no_permission') { error = 'E_NO_PERMISSION'; summary.permissionDenied = true; }
+          else if (outcome !== 'sent') error = 'E_GENERIC';
         }
 
         const now = new Date().toISOString();

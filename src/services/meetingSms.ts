@@ -46,9 +46,11 @@ export async function sendMeetingClosingSms(params: {
   groupId: number;
   meetingId: number;
   executiveMemberId: number;
+  /** Cash counted in the box at closing (already checked to equal the expected cash). */
+  cashInBox: number;
   onProgress?: (done: number, total: number) => void;
 }): Promise<SmsRunResult> {
-  const { groupId, meetingId, executiveMemberId, onProgress } = params;
+  const { groupId, meetingId, executiveMemberId, cashInBox, onProgress } = params;
   const [group, members] = await Promise.all([getGroupById(groupId), getMembersByGroupId(groupId)]);
   const database = await getAppDatabase();
   const meeting = await database.getFirstAsync<{ meeting_number: number; meeting_date: string }>(
@@ -64,10 +66,22 @@ export async function sendMeetingClosingSms(params: {
 
   for (const member of members) {
     if (!isValidUgandaPhone(member.phone)) { noPhone += 1; continue; }
-    const [savings, loan, due] = await Promise.all([
+    const [savings, loan, due, todayRow, paidRow] = await Promise.all([
       getMemberSavings(groupId, member.id),
       getMemberLoanBalance(groupId, member.id),
       getMemberLoanDueDate(groupId, member.id),
+      database.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+         WHERE meeting_id = ? AND group_id = ? AND member_id = ?
+           AND account_type = 'savings' AND transaction_type = 'savings_contribution' AND reversed = 0`,
+        meetingId, groupId, member.id,
+      ),
+      database.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+         WHERE meeting_id = ? AND group_id = ? AND member_id = ?
+           AND account_type = 'loan_repayment' AND transaction_type = 'loan_repayment' AND reversed = 0`,
+        meetingId, groupId, member.id,
+      ),
     ]);
     items.push({
       id: `meeting-${meetingId}-member-${member.id}`,
@@ -77,9 +91,12 @@ export async function sendMeetingClosingSms(params: {
         meetingNumber: Number(meeting.meeting_number),
         meetingDate: meeting.meeting_date,
         memberName: member.full_name,
+        todaySavings: Number(todayRow?.total ?? 0),
         totalSavings: savings,
+        loanPaidToday: Number(paidRow?.total ?? 0),
         loanBalance: Number(loan.balance || 0),
         loanDueDate: due,
+        cashInBox,
         executiveName: executive.full_name,
         executivePost,
       }),
