@@ -257,7 +257,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
             let smsStatus = '';
             try {
               const sms = await sendMeetingClosingSms({
-                groupId, meetingId, executiveMemberId: selectedExecutiveId,
+                groupId, meetingId, executiveMemberId: selectedExecutiveId, cashInBox: cashAmount,
                 onProgress: (done, total) => setSmsProgress({ done, total }),
               });
               smsStatus = `\n\nSMS report: Sent ${sms.sent}, Failed ${sms.failed}.`;

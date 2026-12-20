@@ -196,9 +196,9 @@ export default function SupervisorDashboardScreen({ navigation }: Props) {
                     {member.phone ? ` • ${member.phone}` : ''}
                   </Text>
                   <Text style={[styles.small, { color: look.color, fontWeight: '700' }]}>{look.text}</Text>
-                  <Text style={styles.small}>
+                  <Text style={[styles.small, member.loanStatus === 'overdue' ? { color: '#b91c1c', fontWeight: '700' } : null]}>
                     Savings {money(member.savingsUgx)} • Loan {money(member.loanBalanceUgx)}
-                    {member.loanBalanceUgx > 0 ? ` • Due ${member.loanDueDate ? dateLabel(member.loanDueDate) : '-'}` : ''}
+                    {member.loanBalanceUgx > 0 ? ` • ${member.loanStatus === 'overdue' ? 'OVERDUE' : 'Due'} ${member.loanDueDate ? dateLabel(member.loanDueDate) : '-'}` : ''}
                   </Text>
                 </TouchableOpacity>
                 {openMember === member.memberNumber ? (

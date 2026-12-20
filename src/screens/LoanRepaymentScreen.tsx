@@ -441,7 +441,7 @@ export default function LoanRepaymentScreen({
               Amount Due
             </Text>
 
-            <Text style={styles.balance}>
+            <Text style={[styles.balance, isLoanOverdue && styles.overdueText]}>
               {loadingBalance ? 'Loading…' : formatCurrency(loanBalance, currency)}
             </Text>
 
