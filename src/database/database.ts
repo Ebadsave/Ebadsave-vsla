@@ -4360,10 +4360,12 @@ export async function getMemberShareOutBasis(
 
 /* ============================================================
    PROFIT PER SHARE
-   Total Profit = Loan Interest + Fines + Other Income - Expenses
+   Total Profit = Loan Interest + Fines - Expenses
    Profit Per Share = Total Profit / Total Shares
    Member Profit = Member Shares x Profit Per Share
-   Profit is PAID only on share-out day; before then it is an estimate.
+   Allocations are visible before share-out day but remain locked.
+   Eligibility begins on/after the configured share-out date; allocation
+   records are not payment records.
    ============================================================ */
 
 export type ProfitPerShareMember = {
@@ -4495,7 +4497,11 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
   const shares = basis.map((b) => Math.max(0, Math.round(Number(b.shares) || 0)));
   const totalShares = shares.reduce((a, b) => a + b, 0);
 
-  const totalProfit = loanInterest + Number(finesRow?.total || 0) + otherIncome - expenses;
+  // The group's distributable profit follows the approved VSLA formula:
+  // collected loan interest + fines actually paid - recorded expenses.
+  // Other income is retained in the summary for transparency but is not
+  // included in member profit allocation.
+  const totalProfit = loanInterest + Number(finesRow?.total || 0) - expenses;
   const payableProfit = totalProfit > 0 ? totalProfit : 0;
   const profitPerShare = totalShares > 0 ? payableProfit / totalShares : 0;
   const profits = allocateByWeight(payableProfit, shares);
