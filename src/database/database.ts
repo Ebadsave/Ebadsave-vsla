@@ -7689,6 +7689,8 @@ export async function deleteMeetingRecordsPermanently(
 }
 
 export type HomeDashboardSummary = FinancialSummary & {
+  /** Cash physically in the box: the figure sent in meeting messages. */
+  moneyInBox: number;
   loansOut: number;
   outstandingFines: number;
   members: number;
@@ -7953,8 +7955,10 @@ export async function getHomeDashboardSummary(
   // Until the first meeting sits, Home reads the old book (confirmed) and nothing else.
   const baselineMode = historical.records > 0 && Number(meetingRow?.c) === 0;
   const totalFund = await getTotalFund(groupId);
+  const insuranceAccount = await getFinancialAccount(groupId, 'insurance_fund');
 
   const common = {
+    moneyInBox: moneyInBox(totalFund, insuranceAccount?.balance),
     members: Number(members?.count) || 0,
     currency: group.currency || 'UGX',
     openMeetingId: open?.id ?? null,
@@ -13987,6 +13991,11 @@ export async function getMeetingMemberStatements(
   );
 }
 
+/** One formula for Home, meeting messages and Close Meeting. */
+function moneyInBox(fund: TotalFundBreakdown, insuranceBalance?: number): number {
+  return Math.max(0, Number(fund.cashInBox || 0) + Number(insuranceBalance || 0));
+}
+
 /* ============================================================
    MEETING CLOSURE
    ============================================================ */
@@ -14028,10 +14037,7 @@ export async function getMeetingCashReconciliation(
    */
   const lifetime = await getTotalFund(meeting.group_id);
   const insuranceAccount = await getFinancialAccount(meeting.group_id, 'insurance_fund');
-  const expectedCash = Math.max(
-    0,
-    Number(lifetime.cashInBox || 0) + Number(insuranceAccount?.balance || 0),
-  );
+  const expectedCash = moneyInBox(lifetime, insuranceAccount?.balance);
 
   const summary = await getMeetingTransactionSummary(meetingId);
   const manualExpenseRow = await db.getFirstAsync<{ total: number }>(
