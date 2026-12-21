@@ -9,6 +9,8 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  ToastAndroid,
+  Platform,
   View,
 } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -254,41 +256,42 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
             // Built before closing from the same figures the cash check used; null if it fails.
             const closingSummary = await prepareClosingSummary(groupId, meetingId, cashAmount);
 
-            let smsStatus = '';
-            try {
-              const sms = await sendMeetingClosingSms({
-                groupId, meetingId, executiveMemberId: selectedExecutiveId, cashInBox: cashAmount,
-                onProgress: (done, total) => setSmsProgress({ done, total }),
-              });
-              smsStatus = `\n\nSMS report: Sent ${sms.sent}, Failed ${sms.failed}.`;
-              if (sms.noPhone > 0) smsStatus += ` ${sms.noPhone} member(s) have no valid phone number.`;
-              if (sms.permissionDenied) smsStatus += ' SMS permission was not allowed.';
-            } catch (smsError) {
-              setSmsProgress(null);
-              smsStatus = `\n\nSMS could not be prepared: ${smsError instanceof Error ? smsError.message : 'unknown error'}.`;
-            }
-            setSmsProgress(null);
+            // 1. Close FIRST: only fast local database work happens before the screen is released.
             await closeMeeting(meetingId, selectedExecutiveId, cashAmount, true, receipt);
             await approveMeetingSummary(meetingId, selectedExecutiveId).catch(() => undefined);
 
-            const cloudBackup = await runAutomaticCloudBackup(true);
-            const cloudBackupStatus = cloudBackup.success && !cloudBackup.skipped
-              ? `\n\nCloudflare: ${cloudBackup.message}`
-              : cloudBackup.skipped
-                ? '\n\nLocal backup: verified. Cloudflare upload was skipped because automatic cloud backup is not enabled. To enable it, open Data Backup & Restore, sign in as the group administrator, save a passphrase of at least 12 characters, and enable Automatic Cloudflare Backup.'
-                : `\n\nLocal backup: verified. Cloudflare upload failed: ${cloudBackup.error || cloudBackup.message}. The meeting is closed and its local records are safe; retry the cloud upload from Data Backup & Restore when connectivity and administrator authorization are available.`;
+            // 2. Everything slow runs in the background, one after another (the SMS sender allows
+            //    only one run at a time). None of it can block or fail the closed meeting.
+            void (async () => {
+              const lines: string[] = [];
+              try {
+                const sms = await sendMeetingClosingSms({
+                  groupId, meetingId, executiveMemberId: selectedExecutiveId, cashInBox: cashAmount,
+                });
+                lines.push(`Member SMS: sent ${sms.sent}, failed ${sms.failed}${sms.noPhone > 0 ? `, ${sms.noPhone} without valid phone` : ''}${sms.permissionDenied ? ' (SMS permission not allowed)' : ''}.`);
+              } catch (smsError) {
+                lines.push(`Member SMS could not be sent: ${smsError instanceof Error ? smsError.message : 'unknown error'}.`);
+              }
+              try {
+                const supervisorStatus = (await sendSupervisorSmsAfterMeeting({ groupId, meetingId })).trim();
+                if (supervisorStatus) lines.push(supervisorStatus);
+              } catch { /* retried later */ }
+              try {
+                const cloud = await runAutomaticCloudBackup(true);
+                if (cloud.success && !cloud.skipped) lines.push('Cloud backup uploaded.');
+                else if (!cloud.success) lines.push(`Cloud backup failed (${cloud.error || cloud.message}); retry from Data Backup & Restore.`);
+              } catch { /* retried later */ }
+              const report = lines.join(' ');
+              if (report) {
+                if (Platform.OS === 'android') ToastAndroid.show(report, ToastAndroid.LONG);
+                else console.log('[CloseMeeting] background report:', report);
+              }
+            })();
 
-            // Supervisor SMS (aggregated only). Never blocks or fails the meeting.
-            const supervisorSmsStatus = await sendSupervisorSmsAfterMeeting({ groupId, meetingId });
-
-            // Offer the closing summary by Bluetooth. The meeting is already closed and recorded.
-            if (closingSummary) await promptShareSummary(closingSummary);
-
-            Alert.alert(
-              'Meeting Closed',
-              `The meeting has been closed successfully. Its verified local backup is saved.${smsStatus}${supervisorSmsStatus}${cloudBackupStatus}`,
-              [{ text: 'OK', onPress: () => navigation.navigate('Home') }],
-            );
+            setClosing(false);
+            navigation.navigate('Home');
+            if (closingSummary) void promptShareSummary(closingSummary);
+            else Alert.alert('Meeting Closed', 'The meeting has been closed. SMS and cloud backup continue in the background.');
           } catch (error) {
             Alert.alert('Unable to Close Meeting', error instanceof Error ? error.message : 'The meeting could not be closed.');
           } finally {
