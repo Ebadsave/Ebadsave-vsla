@@ -1,5 +1,4 @@
-import { getActiveCurrency } from '../utils/currency';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -18,238 +17,239 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 
 import type { RootStackParamList } from '../../App';
 import {
-  getGroupById,
-  getMemberLoanBalance,
-  getMemberLoanDueDate,
-  getMemberShareOutBasis,
-  getMembersByGroupId,
-  getVSLASetupRules,
-  type VSLASetupRuleRecord,
+  getGroupProfitPerShare,
+  getShareOutBox,
+  getShareOutLosses,
+  payMemberShareOut,
+  startNewCycle,
+  type ProfitPerShareMember,
+  type ProfitPerShareSummary,
+  type ShareOutBox,
+  type ShareOutLoss,
 } from '../database/database';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'ShareOutCalculation'>;
+type Row = ProfitPerShareMember;
 
-type ShareOutRow = {
-  memberId: number;
-  memberName: string;
-  memberNumber: string;
-  savings: number;
-  shares: number;
-  sharesEstimated: boolean;
-  loanBalance: number;
-  loanDueDate: string | null;
-  basis: number;
-  payout?: number;
-};
-
-type GroupInfo = { group_name: string; group_number: string | number; currency?: string };
-
-const numberFrom = (value: string): number => {
-  const parsed = Number(value.replace(/,/g, '').trim());
-  return Number.isFinite(parsed) ? parsed : 0;
-};
+const POSTS = ['Chairperson', 'Vice Chair', 'Secretary', 'Treasurer', 'Money Counter', 'Key Keeper'];
 
 const money = (currency: string, value: number): string =>
-  `${currency || getActiveCurrency()} ${Math.round(Number(value) || 0).toLocaleString()}`;
+  `${currency} ${Math.round(Number(value) || 0).toLocaleString()}`;
+
+/** YYYY-MM-DD -> DD/MM/YYYY */
+const dateLabel = (iso: string | null): string => {
+  const match = iso ? iso.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
+  return match ? `${match[3]}/${match[2]}/${match[1]}` : 'Not set';
+};
 
 export default function ShareOutCalculationScreen({ route, navigation }: Props) {
-  const { groupId } = route.params;
-  const [loading, setLoading] = useState(true);
-  const [group, setGroup] = useState<GroupInfo | null>(null);
-  const [rules, setRules] = useState<VSLASetupRuleRecord | null>(null);
-  const [rows, setRows] = useState<ShareOutRow[]>([]);
-  const [distributableAmount, setDistributableAmount] = useState('');
-  const [preview, setPreview] = useState<ShareOutRow[] | null>(null);
+  const { groupId, executiveMemberId } = route.params;
+  const [summary, setSummary] = useState<ProfitPerShareSummary | null>(null);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [pin, setPin] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [minShares, setMinShares] = useState('');
+  const [leaving, setLeaving] = useState<Record<number, boolean>>({});
+  const [leave, setLeave] = useState<Record<number, string>>({});
+  const [elected, setElected] = useState<Record<string, number>>({});
+  const [openPost, setOpenPost] = useState('');
+  const [nextDate, setNextDate] = useState('');
+  const [cashCounted, setCashCounted] = useState('');
+  const [readmit, setReadmit] = useState<number[]>([]);
+  const [losses, setLosses] = useState<ShareOutLoss[]>([]);
+  const [box, setBox] = useState<ShareOutBox | null>(null);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async () => {
     try {
-      const [loadedGroup, members, loadedRules] = await Promise.all([
-        getGroupById(groupId),
-        getMembersByGroupId(groupId),
-        getVSLASetupRules(groupId),
-      ]);
-      if (!loadedGroup) throw new Error('The selected group could not be found.');
-      setGroup(loadedGroup as GroupInfo);
-      setRules(loadedRules);
-
-      const memberRows = await Promise.all((members as Array<{ id: number; full_name: string; member_number: string }>).map(async (member) => {
-        const [basis, loan, dueDate] = await Promise.all([
-          getMemberShareOutBasis(groupId, member.id),
-          getMemberLoanBalance(groupId, member.id),
-          getMemberLoanDueDate(groupId, member.id),
-        ]);
-        return {
-          memberId: member.id,
-          memberName: member.full_name,
-          memberNumber: member.member_number,
-          savings: basis.savings,
-          shares: basis.shares,
-          sharesEstimated: basis.sharesEstimated,
-          loanBalance: loan.balance,
-          loanDueDate: dueDate,
-          basis: 0,
-        } as ShareOutRow;
-      }));
-      setRows(memberRows);
-      setPreview(null);
+      const loaded = await getGroupProfitPerShare(groupId);
+      setSummary(loaded);
+      setRows(loaded.members);
+      setLosses(await getShareOutLosses(groupId));
+      setBox(loaded.allocationLocked ? await getShareOutBox(groupId) : null);
     } catch (error) {
-      Alert.alert('Unable to load share-out data', error instanceof Error ? error.message : 'Please try again.');
-    } finally {
-      setLoading(false);
+      Alert.alert('Unable to load share-out', error instanceof Error ? error.message : 'Please try again.');
     }
   }, [groupId]);
 
-  useFocusEffect(useCallback(() => { void loadData(); }, [loadData]));
+  useFocusEffect(useCallback(() => { void load(); }, [load]));
 
-  const methodology = rules?.share_out_methodology ?? 'by_shares';
-  const basisLabel = methodology === 'by_shares' ? 'Shares' : 'Recorded savings';
-  const totalBasis = useMemo(
-    () => rows.reduce((sum, row) => sum + (methodology === 'by_shares' ? row.shares : row.savings), 0),
-    [rows, methodology],
-  );
-  const currency = group?.currency || getActiveCurrency();
-  const totalLoansOutstanding = useMemo(() => rows.reduce((sum, row) => sum + row.loanBalance, 0), [rows]);
-  const canCalculate = Number(rules?.share_out_enabled ?? 0) === 1;
-
-  const calculatePreview = () => {
-    if (!canCalculate) {
-      Alert.alert('Share-out is disabled', 'Enable share-out in Setup Rules before calculating a cycle distribution.');
-      return;
+  const pay = async (row: Row, choice: { leaving: boolean; retainedShares: number; minRetainedShares: number }) => {
+    setBusy(true);
+    try {
+      const result = await payMemberShareOut(groupId, row.memberId, executiveMemberId, pin, choice);
+      Alert.alert('Payment recorded', `${row.memberName}: hand over ${money(summary?.currency ?? 'UGX', result.netPaid)}.`);
+    } catch (error) {
+      Alert.alert('Not paid', error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      await load();
+      setBusy(false);
     }
-    const amount = numberFrom(distributableAmount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      Alert.alert('Enter the distributable fund', 'Enter the amount approved for distribution after the group has reconciled its cash, loan book, expenses, assets and liabilities.');
-      return;
-    }
-    if (!rows.length) {
-      Alert.alert('No members', 'Register the group members before calculating share-out.');
-      return;
-    }
-    const wholeAmount = Math.round(amount);
-    if (Math.abs(amount - wholeAmount) > 0.0001) {
-      Alert.alert('Whole-unit amount required', `Enter the ${currency} amount as a whole number. The preview uses ${money(currency, wholeAmount)}.`);
-    }
-    const weighted = rows.map((row) => ({
-      ...row,
-      basis: methodology === 'by_shares' ? row.shares : row.savings,
-    }));
-    const basisTotal = weighted.reduce((sum, row) => sum + row.basis, 0);
-    if (basisTotal <= 0) {
-      Alert.alert('No share-out basis', methodology === 'by_shares'
-        ? 'No historical or estimated member shares are available. Import the share counts or enter verified opening shares first.'
-        : 'No recorded savings are available. Import historical savings or enter verified opening savings first.');
-      return;
-    }
-
-    const withRemainders = weighted.map((row) => {
-      const raw = wholeAmount * row.basis / basisTotal;
-      const basePayout = Math.floor(raw);
-      return { ...row, payout: basePayout, fractionalRemainder: raw - basePayout };
-    });
-    let remaining = wholeAmount - withRemainders.reduce((sum, row) => sum + (row.payout ?? 0), 0);
-    const order = withRemainders
-      .map((row, index) => ({ index, remainder: row.fractionalRemainder, id: row.memberId }))
-      .sort((a, b) => b.remainder - a.remainder || a.id - b.id);
-    for (let i = 0; i < remaining && i < order.length; i += 1) {
-      const index = order[i].index;
-      withRemainders[index].payout = (withRemainders[index].payout ?? 0) + 1;
-    }
-    remaining -= Math.min(remaining, order.length);
-    if (remaining > 0) {
-      // Defensive fallback for floating-point edge cases; maintain exact pool total.
-      withRemainders[0].payout = (withRemainders[0].payout ?? 0) + remaining;
-    }
-    setPreview(withRemainders.map(({ fractionalRemainder: _fractional, ...row }) => row));
   };
 
-  const clearPreviewOnAmountChange = (value: string) => {
-    setDistributableAmount(value);
-    setPreview(null);
-  };
-
-  const shownRows = preview ?? rows.map((row) => ({ ...row, basis: methodology === 'by_shares' ? row.shares : row.savings }));
-  const totalPayout = preview?.reduce((sum, row) => sum + Number(row.payout ?? 0), 0) ?? 0;
-
-  if (loading && !group) {
-    return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#15803d" /><Text style={styles.loadingText}>Loading share-out records…</Text></SafeAreaView>;
+  if (!summary) {
+    return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#15803d" /></SafeAreaView>;
   }
+  const c = summary.currency;
+  const open = summary.isShareOutDay;
+
+  const voted = summary.allocationLocked ? summary.minRetainedShares : Number(minShares || NaN);
+  const allPaid = summary.allocationLocked && rows.length > 0 && rows.every((r) => !!r.paidAt);
+
+  /** Shares this member will leave: what was typed, else the voted minimum (or all they can). */
+  const sharesFor = (row: Row, available: number) => {
+    if (leaving[row.memberId]) return 0;
+    const most = summary.shareValue > 0 ? Math.max(0, Math.floor(available / summary.shareValue)) : 0;
+    const typed = leave[row.memberId];
+    return typed ? Number(typed) : Math.min(voted || 0, most);
+  };
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      const cycle = await startNewCycle(
+        groupId, executiveMemberId, pin, elected, nextDate.trim(), cashCounted ? Number(cashCounted) : NaN, readmit,
+      );
+      Alert.alert(`Cycle ${cycle} started`, 'Close the app and log in again with the new executives.');
+      navigation.goBack();
+    } catch (error) {
+      Alert.alert('New cycle not started', error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmPay = (row: Row) => {
+    if (!Number.isInteger(voted)) {
+      Alert.alert('Shares to leave', 'First enter the number of shares the group voted to leave (0 if none).');
+      return;
+    }
+    const gross = row.savings + row.profit;
+    const deducted = Math.max(0, Math.min(gross, row.loanDue));
+    const fined = Math.max(0, Math.min(gross - deducted, row.finesDue));
+    const short = row.writtenOff > 0.5;
+    const shares = short ? 0 : sharesFor(row, gross - deducted - fined);
+    const kept = shares * summary.shareValue;
+    const choice = { leaving: short || !!leaving[row.memberId], retainedShares: shares, minRetainedShares: voted };
+    Alert.alert(
+      `Pay ${row.memberName}?`,
+      `Savings ${money(c, row.savings)}\n+ Profit ${money(c, row.profit)}\n- Loan ${money(c, deducted)}\n- Fines ${money(c, fined)}\n- ${shares} shares left ${money(c, kept)}\n= Pay ${money(c, gross - deducted - fined - kept)}\n${short ? `Written off as loss at share-out: ${money(c, row.writtenOff)}` : choice.leaving ? 'Member is LEAVING' : 'Member is CONTINUING'}\n\nThis cannot be undone.`,
+      [{ text: 'Cancel', style: 'cancel' }, { text: 'Pay', onPress: () => { void pay(row, choice); } }],
+    );
+  };
 
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
           <View style={styles.header}>
-            <Text style={styles.eyebrow}>END-OF-CYCLE SHARE-OUT</Text>
-            <Text style={styles.title}>{group?.group_name ?? 'Selected group'}</Text>
-            <Text style={styles.groupNumber}>KYA {group?.group_number ?? ''}</Text>
-            <Text style={styles.subtitle}>Preview each member’s allocation using this group’s saved share-out methodology and reconciled member history.</Text>
+            <Text style={styles.eyebrow}>SHARE-OUT · CYCLE {summary.cycleNumber}</Text>
+            <Text style={styles.title}>Savings + profit - loan - fines - shares left</Text>
+            <Text style={styles.subtitle}>Share-out date: {dateLabel(summary.shareOutDate)}</Text>
           </View>
 
-          <View style={styles.methodCard}>
-            <Text style={styles.methodLabel}>Configured methodology</Text>
-            <Text style={styles.methodName}>{methodology === 'by_shares' ? 'By Shares' : methodology === 'equal' ? 'Equal to Everyone' : 'Hybrid'}</Text>
-            <Text style={styles.methodHelp}>{methodology === 'by_shares'
-              ? 'Allocation is proportional to each member’s recorded or estimated shares.'
-              : methodology === 'equal'
-                ? 'Each registered member receives an equal allocation.'
-                : 'Hybrid allocation: 50% by shares and 50% by interest paid on loans.'}</Text>
-            {!canCalculate ? <Text style={styles.disabledNotice}>Share-out is currently disabled in Setup Rules.</Text> : null}
-          </View>
-
-          <View style={styles.warning}>
-            <Text style={styles.warningTitle}>Reconcile before final approval</Text>
-            <Text style={styles.warningText}>Enter only the amount the group has approved for distribution after checking physical books, historical imports, group cash, outstanding member loans, expenses and liabilities. Member loan balances and due dates are displayed below for reconciliation but are not automatically deducted from these preview allocations. This preview does not record payments or close the cycle.</Text>
-          </View>
+          {open ? (
+            <View style={styles.poolCard}>
+              <Text style={styles.label}>Chairperson PIN (needed for each payment)</Text>
+              <TextInput value={pin} onChangeText={setPin} keyboardType="number-pad" secureTextEntry maxLength={12} style={styles.input} />
+              <Text style={[styles.label, { marginTop: 12 }]}>Shares each member leaves (majority vote)</Text>
+              <TextInput value={summary.allocationLocked ? String(summary.minRetainedShares) : minShares} onChangeText={setMinShares} editable={!summary.allocationLocked} keyboardType="number-pad" style={styles.input} />
+            </View>
+          ) : (
+            <View style={styles.warning}>
+              <Text style={styles.warningTitle}>Payment locked</Text>
+              <Text style={styles.warningText}>Figures are estimates. Payment opens on the share-out date set in Setup Rules.</Text>
+            </View>
+          )}
 
           <View style={styles.poolCard}>
-            <Text style={styles.label}>Total distributable fund ({currency})</Text>
-            <TextInput
-              value={distributableAmount}
-              onChangeText={clearPreviewOnAmountChange}
-              keyboardType="numeric"
-              placeholder="Enter verified amount, e.g. 2500000"
-              style={styles.input}
-            />
-            <TouchableOpacity disabled={!canCalculate || loading} onPress={calculatePreview} style={[styles.calculateButton, (!canCalculate || loading) && styles.disabledButton]}>
-              <Text style={styles.calculateText}>Calculate Share-out Preview</Text>
-            </TouchableOpacity>
-            {preview ? (
-              <View style={styles.poolResult}>
-                <Text style={styles.resultLabel}>Total allocation preview</Text>
-                <Text style={styles.resultAmount}>{money(currency, totalPayout)}</Text>
-                <Text style={styles.smallText}>Expected pool: {money(currency, Math.round(numberFrom(distributableAmount)))} · Basis total: {totalBasis.toLocaleString()}</Text>
-              </View>
-            ) : null}
+            <Text style={styles.sectionTitle}>Share-out report</Text>
+            <Text style={styles.smallText}>Profit to share: {money(c, Math.max(0, summary.totalProfit))}</Text>
+            {!summary.allocationLocked ? <Text style={styles.smallText}>Loan principal lost (already taken off profit): {money(c, summary.loanLoss)}</Text> : null}
+            {summary.lossExceedsProfit ? <Text style={styles.disabledNotice}>Losses are bigger than the profit. The group must agree how to cover the difference before anyone is paid.</Text> : null}
+            {losses.map((l) => (
+              <Text key={`${l.cycleNumber}-${l.memberName}`} style={styles.smallText}>Cycle {l.cycleNumber}: {l.memberName}, written off as loss {money(c, l.amount)}</Text>
+            ))}
           </View>
 
-          <View style={styles.memberHeader}>
-            <Text style={styles.sectionTitle}>Member reconciliation and allocation</Text>
-            <TouchableOpacity style={styles.refreshButton} onPress={() => void loadData()}><Text style={styles.refreshText}>Refresh</Text></TouchableOpacity>
-          </View>
-          {shownRows.length === 0 ? (
-            <View style={styles.emptyCard}><Text style={styles.emptyText}>No group members were found.</Text></View>
-          ) : shownRows.map((row) => (
-            <View key={row.memberId} style={styles.memberCard}>
-              <View style={styles.memberTop}>
-                <View style={styles.memberInfo}>
-                  <Text style={styles.memberName}>{row.memberName}</Text>
-                  <Text style={styles.memberNumber}>{row.memberNumber}</Text>
+          {rows.map((row) => {
+            const gross = row.savings + row.profit;
+            const deducted = row.paidAt ? row.loanDeducted : Math.max(0, Math.min(gross, row.loanDue));
+            const fined = row.paidAt ? row.finesDeducted : Math.max(0, Math.min(gross - deducted, row.finesDue));
+            const shares = row.paidAt ? row.retainedShares : sharesFor(row, gross - deducted - fined);
+            const kept = row.paidAt ? row.retainedAmount : shares * summary.shareValue;
+            const net = row.paidAt ? row.netPaid : gross - deducted - fined - kept;
+            const short = row.writtenOff > 0.5;
+            return (
+              <View key={row.memberId} style={styles.memberCard}>
+                <View style={styles.memberTop}>
+                  <View style={styles.memberInfo}>
+                    <Text style={styles.memberName}>{row.memberName}</Text>
+                    <Text style={styles.memberNumber}>{row.memberNumber}</Text>
+                  </View>
+                  <Text style={styles.payout}>{money(c, net)}</Text>
                 </View>
-                {preview ? <Text style={styles.payout}>{money(currency, Number(row.payout ?? 0))}</Text> : null}
+                <View style={styles.detailRow}><Text style={styles.detailLabel}>Savings</Text><Text style={styles.detailValue}>{money(c, row.savings)}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.detailLabel}>Profit</Text><Text style={styles.detailValue}>{money(c, row.profit)}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.detailLabel}>Loan deducted</Text><Text style={[styles.detailValue, deducted > 0 && styles.loanBalance]}>{money(c, deducted)}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.detailLabel}>Unpaid fines deducted</Text><Text style={[styles.detailValue, fined > 0 && styles.loanBalance]}>{money(c, fined)}</Text></View>
+                <View style={styles.detailRow}><Text style={styles.detailLabel}>Shares left ({shares})</Text><Text style={styles.detailValue}>{money(c, kept)}</Text></View>
+                {short ? <Text style={styles.disabledNotice}>Written off as loss at share-out: {money(c, row.writtenOff)}</Text> : null}
+                {row.paidAt ? (
+                  <Text style={styles.confirmTitle}>Paid on {dateLabel(row.paidAt.slice(0, 10))} · {short ? 'Not in next cycle unless the group agrees' : row.leaving ? 'Left' : 'Continuing'}</Text>
+                ) : open ? (
+                  <>
+                    {short ? null : (
+                    <TouchableOpacity style={styles.choice} onPress={() => setLeaving((v) => ({ ...v, [row.memberId]: !v[row.memberId] }))}>
+                      <Text style={styles.choiceText}>{leaving[row.memberId] ? 'Leaving the group (tap to change)' : 'Continuing to next cycle (tap to change)'}</Text>
+                    </TouchableOpacity>
+                    )}
+                    {!short && !leaving[row.memberId] ? (
+                      <TextInput value={leave[row.memberId] ?? ''} onChangeText={(v) => setLeave((all) => ({ ...all, [row.memberId]: v.replace(/\D/g, '') }))} keyboardType="number-pad" placeholder="Shares to leave, if more than voted" style={[styles.input, { marginTop: 8 }]} />
+                    ) : null}
+                    <TouchableOpacity style={[styles.payButton, (busy || !pin) && styles.disabledButton]} disabled={busy || !pin} onPress={() => confirmPay(row)}>
+                      <Text style={styles.calculateText}>Confirm share-out</Text>
+                    </TouchableOpacity>
+                  </>
+                ) : null}
               </View>
-              <View style={styles.detailRow}><Text style={styles.detailLabel}>Total recorded savings</Text><Text style={styles.detailValue}>{money(currency, row.savings)}</Text></View>
-              <View style={styles.detailRow}><Text style={styles.detailLabel}>Share count</Text><Text style={styles.detailValue}>{Number(row.shares).toLocaleString()}{row.sharesEstimated ? ' (estimated for app-entered savings)' : ''}</Text></View>
-              <View style={styles.detailRow}><Text style={styles.detailLabel}>{basisLabel} used</Text><Text style={styles.detailValue}>{methodology === 'by_shares' ? Number(row.basis).toLocaleString() : money(currency, row.basis)}</Text></View>
-              <View style={styles.detailRow}><Text style={styles.detailLabel}>Outstanding loan balance</Text><Text style={[styles.detailValue, row.loanBalance > 0 && styles.loanBalance]}>{money(currency, row.loanBalance)}</Text></View>
-              <View style={styles.detailRow}><Text style={styles.detailLabel}>Loan due date</Text><Text style={styles.detailValue}>{row.loanDueDate || 'Not recorded'}</Text></View>
-            </View>
-          ))}
+            );
+          })}
 
-          {preview ? (
-            <View style={styles.confirmNotice}>
-              <Text style={styles.confirmTitle}>Preview only — no payouts recorded</Text>
-              <Text style={styles.confirmText}>Check the allocations against the passbooks and loan book. The current calculated total equals the entered distributable pool; final approval and payment recording are not performed by this screen.</Text>
+          {allPaid ? (
+            <View style={styles.poolCard}>
+              <Text style={styles.sectionTitle}>Start the new cycle</Text>
+              <Text style={styles.smallText}>All executive terms end now. Choose the newly elected members.</Text>
+              {box ? (
+                <View>
+                  <Text style={styles.confirmTitle}>Cash that stays in the box: {money(c, box.total)}</Text>
+                  <Text style={styles.smallText}>Shares left: {money(c, box.sharesLeft)}</Text>
+                  {box.topUps !== 0 ? <Text style={styles.smallText}>Top-up savings: {money(c, box.topUps)}</Text> : null}
+                  <Text style={styles.smallText}>Insurance: {money(c, box.insurance)}</Text>
+                  {box.other !== 0 ? <Text style={styles.smallText}>Other money not shared: {money(c, box.other)}</Text> : null}
+                </View>
+              ) : null}
+              {rows.filter((r) => r.writtenOff > 0).map((r) => (
+                <TouchableOpacity key={r.memberId} style={styles.choice} onPress={() => setReadmit((v) => v.includes(r.memberId) ? v.filter((id) => id !== r.memberId) : [...v, r.memberId])}>
+                  <Text style={styles.choiceText}>{r.memberName}: {readmit.includes(r.memberId) ? 'group agreed to readmit' : 'not joining (tap if group agrees)'}</Text>
+                </TouchableOpacity>
+              ))}
+              {POSTS.map((post) => (
+                <View key={post}>
+                  <TouchableOpacity style={styles.choice} onPress={() => setOpenPost(openPost === post ? '' : post)}>
+                    <Text style={styles.choiceText}>{post}: {rows.find((r) => r.memberId === elected[post])?.memberName ?? 'choose'}</Text>
+                  </TouchableOpacity>
+                  {openPost === post ? rows.filter((r) => !r.leaving || readmit.includes(r.memberId)).map((r) => (
+                    <TouchableOpacity key={r.memberId} style={styles.option} onPress={() => { setElected((v) => ({ ...v, [post]: r.memberId })); setOpenPost(''); }}>
+                      <Text style={styles.detailValue}>{r.memberName}</Text>
+                    </TouchableOpacity>
+                  )) : null}
+                </View>
+              ))}
+              <TextInput value={cashCounted} onChangeText={(v) => setCashCounted(v.replace(/[^\d]/g, ''))} keyboardType="number-pad" placeholder="Cash counted in the box now" style={[styles.input, { marginTop: 10 }]} />
+              <TextInput value={nextDate} onChangeText={setNextDate} placeholder="Next share-out date YYYY-MM-DD" style={[styles.input, { marginTop: 10 }]} />
+              <TouchableOpacity style={[styles.payButton, (busy || !pin) && styles.disabledButton]} disabled={busy || !pin} onPress={() => { void start(); }}>
+                <Text style={styles.calculateText}>Start new cycle</Text>
+              </TouchableOpacity>
             </View>
           ) : null}
 
@@ -261,6 +261,10 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
 }
 
 const styles = StyleSheet.create({
+  choice: { borderWidth: 1, borderColor: '#86efac', backgroundColor: '#f0fdf4', borderRadius: 9, padding: 11, marginTop: 10 },
+  choiceText: { color: '#166534', fontSize: 13, fontWeight: '800' },
+  option: { paddingVertical: 10, paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
+  payButton: { backgroundColor: '#15803d', borderRadius: 9, alignItems: 'center', paddingVertical: 11, marginTop: 10 },
   safe: { flex: 1, backgroundColor: '#f5f7f5' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#f5f7f5' },
   loadingText: { color: '#64748b', marginTop: 10 },

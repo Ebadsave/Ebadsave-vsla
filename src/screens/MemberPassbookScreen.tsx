@@ -220,7 +220,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
     const profitShare = all.filter(isProfitShare);
     const loansIssued = all.filter(isLoanIssued);
     // "Everything I paid" lists only money the member actually paid.
-    const paid = all.filter((item) => !isLoanIssued(item));
+    const paid = all.filter((item) => !isLoanIssued(item) && !/payout|retained|written_off/i.test(item.transactionType) && !/written off/i.test(item.description ?? ''));
     // The newest loan row carries the old-book figures and due date.
     const broughtForward = loansIssued.length ? parseBroughtForwardLoan(loansIssued[0]) : null;
     return {

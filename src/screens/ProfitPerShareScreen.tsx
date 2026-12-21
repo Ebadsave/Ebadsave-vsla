@@ -77,11 +77,11 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
         </View>
 
         <View style={[styles.notice, summary.isShareOutDay ? styles.noticeGreen : styles.noticeAmber]}>
-          <Text style={styles.noticeTitle}>{summary.isShareOutDay ? 'Share-out day: profit is payable' : 'Estimate only: do not pay out yet'}</Text>
+          <Text style={styles.noticeTitle}>{summary.allocationLocked ? 'Allocation locked: payments have started' : summary.isShareOutDay ? 'Share-out day: profit is payable' : 'Estimate only: do not pay out yet'}</Text>
           <Text style={styles.noticeText}>
             {summary.isShareOutDay
-              ? 'Members are now eligible for share-out. These allocations are not payments; record each actual payout separately to prevent duplicate or premature withdrawals.'
-              : 'Each member’s profit is allocated and visible, but remains locked. No profit withdrawal is allowed before the configured share-out day. Figures change as interest, fines and expenses are recorded.'}
+              ? 'Pay each member from the Share-out screen: savings plus profit, less loan, fines and shares left.'
+              : 'Each member’s profit is allocated and visible, but remains locked until the share-out date. Figures change as interest, fines and expenses are recorded.'}
           </Text>
         </View>
 
@@ -89,6 +89,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           <Text style={styles.cardTitle}>Group totals</Text>
           <Line label="Loan interest collected" value={money(c, summary.loanInterest)} />
           <Line label="+ Fines paid" value={money(c, summary.fines)} />
+          <Line label="+ Social fund" value={money(c, summary.socialFund)} />
           <Line label="Other income (excluded from profit)" value={money(c, summary.otherIncome)} />
           <Line label="− Expenses" value={money(c, summary.expenses)} />
           <Line label="Total profit" value={money(c, summary.totalProfit)} strong danger={loss} />
@@ -117,7 +118,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           ))}
           {summary.members.length === 0 ? <Text style={styles.empty}>No active members.</Text> : null}
         </View>
-        <Text style={styles.footnote}>* Shares estimated from savings entered in the app (savings ÷ share value). Member profits add up exactly to the total profit.</Text>
+        <Text style={styles.footnote}>* Shares estimated from savings entered in the app (savings ÷ share value). Member profits add up exactly to the total profit. Includes interest and fines taken at share-out, less loan losses of {Math.round(summary.loanLoss).toLocaleString()}. Allocation method: {summary.methodology === 'equal' ? 'equal to everyone' : summary.methodology === 'hybrid' ? 'half by shares, half by loan interest paid' : 'by shares'}.</Text>
 
         <TouchableOpacity style={styles.button} onPress={() => void load()}><Text style={styles.buttonText}>Recalculate</Text></TouchableOpacity>
         <TouchableOpacity style={styles.back} onPress={() => navigation.goBack()}><Text style={styles.backText}>Back</Text></TouchableOpacity>
