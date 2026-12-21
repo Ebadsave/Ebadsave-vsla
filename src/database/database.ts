@@ -119,7 +119,7 @@ export async function getMemberSavings(
        WHERE group_id = ?
        AND member_id = ?
        AND account_type = 'savings'
-       AND transaction_type = 'savings_contribution'
+       AND transaction_type IN ('savings_contribution', 'cycle_payout', 'cycle_retained')
        AND reversed = 0`,
       groupId,
       memberId,
@@ -779,7 +779,7 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
     (accounts.expenditure_fund || 0);
   const loanIssuedPrincipal = Number(issuedRow?.total) || 0;
 
-  const cashInBox =
+  const cashBeforeShareOut =
     previousBox +
     savings +
     repayments +
@@ -788,6 +788,8 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
     (accounts.social_fund || 0) -
     loanIssuedPrincipal -
     expenditure;
+  const profitPaidOut = await getProfitPaidOut(db, groupId);
+  const cashInBox = cashBeforeShareOut - profitPaidOut;
 
   // Loan Fund is the portion of the group's cash eligible for lending.
   // Separate fines, social fund, external funds and other income remain in
@@ -803,7 +805,8 @@ export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown>
       otherIncomeForLoans +
       (Number(directIncomeRow?.total) || 0) -
       loanIssuedPrincipal -
-      expenditure,
+      expenditure -
+      (await getProfitPaidOut(db, groupId, true)),
   );
 
   return {
@@ -1599,6 +1602,44 @@ status TEXT NOT NULL DEFAULT 'active',
       FOREIGN KEY (group_id) REFERENCES groups(id),
       FOREIGN KEY (member_id) REFERENCES members(id),
       FOREIGN KEY (meeting_id) REFERENCES group_meetings(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS share_out_allocations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      cycle_number INTEGER NOT NULL DEFAULT 1,
+      member_id INTEGER NOT NULL,
+      shares INTEGER NOT NULL,
+      savings REAL NOT NULL,
+      profit REAL NOT NULL,
+      share_out_date TEXT NOT NULL,
+      loan_deducted REAL NOT NULL DEFAULT 0,
+      fines_deducted REAL NOT NULL DEFAULT 0,
+      net_paid REAL NOT NULL DEFAULT 0,
+      retained_shares INTEGER NOT NULL DEFAULT 0,
+      retained_amount REAL NOT NULL DEFAULT 0,
+      written_off REAL NOT NULL DEFAULT 0,
+      is_leaving INTEGER NOT NULL DEFAULT 0,
+      paid_at TEXT,
+      paid_by_member_id INTEGER,
+      UNIQUE (group_id, cycle_number, member_id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS share_cycles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      cycle_number INTEGER NOT NULL,
+      min_retained_shares INTEGER NOT NULL DEFAULT 0,
+      last_tx_id INTEGER NOT NULL,
+      last_manual_id INTEGER NOT NULL,
+      locked_tx_id INTEGER NOT NULL DEFAULT 0,
+      locked_manual_id INTEGER NOT NULL DEFAULT 0,
+      election_meeting_id INTEGER,
+      closed_at TEXT,
+      UNIQUE (group_id, cycle_number),
+      FOREIGN KEY (group_id) REFERENCES groups(id)
     );
 
     CREATE TABLE IF NOT EXISTS historical_transaction_imports (
@@ -2783,6 +2824,18 @@ status TEXT NOT NULL DEFAULT 'active',
        AND id IN (SELECT transaction_id FROM historical_extra_entries
                   WHERE entry_type = 'fine' AND transaction_id IS NOT NULL)`,
   );
+
+  await db.execAsync(`
+    CREATE TRIGGER IF NOT EXISTS lock_closed_cycle_transactions
+    BEFORE UPDATE OF amount, reversed, member_id ON financial_transactions
+    WHEN EXISTS (SELECT 1 FROM share_cycles c WHERE c.group_id = OLD.group_id AND c.closed_at IS NOT NULL AND OLD.id <= c.locked_tx_id)
+    BEGIN SELECT RAISE(ABORT, 'This record belongs to a closed cycle and is locked.'); END;
+
+    CREATE TRIGGER IF NOT EXISTS lock_closed_cycle_manual_entries
+    BEFORE UPDATE OF amount, is_deleted ON manual_fund_entries
+    WHEN EXISTS (SELECT 1 FROM share_cycles c WHERE c.group_id = OLD.group_id AND c.closed_at IS NOT NULL AND OLD.id <= c.locked_manual_id)
+    BEGIN SELECT RAISE(ABORT, 'This record belongs to a closed cycle and is locked.'); END;
+  `);
 
   await migrateHistoricalLoanRepaymentSplits(db);
 
@@ -4377,6 +4430,18 @@ export type ProfitPerShareMember = {
   savings: number;
   profit: number;
   savingsPlusProfit: number;
+  /** Set once this member has received the share-out. */
+  paidAt: string | null;
+  loanDeducted: number;
+  finesDeducted: number;
+  netPaid: number;
+  retainedShares: number;
+  retainedAmount: number;
+  leaving: boolean;
+  loanDue: number;
+  finesDue: number;
+  /** Loan and fines this member's savings and profit cannot cover. */
+  writtenOff: number;
 };
 
 export type ProfitPerShareSummary = {
@@ -4388,11 +4453,25 @@ export type ProfitPerShareSummary = {
   isShareOutDay: boolean;
   loanInterest: number;
   fines: number;
+  /** Social fund shared out as profit this cycle. */
+  socialFund: number;
   otherIncome: number;
   expenses: number;
   /** Raw result of the formula; negative means the group made a net loss. */
   totalProfit: number;
   totalShares: number;
+  methodology: 'by_shares' | 'equal' | 'hybrid';
+  /** True once the first member has been paid: the allocation no longer changes. */
+  allocationLocked: boolean;
+  cycleNumber: number;
+  /** Loan interest and fines taken from members' money at this share-out. */
+  recoveredAtShareOut: number;
+  /** Loan principal that cannot be recovered; it reduces everyone's profit. */
+  loanLoss: number;
+  /** True when losses are bigger than profit, so the share-out cannot run. */
+  lossExceedsProfit: boolean;
+  /** Shares the group voted that each continuing member must leave. */
+  minRetainedShares: number;
   /** 0 when there are no shares or the group made no profit. */
   profitPerShare: number;
   members: ProfitPerShareMember[];
@@ -4434,6 +4513,20 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
   );
 
+  // Only money recorded since the previous cycle was frozen belongs to this one.
+  const previousCycle = await db.getFirstAsync<{ cycle_number: number; last_tx_id: number; last_manual_id: number }>(
+    'SELECT cycle_number, last_tx_id, last_manual_id FROM share_cycles WHERE group_id = ? AND closed_at IS NOT NULL ORDER BY cycle_number DESC LIMIT 1',
+    groupId,
+  );
+  const cycleNumber = Number(previousCycle?.cycle_number ?? 0) + 1;
+  const afterTx = Number(previousCycle?.last_tx_id ?? 0);
+  const afterManual = Number(previousCycle?.last_manual_id ?? 0);
+  const currentCycle = await db.getFirstAsync<{ min_retained_shares: number }>(
+    'SELECT min_retained_shares FROM share_cycles WHERE group_id = ? AND cycle_number = ?', groupId, cycleNumber,
+  );
+  // Debts taken out of the previous share-out are not this cycle's income.
+  const inCycle = `ft.id > ${afterTx} AND ft.reason NOT IN ('Loan deducted at share-out', 'Fine deducted at share-out', 'Written off as loss at share-out')`;
+
   // 1) Interest actually received, recorded as the interest component of each
   // repayment. This is authoritative; do not estimate it from the remaining
   // loan balance because that can misstate profit when repayments are flexible.
@@ -4442,6 +4535,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
      FROM financial_transactions ft
      WHERE ft.group_id = ? AND ft.account_type = 'loan_repayment'
        AND ft.transaction_type = 'loan_repayment' AND ft.reversed = 0
+       AND ${inCycle}
        AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
     groupId,
   );
@@ -4458,6 +4552,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
                 THEN COALESCE(original.transaction_type, 'reversal')
                 ELSE ft.transaction_type END = 'fine_payment'
        AND ft.reversed = 0
+       AND ${inCycle}
        AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
     groupId,
   );
@@ -4468,6 +4563,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     `SELECT category, COALESCE(SUM(amount), 0) AS total
      FROM manual_fund_entries
      WHERE group_id = ? AND is_deleted = 0 AND category IN ('other_income', 'expenditure')
+       AND id > ${afterManual}
      GROUP BY category`,
     groupId,
   );
@@ -4477,7 +4573,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     `SELECT COALESCE(SUM(ft.amount), 0) AS total
      FROM financial_transactions ft
      WHERE ft.group_id = ? AND ft.account_type = 'loan_fund'
-       AND ft.transaction_type = 'income' AND ft.reversed = 0`,
+       AND ft.transaction_type = 'income' AND ft.reversed = 0 AND ft.id > ${afterTx}`,
     groupId,
   );
   const otherIncome = (manual.other_income || 0) + (Number(directIncomeRow?.total) || 0);
@@ -4488,36 +4584,141 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'expenditure_fund' LIMIT 1`,
     groupId,
   );
-  const expenses = Math.max(0, (manual.expenditure || 0) - (Number(expenseAccount?.balance) || 0));
+  const cycleExpense = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'expenditure_fund' AND reversed = 0 AND id > ?`,
+    groupId, afterTx,
+  );
+  const expenseBalance = cycleNumber === 1 ? Number(expenseAccount?.balance) || 0 : Number(cycleExpense?.total) || 0;
+  const expenses = Math.max(0, (manual.expenditure || 0) - expenseBalance);
 
   // Shares per active member (existing share basis: imported history,
   // opening shares and app-entered savings / share value).
-  const active = members.filter((m) => m.status === 'active');
-  const basis = await Promise.all(active.map((m) => getMemberShareOutBasis(groupId, Number(m.id))));
+  // Anyone who still owes money is part of the share-out, active or not.
+  const debts = new Map<number, { loan: number; interest: number; fines: number }>();
+  for (const m of members) {
+    const id = Number(m.id);
+    const loan = await getMemberLoanBalance(groupId, id);
+    const fines = await getMemberOutstandingFineTotal(groupId, id);
+    const collected = await db.getFirstAsync<{ total: number }>(
+      `SELECT COALESCE(SUM(repayment_interest), 0) AS total FROM financial_transactions
+       WHERE group_id = ? AND member_id = ? AND account_type = 'loan_repayment'
+         AND transaction_type = 'loan_repayment' AND reversed = 0`, groupId, id,
+    );
+    const balance = Number(loan.balance) || 0;
+    const interest = Math.min(balance, Math.max(0, Number(loan.interest || 0) - Number(collected?.total || 0)));
+    debts.set(id, { loan: balance, interest, fines });
+  }
+  const active = members.filter((m) => {
+    const d = debts.get(Number(m.id))!;
+    return m.status === 'active' || d.loan > 0.5 || d.fines > 0.5;
+  });
+  const shareValue = Number(rules?.share_value ?? 0);
+  const basis = await Promise.all(active.map(async (m) => {
+    if (cycleNumber === 1) return getMemberShareOutBasis(groupId, Number(m.id));
+    const left = await db.getFirstAsync<{ retained_shares: number }>(
+      'SELECT retained_shares FROM share_out_allocations WHERE group_id = ? AND cycle_number = ? AND member_id = ?',
+      groupId, cycleNumber - 1, Number(m.id),
+    );
+    const added = await db.getFirstAsync<{ total: number }>(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+       WHERE group_id = ? AND member_id = ? AND account_type = 'savings'
+         AND transaction_type = 'savings_contribution' AND reversed = 0 AND id > ?`,
+      groupId, Number(m.id), afterTx,
+    );
+    return {
+      savings: await getMemberSavings(groupId, Number(m.id)),
+      shares: Number(left?.retained_shares ?? 0) + (shareValue > 0 ? Number(added?.total || 0) / shareValue : 0),
+      sharesEstimated: false,
+    };
+  }));
   const shares = basis.map((b) => Math.max(0, Math.round(Number(b.shares) || 0)));
   const totalShares = shares.reduce((a, b) => a + b, 0);
 
   // The group's distributable profit follows the approved VSLA formula:
-  // collected loan interest + fines actually paid - recorded expenses.
+  // collected loan interest + fines actually paid + social fund - recorded expenses.
   // Other income is retained in the summary for transparency but is not
   // included in member profit allocation.
-  const totalProfit = loanInterest + Number(finesRow?.total || 0) - expenses;
+  // What is left in the social fund is shared out as profit.
+  const socialRow = await db.getFirstAsync<{ balance: number }>(
+    `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'social_fund' LIMIT 1`,
+    groupId,
+  );
+  const socialFund = Math.max(0, Number(socialRow?.balance) || 0);
+  const cashProfit = loanInterest + Number(finesRow?.total || 0) + socialFund - expenses;
+  const methodology = rules?.share_out_methodology === 'equal' || rules?.share_out_methodology === 'hybrid'
+    ? rules.share_out_methodology : 'by_shares';
+  let interest: number[] = [];
+  if (methodology === 'hybrid') {
+    const paidRows = await db.getAllAsync<{ member_id: number; total: number }>(
+      `SELECT ft.member_id, COALESCE(SUM(ft.repayment_interest), 0) AS total
+       FROM financial_transactions ft
+       WHERE ft.group_id = ? AND ft.account_type = 'loan_repayment'
+         AND ft.transaction_type = 'loan_repayment' AND ft.reversed = 0
+         AND ${inCycle}
+         AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}
+       GROUP BY ft.member_id`,
+      groupId,
+    );
+    const interestByMember = new Map(paidRows.map((r) => [Number(r.member_id), Number(r.total) || 0]));
+    interest = active.map((m) => interestByMember.get(Number(m.id)) ?? 0);
+  }
+  const allocate = (pool: number): number[] => {
+    if (methodology === 'equal') return allocateByWeight(pool, active.map(() => 1));
+    if (methodology === 'by_shares') return allocateByWeight(pool, shares);
+    const interestPool = interest.some((v) => v > 0) ? Math.round(pool / 2) : 0;
+    const byShares = allocateByWeight(Math.round(pool) - interestPool, shares);
+    const byInterest = allocateByWeight(interestPool, interest);
+    return byShares.map((v, i) => v + byInterest[i]);
+  };
+
+  // Savings + profit cancels each member's loan (interest first), then fines.
+  // What is recovered as interest or fines is income; principal that cannot be
+  // recovered is a loss. Both change the profit, so repeat until it settles.
+  let totalProfit = cashProfit;
+  let profits = allocate(Math.max(0, totalProfit));
+  let recovered = 0;
+  let loanLoss = 0;
+  for (let round = 0; round < 100; round += 1) {
+    recovered = 0;
+    loanLoss = 0;
+    active.forEach((m, i) => {
+      const d = debts.get(Number(m.id))!;
+      const available = Math.round(Number(basis[i].savings) || 0) + profits[i];
+      const fromInterest = Math.min(available, d.interest);
+      const fromPrincipal = Math.min(available - fromInterest, d.loan - d.interest);
+      const fromFines = Math.min(available - fromInterest - fromPrincipal, d.fines);
+      recovered += fromInterest + fromFines;
+      loanLoss += d.loan - d.interest - fromPrincipal;
+    });
+    const next = Math.round(cashProfit + recovered - loanLoss);
+    if (next === Math.round(totalProfit)) break;
+    totalProfit = next;
+    profits = allocate(Math.max(0, totalProfit));
+  }
   const payableProfit = totalProfit > 0 ? totalProfit : 0;
   const profitPerShare = totalShares > 0 ? payableProfit / totalShares : 0;
-  const profits = allocateByWeight(payableProfit, shares);
 
   const today = new Date();
   const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const shareOutDate = rules?.share_out_date ? String(rules.share_out_date) : null;
 
-  return {
+  const summary: ProfitPerShareSummary = {
     groupId,
+    methodology,
+    allocationLocked: false,
+    recoveredAtShareOut: 0,
+    loanLoss: 0,
+    lossExceedsProfit: false,
+    cycleNumber,
+    minRetainedShares: Number(currentCycle?.min_retained_shares ?? 0),
     currency: group.currency || 'UGX',
     shareValue: Number(rules?.share_value ?? 0),
     shareOutDate,
     isShareOutDay: !!shareOutDate && todayIso >= shareOutDate,
     loanInterest: Math.round(loanInterest),
     fines: Math.round(Number(finesRow?.total || 0)),
+    socialFund: Math.round(socialFund),
     otherIncome: Math.round(otherIncome),
     expenses: Math.round(expenses),
     totalProfit: Math.round(totalProfit),
@@ -4534,10 +4735,387 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
         savings,
         profit: profits[i],
         savingsPlusProfit: savings + profits[i],
+        paidAt: null,
+        loanDeducted: 0,
+        finesDeducted: 0,
+        netPaid: 0,
+        retainedShares: 0,
+        retainedAmount: 0,
+        leaving: false,
+        loanDue: 0,
+        finesDue: 0,
+        writtenOff: 0,
       };
     }),
     calculatedAt: new Date().toISOString(),
   };
+  summary.recoveredAtShareOut = Math.round(recovered);
+  summary.loanLoss = Math.round(loanLoss);
+  summary.lossExceedsProfit = loanLoss > 0 && totalProfit < 0;
+  for (const m of summary.members) {
+    const d = debts.get(m.memberId)!;
+    m.loanDue = d.loan;
+    m.finesDue = d.fines;
+    m.writtenOff = Math.max(0, d.loan + d.fines - m.savingsPlusProfit);
+  }
+
+  const locked = await db.getAllAsync<{
+    member_id: number; shares: number; savings: number; profit: number;
+    loan_deducted: number; fines_deducted: number; net_paid: number; paid_at: string | null;
+    retained_shares: number; retained_amount: number; is_leaving: number; written_off: number;
+  }>('SELECT * FROM share_out_allocations WHERE group_id = ? AND cycle_number = ?', groupId, cycleNumber);
+  if (locked.length === 0) return summary;
+
+  const byId = new Map(members.map((m) => [Number(m.id), m]));
+  summary.allocationLocked = true;
+  const distributed = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'social_fund' AND transaction_type = 'social_fund_distributed'
+       AND reversed = 0 AND id > ?`,
+    groupId, afterTx,
+  );
+  summary.socialFund = Math.round(-Number(distributed?.total || 0));
+  summary.members = locked.map((r) => {
+    const m = byId.get(Number(r.member_id));
+    return {
+      memberId: Number(r.member_id),
+      memberNumber: m?.member_number ?? '',
+      memberName: m?.full_name ?? 'Member',
+      shares: Number(r.shares),
+      sharesEstimated: false,
+      savings: Number(r.savings),
+      profit: Number(r.profit),
+      savingsPlusProfit: Number(r.savings) + Number(r.profit),
+      paidAt: r.paid_at,
+      loanDeducted: Number(r.loan_deducted),
+      finesDeducted: Number(r.fines_deducted),
+      netPaid: Number(r.net_paid),
+      retainedShares: Number(r.retained_shares),
+      retainedAmount: Number(r.retained_amount),
+      leaving: Number(r.is_leaving) === 1,
+      loanDue: 0,
+      finesDue: 0,
+      writtenOff: Number(r.written_off),
+    };
+  });
+  for (const m of summary.members) {
+    const d = debts.get(m.memberId);
+    if (!m.paidAt) {
+      m.loanDue = d?.loan ?? 0;
+      m.finesDue = d?.fines ?? 0;
+      m.writtenOff = Math.max(0, m.loanDue + m.finesDue - m.savingsPlusProfit);
+    }
+  }
+  summary.lossExceedsProfit = false;
+  summary.totalShares = summary.members.reduce((a, m) => a + m.shares, 0);
+  const allocated = summary.members.reduce((a, m) => a + m.profit, 0);
+  summary.totalProfit = allocated;
+  summary.profitPerShare = summary.totalShares > 0 ? allocated / summary.totalShares : 0;
+  return summary;
+}
+
+/**
+ * Money that must not count as being in the box: profit paid out, plus the
+ * written-off debts (they are cleared in the books without any cash coming in).
+ * Written-off interest never entered the loan fund, so it is left out there.
+ */
+async function getProfitPaidOut(db: SQLite.SQLiteDatabase, groupId: number, forLoanFund = false): Promise<number> {
+  const row = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'share_out' AND reversed = 0
+       AND transaction_type IN ('profit_payout', 'social_moved_to_profit', 'loss_written_off'${forLoanFund ? '' : ", 'loss_written_off_interest'"})`,
+    groupId,
+  );
+  return Number(row?.total) || 0;
+}
+
+/**
+ * Pays one member: savings + profit - unpaid loan - unpaid fines - shares left
+ * for the next cycle. Refused before the share-out date, without the
+ * Chairperson's PIN, twice, or if the box is short.
+ */
+export async function payMemberShareOut(
+  groupId: number,
+  memberId: number,
+  chairpersonMemberId: number,
+  pin: string,
+  choice: { leaving: boolean; retainedShares: number; minRetainedShares: number },
+): Promise<{ loanDeducted: number; finesDeducted: number; retainedAmount: number; netPaid: number }> {
+  const check = await verifyHistoricalChairpersonPin(groupId, chairpersonMemberId, pin);
+  if (check.success !== true) throw new Error('Enter the PIN of the active Chairperson.');
+
+  const summary = await getGroupProfitPerShare(groupId);
+  if (summary.lossExceedsProfit) {
+    throw new Error('Loan losses are bigger than the profit. The group must first agree how to cover the difference.');
+  }
+  if (!summary.isShareOutDay || !summary.shareOutDate) {
+    throw new Error('Payment is locked until the share-out date set in Setup Rules.');
+  }
+  const row = summary.members.find((m) => m.memberId === memberId);
+  if (!row) throw new Error('This member is not part of this share-out.');
+  if (row.paidAt) throw new Error('This member has already been paid.');
+
+  const loan = await getMemberLoanBalance(groupId, memberId);
+  const gross = row.savings + row.profit;
+  const loanDeducted = Math.max(0, Math.min(gross, Number(loan.balance) || 0));
+  const fines = await getMemberOutstandingFineTotal(groupId, memberId);
+  const finesDeducted = Math.max(0, Math.min(gross - loanDeducted, fines));
+  const available = gross - loanDeducted - finesDeducted;
+  const minShares = summary.allocationLocked ? summary.minRetainedShares : choice.minRetainedShares;
+  if (!Number.isInteger(minShares) || minShares < 0) throw new Error('Enter the number of shares the group voted to leave.');
+  const loanShort = Math.max(0, (Number(loan.balance) || 0) - loanDeducted);
+  const fineShort = Math.max(0, fines - finesDeducted);
+  const writtenOff = loanShort + fineShort > 0.5 ? loanShort + fineShort : 0;
+  // A defaulter is out of the next cycle unless the group agrees to readmit them.
+  const leaving = choice.leaving || writtenOff > 0;
+  let retainedShares = 0;
+  if (!leaving) {
+    if (!(summary.shareValue > 0)) throw new Error('Set the share value in Setup Rules first.');
+    const most = Math.max(0, Math.floor(available / summary.shareValue));
+    const least = Math.min(minShares, most);
+    retainedShares = choice.retainedShares;
+    if (!Number.isInteger(retainedShares) || retainedShares < least || retainedShares > most) {
+      throw new Error(`Shares to leave must be from ${least} to ${most} for this member.`);
+    }
+  }
+  const retainedAmount = retainedShares * summary.shareValue;
+  const netPaid = available - retainedAmount;
+  const fund = await getTotalFund(groupId);
+  if (netPaid > fund.cashInBox + 0.5) {
+    throw new Error(`Not enough cash in the box. Needed ${Math.round(netPaid).toLocaleString()}, available ${Math.round(fund.cashInBox).toLocaleString()}.`);
+  }
+
+  const db = await getDatabase();
+  await ensureFinancialAccountsForGroup(db, groupId);
+  const timestamp = now();
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    // The first payment freezes every member's allocation.
+    if (!summary.allocationLocked) {
+      await db.runAsync(
+        `INSERT INTO share_cycles (group_id, cycle_number, min_retained_shares, last_tx_id, last_manual_id)
+         VALUES (?, ?, ?,
+           (SELECT COALESCE(MAX(id), 0) FROM financial_transactions),
+           (SELECT COALESCE(MAX(id), 0) FROM manual_fund_entries))`,
+        groupId, summary.cycleNumber, minShares,
+      );
+      for (const m of summary.members) {
+        await db.runAsync(
+          `INSERT INTO share_out_allocations (group_id, cycle_number, member_id, shares, savings, profit, share_out_date)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          groupId, summary.cycleNumber, m.memberId, m.shares, m.savings, m.profit, summary.shareOutDate,
+        );
+      }
+      // The social fund is now part of the profit. The two rows cancel in the
+      // box total; the cash leaves only as each member's profit is paid.
+      if (summary.socialFund > 0) {
+        for (const [accountType, type] of [
+          ['social_fund', 'social_fund_distributed'],
+          ['share_out', 'social_moved_to_profit'],
+        ] as const) {
+          await db.runAsync(
+            `INSERT INTO financial_transactions (
+              group_id, account_type, amount, reason, member_id, meeting_id,
+              transaction_type, reversed_transaction_id, reversed, created_at
+            ) VALUES (?, ?, ?, 'Social fund shared as profit', NULL, NULL, ?, NULL, 0, ?)`,
+            groupId, accountType, -summary.socialFund, type, timestamp,
+          );
+        }
+      }
+    }
+    if (loanDeducted > 0) {
+      await recordLoanRepayment(groupId, memberId, loanDeducted, null, 'Loan deducted at share-out', true);
+    }
+    let interestLost = 0;
+    if (writtenOff > 0 && loanShort > 0) {
+      const writeOffId = await recordLoanRepayment(groupId, memberId, loanShort, null, 'Written off as loss at share-out', true);
+      const split = await db.getFirstAsync<{ repayment_interest: number }>(
+        'SELECT repayment_interest FROM financial_transactions WHERE id = ?', writeOffId,
+      );
+      interestLost = Number(split?.repayment_interest) || 0;
+    }
+    for (const [accountType, type, amount, reason] of [
+      ['fines', 'fine_payment', finesDeducted, 'Fine deducted at share-out'],
+      ['savings', 'cycle_payout', -row.savings, 'Savings returned at share-out'],
+      ['share_out', 'profit_payout', row.profit, 'Profit paid at share-out'],
+      ['savings', 'cycle_retained', retainedAmount, 'Shares left for the next cycle'],
+      ['fines', 'fine_payment', writtenOff > 0 ? fineShort : 0, 'Written off as loss at share-out'],
+      ['share_out', 'loss_written_off', writtenOff > 0 ? writtenOff - interestLost : 0, 'Written off as loss at share-out'],
+      ['share_out', 'loss_written_off_interest', interestLost, 'Written off as loss at share-out'],
+    ] as const) {
+      if (!amount) continue;
+      const result = await db.runAsync(
+        `INSERT INTO financial_transactions (
+          group_id, account_type, amount, reason, member_id, meeting_id,
+          transaction_type, reversed_transaction_id, reversed, created_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 0, ?)`,
+        groupId, accountType, amount, reason, memberId, type, timestamp,
+      );
+      await addPassbookEntry(db, groupId, memberId, null, result.lastInsertRowId, type, amount, reason, timestamp);
+    }
+    const marked = await db.runAsync(
+      `UPDATE share_out_allocations SET loan_deducted = ?, fines_deducted = ?, net_paid = ?, paid_at = ?, paid_by_member_id = ?,
+         retained_shares = ?, retained_amount = ?, is_leaving = ?, written_off = ?
+       WHERE group_id = ? AND cycle_number = ? AND member_id = ? AND paid_at IS NULL`,
+      loanDeducted, finesDeducted, netPaid, timestamp, chairpersonMemberId,
+      retainedShares, retainedAmount, leaving ? 1 : 0, writtenOff, groupId, summary.cycleNumber, memberId,
+    );
+    if (marked.changes !== 1) throw new Error('This member has already been paid.');
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+  } catch (error) {
+    await db.execAsync('ROLLBACK;');
+    throw error;
+  }
+  return { loanDeducted, finesDeducted, retainedAmount, netPaid };
+}
+
+export type ShareOutLoss = { cycleNumber: number; memberName: string; amount: number };
+
+/** Debts written off at every share-out, newest cycle first. */
+export async function getShareOutLosses(groupId: number): Promise<ShareOutLoss[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<ShareOutLoss>(
+    `SELECT a.cycle_number AS cycleNumber, m.full_name AS memberName, a.written_off AS amount
+     FROM share_out_allocations a JOIN members m ON m.id = a.member_id
+     WHERE a.group_id = ? AND a.written_off > 0
+     ORDER BY a.cycle_number DESC, m.full_name`,
+    groupId,
+  );
+}
+
+export type ShareOutBox = {
+  /** Shares members left for the next cycle, including extra ones. */
+  sharesLeft: number;
+  /** Savings added after the share-out started. */
+  topUps: number;
+  insurance: number;
+  /** Anything else not shared out, such as other income. */
+  other: number;
+  total: number;
+};
+
+/** The cash that must still be in the box after the share-out. */
+export async function getShareOutBox(groupId: number): Promise<ShareOutBox> {
+  const fund = await getTotalFund(groupId);
+  const db = await getDatabase();
+  const cycle = await db.getFirstAsync<{ cycle_number: number; last_tx_id: number }>(
+    'SELECT cycle_number, last_tx_id FROM share_cycles WHERE group_id = ? ORDER BY cycle_number DESC LIMIT 1',
+    groupId,
+  );
+  const left = await db.getFirstAsync<{ total: number }>(
+    'SELECT COALESCE(SUM(retained_amount), 0) AS total FROM share_out_allocations WHERE group_id = ? AND cycle_number = ?',
+    groupId, Number(cycle?.cycle_number ?? 0),
+  );
+  const added = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'savings' AND transaction_type = 'savings_contribution'
+       AND reversed = 0 AND id > ?`,
+    groupId, Number(cycle?.last_tx_id ?? 0),
+  );
+  const insuranceRow = await db.getFirstAsync<{ balance: number }>(
+    `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'insurance_fund' LIMIT 1`,
+    groupId,
+  );
+  const sharesLeft = Math.round(Number(left?.total) || 0);
+  const topUps = Math.round(Number(added?.total) || 0);
+  const insurance = Math.max(0, Math.round(Number(insuranceRow?.balance) || 0));
+  // Insurance is kept apart from Cash in Box, but it is in the same box.
+  const total = Math.round(fund.cashInBox) + insurance;
+  return { sharesLeft, topUps, insurance, other: total - sharesLeft - topUps - insurance, total };
+}
+
+/**
+ * Closes a fully paid cycle: leavers become inactive, every executive term
+ * expires, the newly elected executives are recorded and the next share-out
+ * date is set.
+ */
+export async function startNewCycle(
+  groupId: number,
+  chairpersonMemberId: number,
+  pin: string,
+  elected: Record<string, number>,
+  nextShareOutDate: string,
+  cashCounted: number,
+  /** Written-off members the group has agreed to take back. */
+  readmitted: number[] = [],
+): Promise<number> {
+  const check = await verifyHistoricalChairpersonPin(groupId, chairpersonMemberId, pin);
+  if (check.success !== true) throw new Error('Enter the PIN of the active Chairperson.');
+
+  const summary = await getGroupProfitPerShare(groupId);
+  if (!summary.allocationLocked || summary.members.some((m) => !m.paidAt)) {
+    throw new Error('Pay every member before starting the new cycle.');
+  }
+  const parsed = new Date(`${nextShareOutDate}T00:00:00`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(nextShareOutDate) || Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+    throw new Error('Enter the next share-out date as YYYY-MM-DD, in the future.');
+  }
+
+  const posts = Object.entries(elected).filter(([, id]) => !!id);
+  const ids = posts.map(([, id]) => id);
+  if (!elected.Chairperson || posts.length < 2) throw new Error('Elect a Chairperson and at least one other executive.');
+  if (new Set(ids).size !== ids.length) throw new Error('Each executive post needs a different member.');
+
+  const leavers = new Set(summary.members
+    .filter((m) => m.leaving && !(m.writtenOff > 0 && readmitted.includes(m.memberId)))
+    .map((m) => m.memberId));
+  const everyone = await (await getDatabase()).getAllAsync<{ id: number; full_name: string }>(
+    'SELECT id, full_name FROM members WHERE group_id = ?', groupId,
+  );
+  for (const m of everyone) {
+    const loan = await getMemberLoanBalance(groupId, Number(m.id));
+    const fines = await getMemberOutstandingFineTotal(groupId, Number(m.id));
+    if (loan.balance > 0.5 || fines > 0.5) {
+      throw new Error(`${m.full_name} still has an open loan or fine. Settle it before starting the new cycle.`);
+    }
+  }
+  const box = await getShareOutBox(groupId);
+  if (!Number.isFinite(cashCounted) || Math.abs(cashCounted - box.total) >= 1) {
+    throw new Error(`The cash counted must be ${box.total.toLocaleString()}: shares left ${box.sharesLeft.toLocaleString()}, top-ups ${box.topUps.toLocaleString()}, insurance ${box.insurance.toLocaleString()}, other ${box.other.toLocaleString()}.`);
+  }
+  const meeting = await getOpenMeeting(groupId);
+  if (!meeting) throw new Error('Open the election meeting first, then start the new cycle.');
+  const active = new Set((await getMembersByGroupId(groupId)).map((m) => Number(m.id)));
+  if (ids.some((id) => !active.has(id) || leavers.has(id))) throw new Error('Executives must be members who are continuing.');
+
+  const db = await getDatabase();
+  const credential = await db.getFirstAsync<{ n: number }>(
+    'SELECT COUNT(*) AS n FROM member_credentials WHERE member_id = ? AND passcode_hash IS NOT NULL', elected.Chairperson,
+  );
+  if (!Number(credential?.n)) throw new Error('The new Chairperson needs a PIN first. Set it in Add Members.');
+
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    for (const id of leavers) {
+      await db.runAsync("UPDATE members SET status = 'inactive' WHERE id = ? AND group_id = ?", id, groupId);
+    }
+    await db.runAsync(
+      "UPDATE members SET role = 'member', is_super_user = 0, assigned_roles = '' WHERE group_id = ?", groupId,
+    );
+    for (const [post, id] of posts) {
+      await db.runAsync(
+        "UPDATE members SET role = 'executive', is_super_user = ?, assigned_roles = ? WHERE id = ? AND group_id = ?",
+        post === 'Chairperson' ? 1 : 0, post, id, groupId,
+      );
+    }
+    await db.runAsync(
+      'UPDATE vsla_setup_rules SET share_out_date = ?, updated_at = ? WHERE group_id = ?',
+      nextShareOutDate, now(), groupId,
+    );
+    await db.runAsync(
+      `UPDATE share_cycles SET closed_at = ?, election_meeting_id = ?,
+         locked_tx_id = (SELECT COALESCE(MAX(id), 0) FROM financial_transactions),
+         locked_manual_id = (SELECT COALESCE(MAX(id), 0) FROM manual_fund_entries)
+       WHERE group_id = ? AND cycle_number = ?`,
+      now(), meeting.id, groupId, summary.cycleNumber,
+    );
+    await db.execAsync('COMMIT;');
+  } catch (error) {
+    await db.execAsync('ROLLBACK;');
+    throw error;
+  }
+  return summary.cycleNumber + 1;
 }
 
 /* ============================================================
@@ -4567,6 +5145,7 @@ const BACKUP_TABLES = [
   'loan_committee_approvals', 'loan_deductions',
   'loan_emergency_freezes', 'loan_audit_log',
   'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
+  'share_out_allocations', 'share_cycles',
 ] as const;
 
 export async function createDatabaseBackup(): Promise<string> {
@@ -4623,7 +5202,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
-    'manual_fund_entries', 'historical_corrections_log',
+    'manual_fund_entries', 'historical_corrections_log', 'share_out_allocations', 'share_cycles',
   ]);
   const memberTables = new Set([
     'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history',
@@ -4827,6 +5406,7 @@ export async function restoreGroupDatabaseBackup(
     'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
     'manual_fund_entries', 'historical_corrections_log',
     'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
+    'share_out_allocations', 'share_cycles',
   ]);
   const backupMeetingIds = new Set(
     (parsed.tables.group_meetings as Record<string, unknown>[]).map((meeting) => Number(meeting.id)),
@@ -9098,7 +9678,7 @@ export async function recordSavings(
        AND member_id = ?
        AND meeting_id = ?
        AND account_type = 'savings'
-       AND transaction_type = 'savings_contribution'
+       AND transaction_type IN ('savings_contribution', 'cycle_payout', 'cycle_retained')
        AND reversed = 0`,
     groupId,
     memberId,
@@ -10528,6 +11108,9 @@ export async function recordLoanRepayment(
   amount: number,
   meetingId: number | null = null,
   reason = 'Loan repayment',
+  // Set only by the share-out payment, which runs its own transaction and
+  // deducts whatever is owed, not a fixed instalment.
+  forShareOut = false,
 ): Promise<number> {
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new Error('Loan repayment amount must be a number greater than zero.');
@@ -10538,7 +11121,7 @@ export async function recordLoanRepayment(
   await migrateHistoricalLoanRepaymentSplits(db);
   await ensureFinancialAccountsForGroup(db, groupId);
   const timestamp = now();
-  await db.execAsync('BEGIN TRANSACTION;');
+  if (!forShareOut) await db.execAsync('BEGIN TRANSACTION;');
   try {
     // Re-check the current balance inside the transaction to reduce the risk
     // of recording a payment against a stale screen balance.
@@ -10568,7 +11151,7 @@ export async function recordLoanRepayment(
     );
     // A loan keeps the repayment rule saved when it was disbursed, even if
     // the administrator later changes Setup Rules for future loans.
-    if (nextInstallment?.repayment_amount_mode === 'fixed') {
+    if (!forShareOut && nextInstallment?.repayment_amount_mode === 'fixed') {
       const installmentOutstanding = Math.max(0,
         Number(nextInstallment.principal_due) - Number(nextInstallment.principal_paid) +
         Number(nextInstallment.interest_due) - Number(nextInstallment.interest_paid));
@@ -10662,10 +11245,10 @@ export async function recordLoanRepayment(
       repaymentPrincipal, repaymentInterest, transactionId,
     );
     await db.runAsync("UPDATE groups SET status = 'active', last_activity_at = ? WHERE id = ?", timestamp, groupId);
-    await db.execAsync('COMMIT;');
+    if (!forShareOut) await db.execAsync('COMMIT;');
     return transactionId;
   } catch (error) {
-    await db.execAsync('ROLLBACK;');
+    if (!forShareOut) await db.execAsync('ROLLBACK;');
     throw error;
   }
 }
@@ -11944,6 +12527,13 @@ export async function reverseFinancialTransaction(
   reason: string,
   reversedByMemberId: number | null = null,
 ): Promise<number> {
+  const payoutRow = await (await getDatabase()).getFirstAsync<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM financial_transactions ft
+     WHERE ft.id = ? AND (ft.transaction_type IN ('cycle_payout', 'profit_payout', 'cycle_retained', 'loss_written_off', 'loss_written_off_interest', 'social_fund_distributed', 'social_moved_to_profit')
+       OR ft.reason IN ('Loan deducted at share-out', 'Fine deducted at share-out', 'Written off as loss at share-out'))`,
+    transactionId,
+  );
+  if (Number(payoutRow?.n) > 0) throw new Error('Share-out payments cannot be reversed here.');
   const db = await getDatabase();
 
   if (!normalizeText(reason)) {
@@ -12433,7 +13023,8 @@ async function recalculateFinancialAccountsForGroup(
       (allowOtherIncomeForLoans ? otherIncome : 0) +
       balances.loan_fund +
       (Number(principalRepayments?.total) || 0) -
-      issuedAmount,
+      issuedAmount -
+      (await getProfitPaidOut(db, groupId, true)),
   );
 
   const timestamp = now();
@@ -13354,7 +13945,7 @@ async function applyAutomaticMeetingActivityFines(
       `SELECT COALESCE(SUM(amount), 0) AS total
        FROM financial_transactions
        WHERE group_id = ? AND member_id = ? AND meeting_id = ?
-         AND account_type = 'savings' AND transaction_type = 'savings_contribution' AND reversed = 0`,
+         AND account_type = 'savings' AND transaction_type IN ('savings_contribution', 'cycle_payout', 'cycle_retained') AND reversed = 0`,
       groupId, member.id, meetingId,
     );
 
@@ -14573,7 +15164,7 @@ export async function getSupervisorDetailedReport(
     const savings = await db.getFirstAsync<{ total: number }>(
       `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
        WHERE group_id = ? AND member_id = ? AND account_type = 'savings'
-       AND transaction_type = 'savings_contribution' AND reversed = 0`,
+       AND transaction_type IN ('savings_contribution', 'cycle_payout', 'cycle_retained') AND reversed = 0`,
       groupId, member.id,
     );
     const loan = await getMemberLoanBalance(groupId, member.id);
@@ -16324,7 +16915,7 @@ export async function getSavingsLoansOverview(groupId: number) {
   const savings = await db.getAllAsync<any>(
     `SELECT t.id, t.member_id, t.amount, t.reason, t.created_at, t.meeting_id
      FROM financial_transactions t
-     WHERE t.group_id = ? AND t.account_type = 'savings' AND t.transaction_type = 'savings_contribution'
+     WHERE t.group_id = ? AND t.account_type = 'savings' AND t.transaction_type IN ('savings_contribution','cycle_payout','cycle_retained')
        AND t.reversed = 0 AND t.member_id IS NOT NULL
      ORDER BY t.created_at DESC, t.id DESC`, groupId,
   );
