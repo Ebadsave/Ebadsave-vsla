@@ -1,6 +1,14 @@
+import { normalizePhone, phoneExample, phoneLocalExample } from '../utils/phone';
+import { cur, setActiveCurrency, normalizeCurrency, currencyForCountry, DEFAULT_CURRENCY } from '../utils/currency';
+import { cloudflareRequest } from '../services/cloudflareApi';
+import { CLOUDFLARE_ENDPOINTS } from '../config/cloudflare';
 import * as SQLite from 'expo-sqlite';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
+import { guardDatabase } from '../subscription/readOnlyGuard';
+function generateLocalId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
 
 export type GroupRecord = {
   id: number;
@@ -12,9 +20,9 @@ export type GroupRecord = {
   status: string;
   created_at: string;
   last_activity_at: string;
-  cloud_registration_id?: string | null;
   /** Legacy local column retained for existing database compatibility. */
   firebase_registration_id?: string | null;
+  cloudflare_group_id?: string | null;
   onboarding_mode?: 'new' | 'existing';
   onboarding_locked?: number;
   onboarding_locked_at?: string | null;
@@ -77,6 +85,8 @@ export type VSLASetupRuleRecord = {
   maximum_loan_repayment_period: number;
   social_fund_contribution: number;
   insurance_contribution_amount: number;
+  insurance_repayment_period_months: number;
+  insurance_replenishment_amount: number;
   absence_fine: number;
   late_fine: number;
   non_saving_fine: number;
@@ -85,12 +95,14 @@ export type VSLASetupRuleRecord = {
   allow_social_fund_for_loans: number;
   allow_external_fund_for_loans: number;
   allow_fines_for_loans: number;
+  allow_other_income_for_loans: number;
   meeting_frequency: string;
   meeting_start_date: string | null;
   cycle_duration_months: number;
   leadership_term_months: number;
-  share_out_enabled: number;
-  share_out_methodology: 'savings_based' | 'share_based';
+  share_out_enabled: number; // Legacy field retained for compatibility; no longer controlled in Setup Rules.
+  share_out_date: string | null;
+  share_out_methodology: 'by_shares' | 'equal' | 'hybrid';
   created_at: string;
   updated_at: string;
 };
@@ -278,6 +290,8 @@ export type VSLASetupRuleUpdates = {
   maximumLoanRepaymentPeriod?: number;
   socialFundContribution?: number;
   insuranceContributionAmount?: number;
+  insuranceRepaymentPeriodMonths?: number;
+  insuranceReplenishmentAmount?: number;
   absenceFine?: number;
   lateFine?: number;
   nonSavingFine?: number;
@@ -286,12 +300,13 @@ export type VSLASetupRuleUpdates = {
   allowSocialFundForLoans?: boolean | number;
   allowExternalFundForLoans?: boolean | number;
   allowFinesForLoans?: boolean | number;
+  allowOtherIncomeForLoans?: boolean | number;
   meetingFrequency?: string;
   meetingStartDate?: string | null;
   cycleDurationMonths?: number;
   leadershipTermMonths?: number;
-  shareOutEnabled?: boolean | number;
-  shareOutMethodology?: 'savings_based' | 'share_based';
+  shareOutDate?: string | null;
+  shareOutMethodology?: 'by_shares' | 'equal' | 'hybrid';
 };
 export type SyncQueueRecord = {
   id: number;
@@ -337,6 +352,8 @@ export type FinancialTransactionRecord = {
   transaction_type: string;
   reversed_transaction_id?: number | null;
   reversed?: number;
+  repayment_principal?: number;
+  repayment_interest?: number;
   created_at: string;
 };
 
@@ -358,6 +375,7 @@ export type MeetingTransactionSummary = {
   loanRepayment: number;
   socialFund: number;
   externalFund: number;
+  otherIncome: number;
   directLoanFundIncome: number;
   loanDisbursement: number;
   loanFundCollections: number;
@@ -510,9 +528,6 @@ const GROUP_END = 9090;
 const now = (): string =>
   new Date().toISOString();
 
-const generateLocalId = (): string =>
-  Crypto.randomUUID();
-
 const normalizeText = (
   value: string | null | undefined,
 ): string => {
@@ -526,7 +541,7 @@ const normalizeText = (
 const isValidPasscode = (
   code: string,
 ): boolean => {
-  return /^[A-Za-z1-9./$-]{4}$/.test(code);
+  return /^[0-9]{6,12}$/.test(code);
 };
 
 async function hashPasscode(
@@ -588,7 +603,7 @@ const GROUP_SELECT = `
     status,
     created_at,
     last_activity_at,
-    cloud_registration_id
+    back4app_registration_id
   FROM groups
 `;
 
@@ -615,18 +630,190 @@ function isFinancialAccountType(
   );
 }
 
-function calculateFundBalance(
-  summary: Omit<FinancialSummary, 'fundBalance'>,
-): number {
-  return (
-    summary.savings +
-    summary.loanFund +
-    summary.loanRepayment +
-    summary.socialFund +
-    summary.fines +
-    summary.externalFund +
-    summary.expenditureFund
+export type TotalFundBreakdown = {
+  previousBox: number;
+  cashInBox: number;
+  loanFund: number;
+  loansOut: number;
+  totalFund: number;
+  hasPreviousBoxCount: boolean;
+};
+
+/**
+ * Canonical group fund formula used by Home and Financial Summary.
+ *
+ * Cash in Box = physical cash, including funds the group has chosen to keep
+ * separate, less loan principal issued and expenditure.
+ * Loan Fund = the portion eligible for lending under the group's Setup Rules;
+ * collected loan interest is profit and is excluded from returned principal.
+ * Total Fund = Cash in Box + outstanding loans (principal + interest).
+ * Insurance is deliberately excluded.
+ */
+export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown> {
+  const db = await getDatabase();
+  await migrateHistoricalLoanRepaymentSplits(db);
+  await recalculateFinancialAccountsForGroup(db, groupId);
+
+  const [boxRow, manualRows, accountRows, issuedRow, directIncomeRow, paidFinesRow, members] =
+    await Promise.all([
+      db.getFirstAsync<{ amount: number }>(
+        `SELECT amount FROM manual_fund_entries
+         WHERE group_id = ? AND is_deleted = 0 AND category = 'cash_in_box_count'
+         ORDER BY id DESC LIMIT 1`,
+        groupId,
+      ),
+      db.getAllAsync<{ category: string; total: number }>(
+        `SELECT category, COALESCE(SUM(amount), 0) AS total
+         FROM manual_fund_entries
+         WHERE group_id = ? AND is_deleted = 0
+           AND category IN ('other_income', 'expenditure')
+         GROUP BY category`,
+        groupId,
+      ),
+      db.getAllAsync<{ account_type: string; balance: number }>(
+        `SELECT account_type, balance FROM financial_accounts WHERE group_id = ?`,
+        groupId,
+      ),
+      db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(ABS(ft.amount)), 0) AS total
+         FROM financial_transactions ft
+         WHERE ft.group_id = ? AND ft.account_type = 'loan_fund'
+           AND ft.transaction_type = 'loan_issued' AND ft.reversed = 0
+           AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+        groupId,
+      ),
+      db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(ft.amount), 0) AS total
+         FROM financial_transactions ft
+         LEFT JOIN financial_transactions original
+           ON ft.transaction_type = 'reversal'
+          AND original.id = ft.reversed_transaction_id
+         WHERE ft.group_id = ? AND ft.account_type = 'loan_fund'
+           AND CASE WHEN ft.transaction_type = 'reversal'
+                    THEN COALESCE(original.transaction_type, 'reversal')
+                    ELSE ft.transaction_type END IN (
+                      'loan_fund',
+                      'loan_fund_collection',
+                      'loan_fund_collection_correction',
+                      'income'
+                    )
+           AND ft.reversed = 0`,
+        groupId,
+      ),
+      db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(ft.amount), 0) AS total
+         FROM financial_transactions ft
+         LEFT JOIN financial_transactions original
+           ON ft.transaction_type = 'reversal'
+          AND original.id = ft.reversed_transaction_id
+         WHERE ft.group_id = ? AND ft.account_type = 'fines'
+           AND CASE WHEN ft.transaction_type = 'reversal'
+                    THEN COALESCE(original.transaction_type, 'reversal')
+                    ELSE ft.transaction_type END = 'fine_payment'
+           AND ft.reversed = 0
+           AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+        groupId,
+      ),
+      db.getAllAsync<{ id: number }>(
+        `SELECT id FROM members WHERE group_id = ?`,
+        groupId,
+      ),
+    ]);
+
+  const accounts: Record<string, number> = {};
+  for (const row of accountRows) accounts[row.account_type] = Number(row.balance) || 0;
+  const manual: Record<string, number> = {};
+  for (const row of manualRows) manual[row.category] = Number(row.total) || 0;
+
+  const setup = await getVSLASetupRules(groupId);
+  const socialFundForLoans =
+    Number(setup?.allow_social_fund_for_loans ?? 0) === 1
+      ? accounts.social_fund || 0
+      : 0;
+  const externalFundForLoans =
+    Number(setup?.allow_external_fund_for_loans ?? 0) === 1
+      ? accounts.external_fund || 0
+      : 0;
+  const finesForLoans =
+    Number(setup?.allow_fines_for_loans ?? 1) === 1
+      ? Number(paidFinesRow?.total) || 0
+      : 0;
+  const otherIncomeForLoans =
+    Number(setup?.allow_other_income_for_loans ?? 1) === 1
+      ? manual.other_income || 0
+      : 0;
+
+  // Each member's outstanding balance is principal + accrued interest -
+  // repayments. Keep interest in Loans Out: it is owed by the member and is
+  // group profit. It is NOT deducted from Cash in Box when a loan is issued.
+  let loansOut = 0;
+  for (const member of members) {
+    const memberLoan = await getMemberLoanBalance(groupId, Number(member.id));
+    const principalAndInterestOutstanding = Number(memberLoan.balance) || 0;
+    loansOut += Math.max(0, principalAndInterestOutstanding);
+  }
+
+  const previousBox = Number(boxRow?.amount) || 0;
+  const savings = accounts.savings || 0;
+  // Full repayments remain cash in the box; only principal returns to the lending pool.
+  const repayments = accounts.loan_repayment || 0;
+  const principalRepaymentsRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.repayment_principal), 0) AS total
+     FROM financial_transactions ft
+     WHERE group_id = ? AND account_type = 'loan_repayment'
+       AND transaction_type = 'loan_repayment' AND reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
   );
+  const principalRepayments = Number(principalRepaymentsRow?.total) || 0;
+  const paidFines = Number(paidFinesRow?.total) || 0;
+  const income =
+    (accounts.external_fund || 0) +
+    (Number(directIncomeRow?.total) || 0) +
+    (manual.other_income || 0);
+  // expenditure_fund is stored as a negative account balance (for example,
+  // a 20,000 expense is stored as -20,000), so subtracting it yields the
+  // positive ledger expenditure amount before combining it with manual entries.
+  const expenditure =
+    (manual.expenditure || 0) -
+    (accounts.expenditure_fund || 0);
+  const loanIssuedPrincipal = Number(issuedRow?.total) || 0;
+
+  const cashInBox =
+    previousBox +
+    savings +
+    repayments +
+    paidFines +
+    income +
+    (accounts.social_fund || 0) -
+    loanIssuedPrincipal -
+    expenditure;
+
+  // Loan Fund is the portion of the group's cash eligible for lending.
+  // Separate fines, social fund, external funds and other income remain in
+  // Cash in Box / Total Fund but are excluded from the lending pool.
+  const loanFund = Math.max(
+    0,
+    previousBox +
+      savings +
+      principalRepayments +
+      finesForLoans +
+      socialFundForLoans +
+      externalFundForLoans +
+      otherIncomeForLoans +
+      (Number(directIncomeRow?.total) || 0) -
+      loanIssuedPrincipal -
+      expenditure,
+  );
+
+  return {
+    previousBox,
+    cashInBox,
+    loanFund,
+    loansOut,
+    totalFund: cashInBox + loansOut,
+    hasPreviousBoxCount: boxRow !== null,
+  };
 }
 
 /* ============================================================
@@ -790,7 +977,7 @@ async function createDefaultVSLASetupRules(
     12,
     12,
     1,
-    'savings_based',
+    'by_shares',
     timestamp,
     timestamp,
   );
@@ -963,7 +1150,26 @@ async function applyDueNextOfKinBenefits(
    DATABASE INITIALIZATION
    ============================================================ */
 
+let databaseReadyPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+/**
+ * Every query function calls getDatabase(). The schema creation and migrations
+ * below are ~1,300 lines of SQL, and they used to run again on EVERY call, so a
+ * single screen could run them hundreds of times (this is why pages took minutes).
+ * They now run ONCE per app launch; every later call returns the ready database.
+ */
 async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
+  if (!databaseReadyPromise) {
+    databaseReadyPromise = initializeDatabaseSchema().catch((error) => {
+      databaseReadyPromise = null; // allow a retry after a failed start
+      throw error;
+    });
+  }
+  // READ-ONLY lock: while the subscription is overdue, every write through this handle is refused.
+  return guardDatabase(await databaseReadyPromise);
+}
+
+async function initializeDatabaseSchema(): Promise<SQLite.SQLiteDatabase> {
   const db = await dbPromise;
 
   await db.execAsync(`
@@ -981,7 +1187,8 @@ status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT NOT NULL,
       last_activity_at TEXT NOT NULL,
       firebase_registration_id TEXT,
-      cloud_registration_id TEXT,
+      cloudflare_group_id TEXT,
+      back4app_registration_id TEXT,
       onboarding_mode TEXT NOT NULL DEFAULT 'new' CHECK (onboarding_mode IN ('new', 'existing')),
       onboarding_locked INTEGER NOT NULL DEFAULT 0 CHECK (onboarding_locked IN (0, 1)),
       onboarding_locked_at TEXT
@@ -1119,6 +1326,8 @@ status TEXT NOT NULL DEFAULT 'active',
       maximum_loan_repayment_period INTEGER NOT NULL DEFAULT 12,
       social_fund_contribution REAL NOT NULL DEFAULT 0,
       insurance_contribution_amount REAL NOT NULL DEFAULT 0,
+      insurance_repayment_period_months INTEGER NOT NULL DEFAULT 1,
+      insurance_replenishment_amount REAL NOT NULL DEFAULT 0,
       absence_fine REAL NOT NULL DEFAULT 0,
       late_fine REAL NOT NULL DEFAULT 0,
       non_saving_fine REAL NOT NULL DEFAULT 0,
@@ -1127,12 +1336,14 @@ status TEXT NOT NULL DEFAULT 'active',
       allow_social_fund_for_loans INTEGER NOT NULL DEFAULT 0,
       allow_external_fund_for_loans INTEGER NOT NULL DEFAULT 0,
       allow_fines_for_loans INTEGER NOT NULL DEFAULT 1,
+      allow_other_income_for_loans INTEGER NOT NULL DEFAULT 1,
       meeting_frequency TEXT NOT NULL DEFAULT 'weekly',
       meeting_start_date TEXT,
       cycle_duration_months INTEGER NOT NULL DEFAULT 12,
       leadership_term_months INTEGER NOT NULL DEFAULT 12,
       share_out_enabled INTEGER NOT NULL DEFAULT 1,
-      share_out_methodology TEXT NOT NULL DEFAULT 'savings_based',
+      share_out_date TEXT,
+      share_out_methodology TEXT NOT NULL DEFAULT 'by_shares',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (group_id) REFERENCES groups(id)
@@ -1159,6 +1370,63 @@ status TEXT NOT NULL DEFAULT 'active',
       FOREIGN KEY (group_id) REFERENCES groups(id)
     );
 
+    CREATE TABLE IF NOT EXISTS insurance_replenishment_obligations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      payout_transaction_id INTEGER NOT NULL,
+      payout_meeting_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      required_amount REAL NOT NULL,
+      due_date TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (payout_transaction_id) REFERENCES financial_transactions(id),
+      FOREIGN KEY (payout_meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS insurance_replenishment_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      obligation_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      meeting_id INTEGER NOT NULL,
+      transaction_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      paid_at TEXT NOT NULL,
+      FOREIGN KEY (obligation_id) REFERENCES insurance_replenishment_obligations(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id),
+      FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (transaction_id) REFERENCES financial_transactions(id)
+    );
+    CREATE TABLE IF NOT EXISTS insurance_payout_clearance_pending (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      attempted_at TEXT NOT NULL,
+      outstanding_at_attempt REAL NOT NULL,
+      UNIQUE(group_id, member_id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS insurance_payout_clearance_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      payout_transaction_id INTEGER NOT NULL,
+      cleared_amount REAL NOT NULL,
+      cleared_at TEXT NOT NULL,
+      audit_color TEXT NOT NULL DEFAULT 'red',
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id),
+      FOREIGN KEY (payout_transaction_id) REFERENCES financial_transactions(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_insurance_replenishment_group_member
+      ON insurance_replenishment_obligations(group_id, member_id);
+    CREATE INDEX IF NOT EXISTS idx_insurance_replenishment_payment_obligation
+      ON insurance_replenishment_payments(obligation_id);
+    CREATE INDEX IF NOT EXISTS idx_insurance_clearance_audit_group
+      ON insurance_payout_clearance_audit(group_id, member_id);
     CREATE TABLE IF NOT EXISTS member_credentials (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       member_id INTEGER NOT NULL UNIQUE,
@@ -1209,6 +1477,20 @@ status TEXT NOT NULL DEFAULT 'active',
       UNIQUE(session_id, member_id),
       FOREIGN KEY (session_id) REFERENCES app_access_sessions(id),
       FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS meeting_postponements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      original_meeting_date TEXT NOT NULL,
+      rescheduled_meeting_date TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      authorized_by_member_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      protected_loan_count INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (authorized_by_member_id) REFERENCES members(id),
+      UNIQUE(group_id, original_meeting_date)
     );
 
     CREATE TABLE IF NOT EXISTS meeting_attendance (
@@ -1342,13 +1624,111 @@ status TEXT NOT NULL DEFAULT 'active',
     CREATE INDEX IF NOT EXISTS idx_historical_imports_member_date
       ON historical_transaction_imports(group_id, member_id, transaction_date, id);
 
+    CREATE TABLE IF NOT EXISTS historical_migration_imports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      evidence_type TEXT NOT NULL CHECK (evidence_type IN ('manual','pdf','image','audio','video')),
+      evidence_name TEXT NOT NULL DEFAULT '',
+      evidence_uri TEXT NOT NULL DEFAULT '',
+      source_reference TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('pending_review','processing','needs_correction','awaiting_verification','approved','rejected')),
+      created_by_member_id INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (created_by_member_id) REFERENCES members(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_historical_migration_imports_group_status
+      ON historical_migration_imports(group_id, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS historical_migration_drafts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      import_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER,
+      member_name TEXT NOT NULL DEFAULT '',
+      member_number TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL CHECK (category IN ('savings','loan_issued','loan_repayment','previous_loan_balance','insurance','fine','group_income','group_expense','other')),
+      transaction_date TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      loan_issued_plus_interest REAL,
+      loan_issued_date TEXT,
+      loan_due_date TEXT,
+      loan_balance_date TEXT,
+      is_opening_balance INTEGER NOT NULL DEFAULT 0 CHECK (is_opening_balance IN (0,1)),
+      description TEXT NOT NULL DEFAULT '',
+      source_reference TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','needs_correction','awaiting_verification','approved','rejected')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (import_id) REFERENCES historical_migration_imports(id) ON DELETE CASCADE,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_historical_migration_drafts_import
+      ON historical_migration_drafts(import_id, id);
+    CREATE INDEX IF NOT EXISTS idx_historical_migration_drafts_group_date
+      ON historical_migration_drafts(group_id, transaction_date, id);
+
+    CREATE TABLE IF NOT EXISTS historical_migration_approvals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      import_id INTEGER NOT NULL,
+      draft_id INTEGER NOT NULL UNIQUE,
+      approved_by_member_id INTEGER NOT NULL,
+      verified_member_id INTEGER,
+      confirmed_member_number TEXT NOT NULL DEFAULT '',
+      posting_kind TEXT NOT NULL,
+      posted_transaction_id INTEGER,
+      posted_loan_balance_id INTEGER,
+      source_reference TEXT NOT NULL DEFAULT '',
+      approved_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (import_id) REFERENCES historical_migration_imports(id),
+      FOREIGN KEY (draft_id) REFERENCES historical_migration_drafts(id),
+      FOREIGN KEY (approved_by_member_id) REFERENCES members(id),
+      FOREIGN KEY (verified_member_id) REFERENCES members(id),
+      FOREIGN KEY (posted_transaction_id) REFERENCES financial_transactions(id),
+      FOREIGN KEY (posted_loan_balance_id) REFERENCES historical_member_loan_balances(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_historical_migration_approvals_group_date
+      ON historical_migration_approvals(group_id, approved_at DESC);
+
+    CREATE TABLE IF NOT EXISTS historical_migration_closures (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL UNIQUE,
+      signed_off_by_member_id INTEGER NOT NULL,
+      signed_off_at TEXT NOT NULL,
+      closure_date TEXT NOT NULL,
+      active_member_count INTEGER NOT NULL DEFAULT 0,
+      approved_import_count INTEGER NOT NULL DEFAULT 0,
+      approved_draft_count INTEGER NOT NULL DEFAULT 0,
+      rejected_import_count INTEGER NOT NULL DEFAULT 0,
+      verified_group_cash REAL NOT NULL DEFAULT 0 CHECK (verified_group_cash >= 0),
+      verified_insurance_fund REAL NOT NULL DEFAULT 0 CHECK (verified_insurance_fund >= 0),
+      verified_fines_fund REAL NOT NULL DEFAULT 0 CHECK (verified_fines_fund >= 0),
+      verified_outstanding_loans REAL NOT NULL DEFAULT 0 CHECK (verified_outstanding_loans >= 0),
+      paper_ledgers_reviewed INTEGER NOT NULL CHECK (paper_ledgers_reviewed = 1),
+      member_balances_reviewed INTEGER NOT NULL CHECK (member_balances_reviewed = 1),
+      group_funds_reconciled INTEGER NOT NULL CHECK (group_funds_reconciled = 1),
+      unresolved_items_resolved INTEGER NOT NULL CHECK (unresolved_items_resolved = 1),
+      rejected_items_reviewed INTEGER NOT NULL CHECK (rejected_items_reviewed = 1),
+      final_backup_completed INTEGER NOT NULL CHECK (final_backup_completed = 1),
+      closure_notes TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (signed_off_by_member_id) REFERENCES members(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_historical_migration_closures_signed_off
+      ON historical_migration_closures(group_id, signed_off_at DESC);
+
     CREATE TABLE IF NOT EXISTS historical_extra_entries (
       id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL, member_id INTEGER, transaction_id INTEGER,
       entry_type TEXT NOT NULL CHECK (entry_type IN ('fine', 'insurance', 'external_loan')),
       amount REAL NOT NULL CHECK (amount > 0), transaction_date TEXT NOT NULL, fine_reason TEXT NOT NULL DEFAULT '',
       lender_name TEXT NOT NULL DEFAULT '', interest_amount REAL NOT NULL DEFAULT 0, due_date TEXT,
       source_reference TEXT NOT NULL DEFAULT '', source_notes TEXT NOT NULL DEFAULT '', is_deleted INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL, edited_at TEXT, edited_by_member_id INTEGER,
+      created_at TEXT NOT NULL, edited_at TEXT, edited_by_member_id INTEGER, back4app_object_id TEXT,
       FOREIGN KEY (group_id) REFERENCES groups(id), FOREIGN KEY (member_id) REFERENCES members(id),
       FOREIGN KEY (transaction_id) REFERENCES financial_transactions(id)
     );
@@ -1361,6 +1741,10 @@ status TEXT NOT NULL DEFAULT 'active',
       group_id INTEGER NOT NULL,
       member_id INTEGER NOT NULL,
       balance REAL NOT NULL CHECK (balance >= 0),
+      loan_issued_plus_interest REAL,
+      loan_issued_date TEXT,
+      loan_due_date TEXT,
+      book_entry_date TEXT,
       transaction_date TEXT NOT NULL,
       source_reference TEXT NOT NULL COLLATE NOCASE,
       source_notes TEXT NOT NULL DEFAULT '',
@@ -1801,7 +2185,290 @@ status TEXT NOT NULL DEFAULT 'active',
 
     CREATE INDEX IF NOT EXISTS idx_meeting_audit_cycle
       ON meeting_audit_records(group_id, cycle_number);
+
+    CREATE TABLE IF NOT EXISTS rotating_fund_settings (
+      group_id INTEGER PRIMARY KEY,
+      base_amount REAL NOT NULL CHECK(base_amount > 0),
+      payout_timing TEXT NOT NULL CHECK(payout_timing IN ('same_day','next_meeting')),
+      winners_per_meeting INTEGER NOT NULL DEFAULT 1 CHECK(winners_per_meeting BETWEEN 1 AND 4),
+      contribution_frequency TEXT NOT NULL DEFAULT 'per_meeting' CHECK(contribution_frequency IN ('per_meeting','monthly')),
+      fine_amount REAL NOT NULL DEFAULT 0 CHECK(fine_amount >= 0),
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_pots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      cycle_id INTEGER,
+      meeting_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      base_pot REAL NOT NULL,
+      topup_total REAL NOT NULL DEFAULT 0,
+      winner_status TEXT NOT NULL DEFAULT 'TAKEN',
+      selected_at TEXT NOT NULL,
+      payout_status TEXT NOT NULL DEFAULT 'PENDING',
+      paid_at TEXT,
+      ticket_no TEXT,
+      signature_name TEXT,
+      signed_at TEXT,
+      UNIQUE(meeting_id, member_id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_topups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      pot_id INTEGER NOT NULL,
+      giver_member_id INTEGER NOT NULL,
+      amount REAL NOT NULL CHECK(amount > 0),
+      created_at TEXT NOT NULL,
+      refunded_amount REAL NOT NULL DEFAULT 0,
+      refunded_at TEXT,
+      ticket_no TEXT,
+      signature_name TEXT,
+      refund_ticket_no TEXT,
+      refund_signature_name TEXT,
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (pot_id) REFERENCES rotating_fund_pots(id),
+      FOREIGN KEY (giver_member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_cycles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      cycle_number INTEGER NOT NULL,
+      base_amount REAL NOT NULL CHECK(base_amount > 0),
+      payout_timing TEXT NOT NULL CHECK(payout_timing IN ('same_day','next_meeting')),
+      winners_per_meeting INTEGER NOT NULL CHECK(winners_per_meeting BETWEEN 1 AND 4),
+      contribution_frequency TEXT NOT NULL CHECK(contribution_frequency IN ('per_meeting','monthly')),
+      fine_amount REAL NOT NULL DEFAULT 0 CHECK(fine_amount >= 0),
+      started_at TEXT NOT NULL,
+      ended_at TEXT,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','COMPLETED')),
+      UNIQUE(group_id, cycle_number),
+      FOREIGN KEY (group_id) REFERENCES groups(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_participants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','OPT_OUT_REQUESTED')),
+      joined_at TEXT NOT NULL,
+      opt_out_requested_at TEXT,
+      UNIQUE(cycle_id, member_id),
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      meeting_id INTEGER,
+      period_key TEXT NOT NULL,
+      payment_type TEXT NOT NULL CHECK(payment_type IN ('CONTRIBUTION','FINE')),
+      fine_id INTEGER,
+      amount REAL NOT NULL CHECK(amount > 0),
+      ticket_no TEXT NOT NULL UNIQUE,
+      signature_name TEXT NOT NULL,
+      paid_at TEXT NOT NULL,
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_fines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      meeting_id INTEGER,
+      period_key TEXT NOT NULL,
+      amount REAL NOT NULL CHECK(amount > 0),
+      ticket_no TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'UNPAID' CHECK(status IN ('UNPAID','PAID')),
+      created_at TEXT NOT NULL,
+      paid_at TEXT,
+      UNIQUE(cycle_id, member_id, period_key),
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE TABLE IF NOT EXISTS rotating_fund_declines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cycle_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      meeting_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      ticket_no TEXT NOT NULL UNIQUE,
+      reason TEXT NOT NULL DEFAULT '',
+      declined_at TEXT NOT NULL,
+      UNIQUE(cycle_id, meeting_id, member_id),
+      FOREIGN KEY (cycle_id) REFERENCES rotating_fund_cycles(id),
+      FOREIGN KEY (group_id) REFERENCES groups(id),
+      FOREIGN KEY (meeting_id) REFERENCES group_meetings(id),
+      FOREIGN KEY (member_id) REFERENCES members(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rotating_pots_group_meeting ON rotating_fund_pots(group_id, meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_rotating_topups_pot ON rotating_fund_topups(pot_id);
+    CREATE INDEX IF NOT EXISTS idx_rotating_payments_cycle_period ON rotating_fund_payments(cycle_id, period_key, member_id);
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_payments_no_update
+      BEFORE UPDATE ON rotating_fund_payments BEGIN SELECT RAISE(ABORT, 'Rotating-fund payment audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_fines_ticket_immutable
+      BEFORE UPDATE OF cycle_id, group_id, member_id, meeting_id, period_key, amount, ticket_no, created_at ON rotating_fund_fines
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund fine ticket details are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_declines_no_update
+      BEFORE UPDATE ON rotating_fund_declines BEGIN SELECT RAISE(ABORT, 'Rotating-fund decline audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_topups_amount_immutable
+      BEFORE UPDATE OF group_id, pot_id, giver_member_id, amount, created_at, ticket_no, signature_name ON rotating_fund_topups
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund top-up details are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_pots_ticket_immutable
+      BEFORE UPDATE OF group_id, cycle_id, meeting_id, member_id, base_pot, selected_at, ticket_no ON rotating_fund_pots
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund winner ticket details are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_payout_signature_immutable
+      BEFORE UPDATE OF signature_name, signed_at ON rotating_fund_pots
+      WHEN OLD.signature_name IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'Winner payout acknowledgement is permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_paid_status_immutable
+      BEFORE UPDATE OF payout_status, paid_at ON rotating_fund_pots
+      WHEN OLD.payout_status = 'PAID'
+      BEGIN SELECT RAISE(ABORT, 'A recorded winner payout cannot be changed.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_settings_locked
+      BEFORE UPDATE ON rotating_fund_settings
+      WHEN EXISTS (SELECT 1 FROM rotating_fund_cycles WHERE group_id = OLD.group_id AND status = 'ACTIVE')
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund settings are locked until the cycle is completed.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_cycle_rules_locked
+      BEFORE UPDATE OF cycle_number, base_amount, payout_timing, winners_per_meeting, contribution_frequency, fine_amount, started_at ON rotating_fund_cycles
+      WHEN OLD.status = 'ACTIVE'
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund rules are locked until the cycle is completed.'); END;
+    CREATE TRIGGER IF NOT EXISTS rotating_fund_participant_identity_locked
+      BEFORE UPDATE OF cycle_id, group_id, member_id, joined_at ON rotating_fund_participants
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund enrolment identity is permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_obligation_no_update
+      BEFORE UPDATE ON insurance_replenishment_obligations
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment obligations are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_obligation_no_delete
+      BEFORE DELETE ON insurance_replenishment_obligations
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment obligations are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_payment_no_update
+      BEFORE UPDATE ON insurance_replenishment_payments
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment payment audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_replenishment_payment_no_delete
+      BEFORE DELETE ON insurance_replenishment_payments
+      BEGIN SELECT RAISE(ABORT, 'Insurance replenishment payment audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_payout_clearance_audit_no_update
+      BEFORE UPDATE ON insurance_payout_clearance_audit
+      BEGIN SELECT RAISE(ABORT, 'Insurance payout clearance audit records are permanent.'); END;
+    CREATE TRIGGER IF NOT EXISTS insurance_payout_clearance_audit_no_delete
+      BEFORE DELETE ON insurance_payout_clearance_audit
+      BEGIN SELECT RAISE(ABORT, 'Insurance payout clearance audit records are permanent.'); END;
   `);
+
+  // Additive previous-loan detail migration; existing rows are preserved.
+  // Supervisor setup (who, phone, access level, Allow/Block, SMS switches) lives in the Setup Rules row
+  // so every backup and restore carries it to a new phone automatically.
+  await addColumnIfMissing(db, 'vsla_setup_rules', 'supervisor_config', 'TEXT');
+  await addColumnIfMissing(db, 'vsla_setup_rules', 'insurance_repayment_period_months', 'INTEGER NOT NULL DEFAULT 1');
+  await addColumnIfMissing(db, 'vsla_setup_rules', 'insurance_replenishment_amount', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_plus_interest', 'REAL');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_issued_date', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_due_date', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'loan_balance_date', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'validation_error', "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_issued_plus_interest', 'REAL');
+  await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_issued_date', 'TEXT');
+  await addColumnIfMissing(db, 'historical_member_loan_balances', 'loan_due_date', 'TEXT');
+  await addColumnIfMissing(db, 'historical_member_loan_balances', 'book_entry_date', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_settings', 'contribution_frequency', "TEXT NOT NULL DEFAULT 'per_meeting'");
+  await addColumnIfMissing(db, 'rotating_fund_settings', 'fine_amount', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'ticket_no', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'signature_name', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'refund_ticket_no', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_topups', 'refund_signature_name', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'cycle_id', 'INTEGER');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'ticket_no', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'signature_name', 'TEXT');
+  await addColumnIfMissing(db, 'rotating_fund_pots', 'signed_at', 'TEXT');
+  await addColumnIfMissing(db, 'loan_records', 'ticket_no', 'TEXT');
+  await db.execAsync(`
+    DROP TRIGGER IF EXISTS rotating_fund_pots_ticket_immutable;
+    CREATE TRIGGER rotating_fund_pots_ticket_immutable
+      BEFORE UPDATE OF group_id, cycle_id, meeting_id, member_id, base_pot, selected_at, ticket_no ON rotating_fund_pots
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund winner ticket details are permanent.'); END;
+    DROP TRIGGER IF EXISTS rotating_fund_topups_amount_immutable;
+    CREATE TRIGGER rotating_fund_topups_amount_immutable
+      BEFORE UPDATE OF group_id, pot_id, giver_member_id, amount, created_at, ticket_no, signature_name ON rotating_fund_topups
+      BEGIN SELECT RAISE(ABORT, 'Rotating-fund top-up details are permanent.'); END;
+  `);
+
+  // Indexes for historical import and member/category lookups used by Check All Records / Home.
+  // Other incomes, box counts and expenditures that are NOT in the old book are entered
+  // by hand here (never calculated from savings or loans).
+  await db.execAsync(`
+    CREATE INDEX IF NOT EXISTS idx_hist_drafts_latest
+      ON historical_migration_drafts(group_id, member_id, category, import_id);
+
+    CREATE TABLE IF NOT EXISTS manual_fund_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      category TEXT NOT NULL CHECK (category IN ('other_income','cash_in_box_count','used_box','expenditure')),
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      created_by_member_id INTEGER,
+      meeting_id INTEGER,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (group_id) REFERENCES groups(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_manual_fund_entries_group
+      ON manual_fund_entries(group_id, category, is_deleted, id);
+    CREATE INDEX IF NOT EXISTS idx_hist_drafts_group_member
+      ON historical_migration_drafts(group_id, member_id, id);
+    CREATE INDEX IF NOT EXISTS idx_hist_drafts_group_status
+      ON historical_migration_drafts(group_id, status, member_id);
+    CREATE INDEX IF NOT EXISTS idx_hist_approvals_tx
+      ON historical_migration_approvals(group_id, posted_transaction_id);
+    CREATE INDEX IF NOT EXISTS idx_hist_approvals_loan_balance
+      ON historical_migration_approvals(group_id, posted_loan_balance_id);
+
+    -- Audit trail of every correction. Never summed into any total.
+    CREATE TABLE IF NOT EXISTS historical_corrections_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL,
+      member_number TEXT NOT NULL DEFAULT '',
+      draft_id INTEGER,
+      action TEXT NOT NULL CHECK (action IN ('edit','delete','add')),
+      field_changed TEXT NOT NULL,
+      old_value TEXT NOT NULL DEFAULT '',
+      new_value TEXT NOT NULL DEFAULT '',
+      difference REAL NOT NULL DEFAULT 0,
+      correction_reason TEXT NOT NULL,
+      chairperson_id INTEGER NOT NULL,
+      corrected_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_hist_corrections_group_member
+      ON historical_corrections_log(group_id, member_id, id);
+
+    -- The 2-minute window that starts after a correct Chairperson PIN.
+    CREATE TABLE IF NOT EXISTS historical_correction_trust (
+      group_id INTEGER PRIMARY KEY,
+      chairperson_member_id INTEGER NOT NULL,
+      trusted_until TEXT NOT NULL
+    );
+  `);
+
+  // A corrected or voided draft keeps its row (for audit) but is never counted.
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'is_correction', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'replaces_draft_id', 'INTEGER');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'corrected_at', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'corrected_by_chairperson_id', 'INTEGER');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'correction_reason', "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'previous_value', 'REAL');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'voided_at', 'TEXT');
+  await addColumnIfMissing(db, 'historical_migration_drafts', 'voided_by_chairperson_id', 'INTEGER');
 
   /* ==========================================================
      EXISTING DATABASE MIGRATIONS
@@ -1996,8 +2663,22 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(
     db,
     'vsla_setup_rules',
+    'allow_other_income_for_loans',
+    'INTEGER NOT NULL DEFAULT 1',
+  );
+
+  await addColumnIfMissing(
+    db,
+    'vsla_setup_rules',
     'share_out_methodology',
-    "TEXT NOT NULL DEFAULT 'savings_based'",
+    "TEXT NOT NULL DEFAULT 'by_shares'",
+  );
+
+  await addColumnIfMissing(
+    db,
+    'vsla_setup_rules',
+    'share_out_date',
+    'TEXT',
   );
 
   // Persist the group's selected interest method without changing existing loan contracts.
@@ -2040,6 +2721,8 @@ status TEXT NOT NULL DEFAULT 'active',
   await addColumnIfMissing(db, 'loan_records', 'repayment_period_mode', "TEXT NOT NULL DEFAULT 'flexible'");
   await addColumnIfMissing(db, 'loan_records', 'monthly_recalculation_enabled', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'loan_applications', 'requested_interest_day_offset', 'INTEGER');
+  await addColumnIfMissing(db, 'loan_applications', 'borrower_passcode_verified', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_applications', 'borrower_signed_at', 'TEXT');
   await addColumnIfMissing(db, 'loan_records', 'interest_anchor_date', 'TEXT');
   await addColumnIfMissing(db, 'loan_records', 'interest_day_offset', 'INTEGER');
   await addColumnIfMissing(db, 'loan_contract_interest_charges', 'scheduled_interest_date', 'TEXT');
@@ -2076,9 +2759,32 @@ status TEXT NOT NULL DEFAULT 'active',
     'reversed',
     'INTEGER NOT NULL DEFAULT 0',
   );
+  await addColumnIfMissing(db, 'financial_transactions', 'reversal_reason', "TEXT NOT NULL DEFAULT ''");
+  // Preserve the principal/interest composition of every repayment ledger row.
+  await addColumnIfMissing(db, 'financial_transactions', 'repayment_principal', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'financial_transactions', 'repayment_interest', 'REAL NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'groups', 'loan_repayment_split_migrated_at', 'TEXT');
+  await addColumnIfMissing(db, 'loan_repayment_schedule', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_interest_schedule_dates', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_contract_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'meeting_loan_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'loan_interest_charges', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+  // Store the one-time cleanup marker on groups so it is preserved by the
+  // existing group backup/restore flow without changing backup code.
+  await addColumnIfMissing(db, 'groups', 'old_meeting_data_cleared_at', 'TEXT');
+  await addColumnIfMissing(db, 'groups', 'old_meeting_data_clear_transactions', 'INTEGER NOT NULL DEFAULT 0');
+  await addColumnIfMissing(db, 'groups', 'old_meeting_data_clear_loans', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'is_deleted', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_at', 'TEXT');
   await addColumnIfMissing(db, 'historical_transaction_imports', 'edited_by_member_id', 'INTEGER');
+  await db.runAsync(
+    `UPDATE financial_transactions SET transaction_type = 'fine_payment'
+     WHERE account_type = 'fines' AND transaction_type = 'fine'
+       AND id IN (SELECT transaction_id FROM historical_extra_entries
+                  WHERE entry_type = 'fine' AND transaction_id IS NOT NULL)`,
+  );
+
+  await migrateHistoricalLoanRepaymentSplits(db);
 
   await ensureFinancialAccountsForAllGroups(db);
 
@@ -2097,32 +2803,19 @@ status TEXT NOT NULL DEFAULT 'active',
   await refreshGroupDormancy(db);
 
   await addColumnIfMissing(db, 'groups', 'firebase_registration_id', 'TEXT'); // legacy column; no longer used for registration
-  await addColumnIfMissing(db, 'groups', 'cloud_registration_id', 'TEXT');
+  await addColumnIfMissing(db, 'groups', 'cloudflare_group_id', 'TEXT');
+  await addColumnIfMissing(db, 'groups', 'back4app_registration_id', 'TEXT');
   await addColumnIfMissing(db, 'groups', 'onboarding_mode', "TEXT NOT NULL DEFAULT 'new'");
   await addColumnIfMissing(db, 'groups', 'onboarding_locked', 'INTEGER NOT NULL DEFAULT 0');
   await addColumnIfMissing(db, 'groups', 'onboarding_locked_at', 'TEXT');
 
-  // Preserve the lock for groups whose first digital meeting was already closed.
+  // No meeting-based lock exists any more: re-open any group locked by the old rule.
   await db.runAsync(
-    `UPDATE groups
-     SET onboarding_locked = 1,
-         onboarding_locked_at = COALESCE(onboarding_locked_at, (
-           SELECT gm.closed_at
-           FROM group_meetings gm
-           WHERE gm.group_id = groups.id
-             AND gm.meeting_number = 1
-             AND gm.status = 'closed'
-           LIMIT 1
-         ))
-     WHERE EXISTS (
-       SELECT 1
-       FROM group_meetings gm
-       WHERE gm.group_id = groups.id
-         AND gm.meeting_number = 1
-         AND gm.status = 'closed'
-     )`,
+    `UPDATE groups SET onboarding_locked = 0, onboarding_locked_at = NULL WHERE onboarding_locked = 1`,
   );
 
+  await addColumnIfMissing(db, 'meeting_postponements', 'frozen_loans_json', "TEXT NOT NULL DEFAULT '[]'");
+  await addColumnIfMissing(db, 'meeting_postponements', 'loans_unfrozen_at', 'TEXT');
   await addColumnIfMissing(db, 'meeting_closures', 'cash_at_hand', 'REAL');
   await addColumnIfMissing(db, 'meeting_closures', 'cash_expected', 'REAL');
   await addColumnIfMissing(db, 'meeting_closures', 'cash_balanced', 'INTEGER NOT NULL DEFAULT 0');
@@ -2202,23 +2895,30 @@ export type HistoricalFinancialTransactionRecord = {
   imported_at: string;
 };
 
-function validIsoDateOnly(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+function validIsoDateOnly(value: string | null | undefined): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T12:00:00.000Z`);
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
 /**
- * Import one historical entry from a physical passbook or loan book.
- * It becomes a real ledger transaction, so savings and loan-balance summaries
- * use it. The source reference is unique per group to prevent duplicate imports.
- * It intentionally does not enforce today's share limits or today's loan rules
- * on transactions that occurred before the group began using Ebadsave.
+ * LEGACY HISTORICAL IMPORTS ARE READ-ONLY.
+ *
+ * Keep historical_transaction_imports and its existing rows in place because
+ * member balances, summaries, passbooks and backups still depend on them.
+ * New historical ledger entries must go through the replacement review and
+ * approval workflow. Do not write to this legacy table from this API.
  */
 export async function recordHistoricalFinancialTransaction(
   groupId: number,
   input: HistoricalFinancialTransactionInput,
 ): Promise<number> {
+  void groupId;
+  void input;
+  throw new Error('The old historical import function is disabled. Use the new historical ledger review and approval process.');
+
+  // Retained below for source-history only; unreachable while legacy imports
+  // are disabled. Existing rows remain available to read-only calculations.
   const db = await getDatabase();
   const type = input.historical_type;
   const amount = Number(input.amount);
@@ -2371,48 +3071,929 @@ export type HistoricalFinancialSummary = {
   fines: number;
   insurance: number;
   externalLoans: number;
+  /** Previous Loan total, taken from the latest confirmed historical rows. */
+  loanBalances?: number;
 };
+
+export type HistoricalAmounts = {
+  savings: number; previousLoan: number; currentLoan: number;
+  paid: number; fines: number; insurance: number;
+};
+
+/**
+ * Old-book totals. The top-level amounts use the latest CONFIRMED row per
+ * member/category (status 'approved'); `posted` uses the latest non-rejected
+ * row, including entries not yet confirmed. Voided/deleted rows are never counted.
+ */
+export type HistoricalChecklistTotals = HistoricalAmounts & {
+  members: number;
+  records: number;          // every counted row (confirmed + posted)
+  confirmedRecords: number;
+  postedRecords: number;    // typed in, NOT yet confirmed
+  allConfirmed: boolean;    // there are records and none is waiting for confirmation
+  // PENDING only when records exist but NONE is confirmed yet.
+  historicalPending: boolean;
+  posted: HistoricalAmounts;
+  // Same numbers everywhere: external loans, Fund Balance and its parts.
+  totalPaid: number;        // = previousLoan - currentLoan
+  externalLoans: number;
+  cashInBox: number | null; // null until the box has been counted (Loan Fund PENDING)
+  loanFundPending: boolean;
+  fundBalance: number | null;
+  fund: FundBreakdown;
+  // Entries that sit in the books but NOT in Check All Records. They are never counted.
+  orphanEntries: number;
+};
+
+type TotalsScope = 'confirmed' | 'posted';
+
+/**
+ * For each member and historical category, count only that member's latest
+ * row in the selected scope. Confirmed totals use approved rows only; posted
+ * totals also include the latest row still awaiting confirmation. Rejected
+ * rows are void and can never win the latest-row selection.
+ */
+async function sumLatestHistoricalDrafts(
+  db: SQLite.SQLiteDatabase, groupId: number, scope: TotalsScope,
+): Promise<HistoricalAmounts> {
+  const inScope = scope === 'confirmed' ? "d.status = 'approved'" : "d.status <> 'rejected'";
+  const newerInScope = scope === 'confirmed' ? "newer.status = 'approved'" : "newer.status <> 'rejected'";
+  const rows = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT d.category AS category, COALESCE(SUM(d.amount), 0) AS total
+     FROM historical_migration_drafts d
+     JOIN members m
+       ON m.id = d.member_id AND m.group_id = ?
+     WHERE d.group_id = ? AND d.member_id IS NOT NULL
+       AND d.category IN ('savings','previous_loan_balance','loan_issued','fine','insurance')
+       AND ${inScope}
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_drafts newer
+         WHERE newer.group_id = d.group_id
+           AND newer.member_id = d.member_id
+           AND newer.category = d.category
+           AND ${newerInScope}
+           AND (newer.import_id > d.import_id
+             OR (newer.import_id = d.import_id AND newer.id > d.id))
+       )
+     GROUP BY d.category`,
+    groupId, groupId,
+  );
+  const by: Record<string, number> = {};
+  for (const r of rows) by[r.category] = Number(r.total) || 0;
+  const previousLoan = by.previous_loan_balance ?? 0;
+  const currentLoan = by.loan_issued ?? 0;
+  return {
+    savings: by.savings ?? 0,
+    previousLoan,
+    currentLoan,
+    paid: Math.max(0, previousLoan - currentLoan),
+    fines: by.fine ?? 0,
+    insurance: by.insurance ?? 0,
+  };
+}
+
+export async function getHistoricalChecklistTotals(groupId: number): Promise<HistoricalChecklistTotals> {
+  const db = await getDatabase();
+  const confirmed = await sumLatestHistoricalDrafts(db, groupId, 'confirmed');
+  const posted = await sumLatestHistoricalDrafts(db, groupId, 'posted');
+  const memberRow = await db.getFirstAsync<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM members WHERE group_id = ? AND status = 'active'`, groupId,
+  );
+  const counts = await db.getFirstAsync<{ confirmed: number; waiting: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) AS confirmed,
+            COALESCE(SUM(CASE WHEN status NOT IN ('approved','rejected') THEN 1 ELSE 0 END), 0) AS waiting
+     FROM historical_migration_drafts WHERE group_id = ?`, groupId,
+  );
+  const confirmedRecords = Number(counts?.confirmed) || 0;
+  const postedRecords = Number(counts?.waiting) || 0;
+  const records = confirmedRecords + postedRecords;
+  const fund = await getFundBreakdown(groupId, confirmed);
+  const orphans = await db.getFirstAsync<{ legacy: number; extras: number; snapshots: number }>(
+    `SELECT
+       (SELECT COUNT(*) FROM historical_transaction_imports h
+         WHERE h.group_id = ?1 AND COALESCE(h.is_deleted, 0) = 0) AS legacy,
+       (SELECT COUNT(*) FROM historical_extra_entries e
+         WHERE e.group_id = ?1 AND e.is_deleted = 0 AND e.entry_type IN ('fine', 'insurance')
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a
+                           WHERE a.group_id = e.group_id AND a.posted_transaction_id = e.transaction_id)) AS extras,
+       (SELECT COUNT(*) FROM historical_member_loan_balances b
+         WHERE b.group_id = ?1 AND b.is_deleted = 0
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a
+                           WHERE a.group_id = b.group_id AND a.posted_loan_balance_id = b.id)) AS snapshots`,
+    groupId,
+  );
+  return {
+    ...confirmed,
+    members: Number(memberRow?.c) || 0,
+    records, confirmedRecords, postedRecords,
+    allConfirmed: records > 0 && postedRecords === 0,
+    historicalPending: records > 0 && confirmedRecords === 0,
+    posted,
+    totalPaid: confirmed.paid,
+    externalLoans: fund.externalLoan,
+    cashInBox: fund.cashInBox,
+    loanFundPending: fund.loanFundPending,
+    fundBalance: fund.fundBalance,
+    fund,
+    orphanEntries: (Number(orphans?.legacy) || 0) + (Number(orphans?.extras) || 0) + (Number(orphans?.snapshots) || 0),
+  };
+}
+
+/** Name used in the project brief. Same function, same numbers, everywhere. */
+export const getHistoricalGroupTotals = getHistoricalChecklistTotals;
+
+/* ============================================================
+   MANUAL FUND ENTRIES (other incomes / box count / expenditure)
+   ============================================================ */
+
+export type ManualFundCategory = 'other_income' | 'cash_in_box_count' | 'used_box' | 'expenditure';
+
+export type ManualFundEntry = {
+  id: number; group_id: number; title: string; amount: number;
+  category: ManualFundCategory; note: string; created_at: string;
+  created_by_member_id: number | null; meeting_id: number | null; is_deleted: number;
+};
+
+export async function addManualFundEntry(input: {
+  group_id: number; title: string; amount: number; category: ManualFundCategory;
+  note?: string; created_by_member_id?: number | null; meeting_id?: number | null;
+}): Promise<number> {
+  const amount = Number(input.amount);
+  const title = String(input.title ?? '').trim();
+  if (!title) throw new Error('Enter a title for this entry.');
+  if (!Number.isFinite(amount) || amount < 0) throw new Error('Enter a valid amount.');
+  const db = await getDatabase();
+  const res = await db.runAsync(
+    `INSERT INTO manual_fund_entries (group_id, title, amount, category, note, created_at, created_by_member_id, meeting_id, is_deleted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+    input.group_id, title, amount, input.category, String(input.note ?? '').trim(), now(),
+    input.created_by_member_id ?? null, input.meeting_id ?? null,
+  );
+  return Number(res.lastInsertRowId);
+}
+
+export async function getManualFundEntries(groupId: number): Promise<ManualFundEntry[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<ManualFundEntry>(
+    `SELECT * FROM manual_fund_entries WHERE group_id = ? AND is_deleted = 0 ORDER BY id DESC`, groupId,
+  );
+}
+
+export async function deleteManualFundEntry(groupId: number, id: number): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(`UPDATE manual_fund_entries SET is_deleted = 1 WHERE id = ? AND group_id = ?`, id, groupId);
+}
+
+export type FundBreakdown = {
+  loanFundPending: boolean;       // true until a box cash count has been entered
+  cashInBox: number | null;       // latest cash_in_box_count (a new count REPLACES the old one)
+  income: number;                 // manual other income + confirmed old-book "other money received"
+  externalLoan: number;           // external loans received (old book / entered)
+  expenditure: number;            // manual expenditure + confirmed old-book "money spent"
+  usedBox: number;                // shown for information, NOT part of the formula
+  loanFund: number | null;        // eligible lending pool after Setup Rules and expenditure.
+  currentLoan: number;
+  finesFund: number;
+  insuranceFund: number;          // kept SEPARATE: it is not part of Fund Balance
+  fundBalance: number | null;     // null while pending
+};
+
+/**
+ * Fund Balance = Cash in Box + Current Loan + External Loan + Income + Fines - Expenditure
+ * Insurance stays separate (shown on its own, never added in).
+ * It is PENDING until the cash in the box has been counted.
+ */
+export async function getFundBreakdown(
+  groupId: number,
+  hist: HistoricalAmounts,
+): Promise<FundBreakdown> {
+  const db = await getDatabase();
+  const manual = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT category, COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category IN ('other_income','expenditure','used_box')
+     GROUP BY category`, groupId,
+  );
+  // Old-book "Other money received" / "Money spent" that have been CONFIRMED.
+  const recorded = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT category, COALESCE(SUM(amount), 0) AS total
+     FROM historical_migration_drafts
+     WHERE group_id = ? AND status = 'approved' AND category IN ('group_income','group_expense')
+     GROUP BY category`, groupId,
+  );
+  const external = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM historical_extra_entries
+     WHERE group_id = ? AND entry_type = 'external_loan' AND is_deleted = 0`, groupId,
+  );
+  const by: Record<string, number> = {};
+  for (const r of manual) by[r.category] = Number(r.total) || 0;
+  for (const r of recorded) by[r.category] = Number(r.total) || 0;
+  const income = (by.other_income ?? 0) + (by.group_income ?? 0);
+  const expenditure = (by.expenditure ?? 0) + (by.group_expense ?? 0);
+  const externalLoan = Number(external?.total) || 0;
+  const usedBox = by.used_box ?? 0;
+  const totalFund = await getTotalFund(groupId);
+  const cashInBox = totalFund.cashInBox;
+  const pending = !totalFund.hasPreviousBoxCount;
+  return {
+    loanFundPending: pending, cashInBox, income, externalLoan, expenditure, usedBox,
+    loanFund: totalFund.loanFund, currentLoan: totalFund.loansOut, finesFund: hist.fines,
+    insuranceFund: hist.insurance, fundBalance: totalFund.totalFund,
+  };
+}
+
+/* ============================================================
+   HISTORICAL CORRECTIONS (Chairperson PIN, 2-minute trust)
+   A wrong entry can be corrected at ANY time, even after it was confirmed.
+   The corrected row is updated in place (or voided and replaced), the posted
+   ledger is adjusted to match, and one audit row is written. Voided rows have
+   status 'rejected' and are never counted in any total.
+   ============================================================ */
+
+export type CorrectionReasonCode = 'typing_error' | 'wrong_member' | 'wrong_amount' | 'double_entry' | 'other';
+
+export const CORRECTION_REASONS: Array<{ code: CorrectionReasonCode; label: string }> = [
+  { code: 'typing_error', label: 'Typing error' },
+  { code: 'wrong_member', label: 'Wrong member' },
+  { code: 'wrong_amount', label: 'Wrong amount' },
+  { code: 'double_entry', label: 'Double entry' },
+  { code: 'other', label: 'Other' },
+];
+
+const CORRECTION_TRUST_MS = 2 * 60 * 1000;
+
+export type HistoricalCorrectionLogRow = {
+  id: number; group_id: number; member_id: number; member_number: string;
+  draft_id: number | null; action: 'edit' | 'delete' | 'add'; field_changed: string;
+  old_value: string; new_value: string; difference: number; correction_reason: string;
+  chairperson_id: number; corrected_at: string;
+};
+
+export type HistoricalUnlockResult =
+  | { success: true; trusted_until: string }
+  | Extract<HistoricalChairpersonPinResult, { success: false }>;
+
+/** Starts (or restarts) the 2-minute window for the Chairperson who just proved the PIN. */
+export async function grantHistoricalCorrectionTrust(groupId: number, chairpersonMemberId: number): Promise<string> {
+  const db = await getDatabase();
+  const until = new Date(Date.now() + CORRECTION_TRUST_MS).toISOString();
+  await db.runAsync(
+    `INSERT INTO historical_correction_trust (group_id, chairperson_member_id, trusted_until)
+     VALUES (?, ?, ?)
+     ON CONFLICT(group_id) DO UPDATE SET
+       chairperson_member_id = excluded.chairperson_member_id,
+       trusted_until = excluded.trusted_until`,
+    groupId, chairpersonMemberId, until,
+  );
+  return until;
+}
+
+/** Reuses the existing Chairperson PIN check. A wrong PIN changes nothing. */
+export async function unlockHistoricalCorrections(
+  groupId: number, chairpersonMemberId: number, pin: string,
+): Promise<HistoricalUnlockResult> {
+  const auth = await verifyHistoricalChairpersonPin(groupId, chairpersonMemberId, pin);
+  if (auth.success === false) return auth;
+  const trusted_until = await grantHistoricalCorrectionTrust(groupId, chairpersonMemberId);
+  return { success: true, trusted_until };
+}
+
+export async function getHistoricalCorrectionTrust(
+  groupId: number,
+): Promise<{ chairperson_member_id: number; trusted_until: string } | null> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ chairperson_member_id: number; trusted_until: string }>(
+    'SELECT chairperson_member_id, trusted_until FROM historical_correction_trust WHERE group_id = ? LIMIT 1', groupId,
+  );
+  if (!row || new Date(row.trusted_until).getTime() <= Date.now()) return null;
+  return { chairperson_member_id: Number(row.chairperson_member_id), trusted_until: row.trusted_until };
+}
+
+async function requireCorrectionTrust(groupId: number): Promise<number> {
+  const trust = await getHistoricalCorrectionTrust(groupId);
+  if (!trust) throw new Error('Correction Requires Chairperson Approval. Enter the Chairperson PIN first.');
+  return trust.chairperson_member_id;
+}
+
+function buildCorrectionReason(code: CorrectionReasonCode, text: string): string {
+  const entry = CORRECTION_REASONS.find((r) => r.code === code);
+  if (!entry) throw new Error('Select the reason for the correction.');
+  const detail = String(text ?? '').trim();
+  if (!detail) throw new Error('Please explain the correction.');
+  return `${entry.label}: ${detail}`;
+}
+
+type CorrectionDraftRow = HistoricalMigrationDraft & { member_id: number };
+type CorrectionApprovalRow = {
+  id: number; posting_kind: string;
+  posted_transaction_id: number | null; posted_loan_balance_id: number | null;
+};
+
+async function writeCorrectionLog(db: SQLite.SQLiteDatabase, row: {
+  group_id: number; member_id: number; member_number: string; draft_id: number | null;
+  action: 'edit' | 'delete' | 'add'; field_changed: string; old_value: string; new_value: string;
+  difference: number; reason: string; chairperson_id: number; at: string;
+}): Promise<void> {
+  await db.runAsync(
+    `INSERT INTO historical_corrections_log
+       (group_id, member_id, member_number, draft_id, action, field_changed, old_value, new_value,
+        difference, correction_reason, chairperson_id, corrected_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.group_id, row.member_id, row.member_number, row.draft_id, row.action, row.field_changed,
+    row.old_value, row.new_value, row.difference, row.reason, row.chairperson_id, row.at,
+  );
+}
+
+const CATEGORY_LABEL: Record<string, string> = {
+  savings: 'Savings', previous_loan_balance: 'Previous Loan', loan_issued: 'Current Loan',
+  fine: 'Fines', insurance: 'Insurance',
+};
+
+/**
+ * Historical migration postings are retained for audit. When a newer row for
+ * the same member/category is approved, only that latest approved row remains
+ * active in calculated financial balances; ordinary live transactions remain
+ * additive and untouched.
+ */
+const HISTORICAL_SUPERSEDED_TRANSACTION_FILTER = `NOT EXISTS (
+  SELECT 1
+  FROM historical_migration_approvals hma
+  JOIN historical_migration_drafts hmd
+    ON hmd.id = hma.draft_id AND hmd.group_id = hma.group_id
+  WHERE hma.group_id = ft.group_id
+    AND hma.posted_transaction_id = ft.id
+    AND hmd.member_id IS NOT NULL
+    AND hmd.category IN ('savings','loan_issued','fine','insurance')
+    AND EXISTS (
+      SELECT 1 FROM historical_migration_drafts newer
+      WHERE newer.group_id = hmd.group_id
+        AND newer.member_id = hmd.member_id
+        AND newer.category = hmd.category
+        AND newer.status = 'approved'
+        AND (newer.import_id > hmd.import_id
+          OR (newer.import_id = hmd.import_id AND newer.id > hmd.id))
+    )
+)`;
+
+async function getApprovalForDraft(db: SQLite.SQLiteDatabase, draftId: number): Promise<CorrectionApprovalRow | null> {
+  return db.getFirstAsync<CorrectionApprovalRow>(
+    `SELECT id, posting_kind, posted_transaction_id, posted_loan_balance_id
+     FROM historical_migration_approvals WHERE draft_id = ? LIMIT 1`, draftId,
+  );
+}
+
+/** Changes the amount of ONE draft and, if it was confirmed, the ledger posting made from it. */
+async function applyDraftAmountChange(
+  db: SQLite.SQLiteDatabase, groupId: number, draft: CorrectionDraftRow,
+  approval: CorrectionApprovalRow | null, newAmount: number, chairId: number, reason: string, at: string,
+): Promise<void> {
+  const oldAmount = Number(draft.amount);
+  if (approval) {
+    if (approval.posting_kind === 'opening_savings_balance') {
+      await db.runAsync(
+        'UPDATE member_opening_balances SET opening_savings = ? WHERE group_id = ? AND member_id = ?',
+        newAmount, groupId, draft.member_id,
+      );
+    } else if (approval.posting_kind === 'loan_balance_snapshot' && approval.posted_loan_balance_id) {
+      await db.runAsync(
+        `UPDATE historical_member_loan_balances
+         SET balance = ?, loan_issued_plus_interest = ?, edited_at = ?, edited_by_member_id = ?
+         WHERE id = ?`,
+        newAmount, newAmount, at, chairId, approval.posted_loan_balance_id,
+      );
+    } else if (approval.posting_kind === 'financial_transaction' && approval.posted_transaction_id) {
+      const isIssue = draft.category === 'loan_issued';
+      const oldSigned = isIssue ? -oldAmount : oldAmount;
+      const newSigned = isIssue ? -newAmount : newAmount;
+      const tx = await db.getFirstAsync<{ account_type: string }>(
+        'SELECT account_type FROM financial_transactions WHERE id = ?', approval.posted_transaction_id,
+      );
+      await db.runAsync('UPDATE financial_transactions SET amount = ? WHERE id = ?', newSigned, approval.posted_transaction_id);
+      if (tx) {
+        await db.runAsync(
+          'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+          newSigned - oldSigned, at, groupId, tx.account_type,
+        );
+      }
+      const pb = await db.getFirstAsync<{ id: number; amount: number }>(
+        'SELECT id, amount FROM member_passbook_records WHERE transaction_id = ? LIMIT 1', approval.posted_transaction_id,
+      );
+      if (pb) {
+        const pbNew = isIssue ? newAmount : newSigned;
+        await db.runAsync('UPDATE member_passbook_records SET amount = ? WHERE id = ?', pbNew, pb.id);
+        await db.runAsync(
+          'UPDATE member_passbook_records SET balance_after = balance_after + ? WHERE member_id = ? AND id >= ?',
+          pbNew - Number(pb.amount), draft.member_id, pb.id,
+        );
+      }
+      await db.runAsync('UPDATE historical_extra_entries SET amount = ? WHERE transaction_id = ?', newAmount, approval.posted_transaction_id);
+    }
+  }
+  await db.runAsync(
+    `UPDATE historical_migration_drafts
+     SET amount = ?,
+         loan_issued_plus_interest = CASE WHEN category = 'previous_loan_balance' THEN ? ELSE loan_issued_plus_interest END,
+         previous_value = ?, is_correction = 1, corrected_at = ?, corrected_by_chairperson_id = ?,
+         correction_reason = ?, updated_at = ?
+     WHERE id = ? AND group_id = ?`,
+    newAmount, newAmount, oldAmount, at, chairId, reason, at, draft.id, groupId,
+  );
+}
+
+/** Removes ONE draft from every total: ledger posting reversed, row voided (status 'rejected'). */
+async function voidDraft(
+  db: SQLite.SQLiteDatabase, groupId: number, draft: CorrectionDraftRow,
+  approval: CorrectionApprovalRow | null, chairId: number, reason: string, at: string,
+): Promise<void> {
+  const oldAmount = Number(draft.amount);
+  if (approval) {
+    if (approval.posting_kind === 'opening_savings_balance') {
+      await db.runAsync(
+        'UPDATE member_opening_balances SET opening_savings = 0 WHERE group_id = ? AND member_id = ?',
+        groupId, draft.member_id,
+      );
+    } else if (approval.posting_kind === 'loan_balance_snapshot' && approval.posted_loan_balance_id) {
+      await db.runAsync(
+        'UPDATE historical_member_loan_balances SET is_deleted = 1, edited_at = ?, edited_by_member_id = ? WHERE id = ?',
+        at, chairId, approval.posted_loan_balance_id,
+      );
+    } else if (approval.posting_kind === 'financial_transaction' && approval.posted_transaction_id) {
+      const isIssue = draft.category === 'loan_issued';
+      const oldSigned = isIssue ? -oldAmount : oldAmount;
+      const tx = await db.getFirstAsync<{ account_type: string }>(
+        'SELECT account_type FROM financial_transactions WHERE id = ?', approval.posted_transaction_id,
+      );
+      await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ?', approval.posted_transaction_id);
+      if (tx) {
+        await db.runAsync(
+          'UPDATE financial_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+          oldSigned, at, groupId, tx.account_type,
+        );
+      }
+      const pb = await db.getFirstAsync<{ id: number; amount: number }>(
+        'SELECT id, amount FROM member_passbook_records WHERE transaction_id = ? LIMIT 1', approval.posted_transaction_id,
+      );
+      if (pb) {
+        await db.runAsync(
+          'UPDATE member_passbook_records SET balance_after = balance_after - ? WHERE member_id = ? AND id > ?',
+          Number(pb.amount), draft.member_id, pb.id,
+        );
+        await db.runAsync('DELETE FROM member_passbook_records WHERE id = ?', pb.id);
+      }
+      await db.runAsync('UPDATE historical_extra_entries SET is_deleted = 1 WHERE transaction_id = ?', approval.posted_transaction_id);
+    }
+  }
+  await db.runAsync(
+    `UPDATE historical_migration_drafts
+     SET status = 'rejected', validation_error = '', previous_value = ?, voided_at = ?,
+         voided_by_chairperson_id = ?, correction_reason = ?, updated_at = ?
+     WHERE id = ? AND group_id = ?`,
+    oldAmount, at, chairId, reason, at, draft.id, groupId,
+  );
+}
+
+type CorrectableCategory = 'savings' | 'previous_loan_balance' | 'loan_issued' | 'fine' | 'insurance';
+
+/** Writes a NEW confirmed draft (is_correction = 1) and posts it to the ledger like a normal confirmation. */
+async function insertConfirmedCorrection(
+  db: SQLite.SQLiteDatabase, groupId: number,
+  member: { id: number; member_number: string; full_name: string },
+  input: {
+    category: CorrectableCategory; amount: number; import_id: number; transaction_date: string;
+    loan_issued_date?: string | null; loan_due_date?: string | null; loan_balance_date?: string | null;
+    replaces_draft_id?: number | null;
+  },
+  chairId: number, reason: string, at: string,
+): Promise<number> {
+  await ensureFinancialAccountsForGroup(db, groupId);
+  const amount = input.amount;
+  const isPrev = input.category === 'previous_loan_balance';
+  const ins = await db.runAsync(
+    `INSERT INTO historical_migration_drafts
+       (import_id, group_id, member_id, member_name, member_number, category, transaction_date, amount,
+        loan_issued_plus_interest, loan_issued_date, loan_due_date, loan_balance_date, is_opening_balance,
+        description, source_reference, status, created_at, updated_at,
+        is_correction, replaces_draft_id, corrected_at, corrected_by_chairperson_id, correction_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', 'approved', ?, ?, 1, ?, ?, ?, ?)`,
+    input.import_id, groupId, member.id, member.full_name, member.member_number, input.category,
+    input.transaction_date, amount, isPrev ? amount : null, isPrev ? (input.loan_issued_date ?? input.transaction_date) : null,
+    isPrev ? (input.loan_due_date ?? null) : null, isPrev ? (input.loan_balance_date ?? input.transaction_date) : null,
+    `Correction by Chairperson - ${reason}`, at, at,
+    input.replaces_draft_id ?? null, at, chairId, reason,
+  );
+  const draftId = Number(ins.lastInsertRowId);
+  const sourceReference = `HIST-CORR-${groupId}-${input.import_id}-D${draftId}`;
+  const description = `Corrected historical ${input.category.replace(/_/g, ' ')}`;
+  const ledgerReason = `${description} - ${sourceReference}`;
+  const ledgerDate = `${input.transaction_date}T12:00:00.000Z`;
+  let postingKind = 'financial_transaction';
+  let transactionId: number | null = null;
+  let loanBalanceId: number | null = null;
+
+  if (isPrev) {
+    postingKind = 'loan_balance_snapshot';
+    const snapDate = input.loan_balance_date ?? input.transaction_date;
+    const snap = await db.runAsync(
+      `INSERT INTO historical_member_loan_balances
+         (group_id, member_id, balance, loan_issued_plus_interest, loan_issued_date, loan_due_date,
+          book_entry_date, transaction_date, source_reference, source_notes, is_deleted, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      groupId, member.id, amount, amount, input.loan_issued_date ?? input.transaction_date,
+      input.loan_due_date ?? null, input.transaction_date, snapDate, sourceReference.slice(0, 120), ledgerReason, at,
+    );
+    loanBalanceId = Number(snap.lastInsertRowId);
+  } else {
+    let accountType: FinancialAccountType;
+    let transactionType: string;
+    let signed = amount;
+    switch (input.category) {
+      case 'savings': accountType = 'savings'; transactionType = 'savings_contribution'; break;
+      case 'loan_issued': accountType = 'loan_fund'; transactionType = 'loan_issued'; signed = -amount; break;
+      case 'insurance': accountType = 'insurance_fund'; transactionType = 'insurance_contribution'; break;
+      default: accountType = 'fines'; transactionType = 'fine_payment'; break;
+    }
+    const tx = await db.runAsync(
+      `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
+      groupId, accountType, signed, ledgerReason, member.id, transactionType, ledgerDate,
+    );
+    transactionId = Number(tx.lastInsertRowId);
+    await db.runAsync(
+      'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+      signed, at, groupId, accountType,
+    );
+    if (input.category === 'fine' || input.category === 'insurance') {
+      await db.runAsync(
+        `INSERT INTO historical_extra_entries
+           (group_id, member_id, transaction_id, entry_type, amount, transaction_date, fine_reason, lender_name, interest_amount, due_date, source_reference, source_notes, is_deleted, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?, ?, 0, ?)`,
+        groupId, member.id, transactionId, input.category, amount, input.transaction_date,
+        input.category === 'fine' ? 'other' : '', sourceReference, ledgerReason, at,
+      );
+    }
+    const passbookAmount = input.category === 'loan_issued' ? amount : signed;
+    const passbookType = input.category === 'fine' ? 'fine' : transactionType;
+    await addPassbookEntry(db, groupId, member.id, null, transactionId, passbookType, passbookAmount, ledgerReason, ledgerDate);
+  }
+
+  await db.runAsync(
+    `INSERT INTO historical_migration_approvals
+       (group_id, import_id, draft_id, approved_by_member_id, verified_member_id, confirmed_member_number,
+        posting_kind, posted_transaction_id, posted_loan_balance_id, source_reference, approved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    groupId, input.import_id, draftId, chairId, member.id, member.member_number.toUpperCase(),
+    postingKind, transactionId, loanBalanceId, sourceReference, at,
+  );
+  return draftId;
+}
+
+async function loadCorrectionMember(db: SQLite.SQLiteDatabase, groupId: number, memberId: number) {
+  const member = await db.getFirstAsync<{ id: number; member_number: string; full_name: string }>(
+    `SELECT id, member_number, full_name FROM members WHERE id = ? AND group_id = ? LIMIT 1`, memberId, groupId,
+  );
+  if (!member) throw new Error('The member does not belong to this group.');
+  return member;
+}
+
+function todayIsoDate(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export type MemberCorrectionInput = {
+  group_id: number;
+  member_id: number;
+  // Only fields that are present are compared with the current value.
+  savings?: number;
+  previous_loan?: number;
+  current_loan?: number;
+  fines?: number;
+  insurance?: number;
+  loan_due_date?: string; // yyyy-mm-dd
+  reason_code: CorrectionReasonCode;
+  reason_text: string;
+};
+
+export type MemberCorrectionResult = {
+  changes: Array<{ field: string; old_value: number | string; new_value: number | string; difference: number }>;
+};
+
+/**
+ * EDIT: corrects the member's CURRENT entries in place. This correction
+ * workflow intentionally targets the latest import; ordinary new imports remain additive.
+ * The old figure is stored in previous_value and the audit log.
+ */
+export async function correctMemberHistoricalRecords(input: MemberCorrectionInput): Promise<MemberCorrectionResult> {
+  const groupId = input.group_id;
+  await assertHistoricalMigrationOpen(groupId);
+  const chairId = await requireCorrectionTrust(groupId);
+  const reason = buildCorrectionReason(input.reason_code, input.reason_text);
+  const db = await getDatabase();
+  const member = await loadCorrectionMember(db, groupId, input.member_id);
+
+  const wanted: Array<{ category: CorrectableCategory; label: string; value: number | undefined }> = [
+    { category: 'savings', label: 'Savings', value: input.savings },
+    { category: 'previous_loan_balance', label: 'Previous Loan', value: input.previous_loan },
+    { category: 'loan_issued', label: 'Current Loan', value: input.current_loan },
+    { category: 'fine', label: 'Fines', value: input.fines },
+    { category: 'insurance', label: 'Insurance', value: input.insurance },
+  ];
+  for (const w of wanted) {
+    if (w.value !== undefined && (!Number.isFinite(w.value) || w.value < 0)) {
+      throw new Error(`Enter a valid amount for ${w.label}.`);
+    }
+  }
+  if (input.loan_due_date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.loan_due_date)) {
+    throw new Error('Enter the due date as a valid date.');
+  }
+
+  const result: MemberCorrectionResult = { changes: [] };
+  const at = now();
+
+  await db.withTransactionAsync(async () => {
+    for (const w of wanted) {
+      if (w.value === undefined) continue;
+      // Current entry = the rows of the member's latest import for this category (voided rows excluded).
+      const rows = await db.getAllAsync<CorrectionDraftRow>(
+        `SELECT * FROM historical_migration_drafts
+         WHERE group_id = ? AND member_id = ? AND category = ? AND status <> 'rejected'
+           AND import_id = (SELECT MAX(import_id) FROM historical_migration_drafts
+                            WHERE group_id = ? AND member_id = ? AND category = ? AND status <> 'rejected')
+         ORDER BY id ASC`,
+        groupId, member.id, w.category, groupId, member.id, w.category,
+      );
+      if (rows.length > 1) {
+        throw new Error(`${member.full_name} has ${rows.length} ${w.label} entries. Use DELETE WRONG ENTRY to remove the wrong one first.`);
+      }
+      const current = rows[0] ?? null;
+      const oldAmount = current ? Number(current.amount) : 0;
+      if (current && oldAmount === w.value) continue;
+      if (!current && w.value === 0) continue;
+
+      if (current) {
+        const approval = await getApprovalForDraft(db, current.id);
+        await applyDraftAmountChange(db, groupId, current, approval, w.value, chairId, reason, at);
+        await writeCorrectionLog(db, {
+          group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: current.id,
+          action: 'edit', field_changed: w.label, old_value: String(oldAmount), new_value: String(w.value),
+          difference: w.value - oldAmount, reason, chairperson_id: chairId, at,
+        });
+      } else {
+        const imp = await db.getFirstAsync<{ id: number }>(
+          'SELECT id FROM historical_migration_imports WHERE group_id = ? ORDER BY id DESC LIMIT 1', groupId,
+        );
+        if (!imp) throw new Error('No historical book exists for this group.');
+        const newId = await insertConfirmedCorrection(db, groupId, member, {
+          category: w.category, amount: w.value, import_id: Number(imp.id), transaction_date: todayIsoDate(),
+        }, chairId, reason, at);
+        await writeCorrectionLog(db, {
+          group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: newId,
+          action: 'add', field_changed: w.label, old_value: '0', new_value: String(w.value),
+          difference: w.value, reason, chairperson_id: chairId, at,
+        });
+      }
+      result.changes.push({ field: w.label, old_value: oldAmount, new_value: w.value, difference: w.value - oldAmount });
+    }
+
+    if (input.loan_due_date !== undefined) {
+      const prev = await db.getFirstAsync<CorrectionDraftRow>(
+        `SELECT * FROM historical_migration_drafts
+         WHERE group_id = ? AND member_id = ? AND category = 'previous_loan_balance' AND status <> 'rejected'
+         ORDER BY import_id DESC, id DESC LIMIT 1`, groupId, member.id,
+      );
+      if (prev && String(prev.loan_due_date ?? '').slice(0, 10) !== input.loan_due_date) {
+        const oldDue = String(prev.loan_due_date ?? '').slice(0, 10);
+        await db.runAsync(
+          `UPDATE historical_migration_drafts SET loan_due_date = ?, is_correction = 1, corrected_at = ?,
+             corrected_by_chairperson_id = ?, correction_reason = ?, updated_at = ? WHERE id = ? AND group_id = ?`,
+          input.loan_due_date, at, chairId, reason, at, prev.id, groupId,
+        );
+        const approval = await getApprovalForDraft(db, prev.id);
+        if (approval?.posted_loan_balance_id) {
+          await db.runAsync(
+            'UPDATE historical_member_loan_balances SET loan_due_date = ?, edited_at = ?, edited_by_member_id = ? WHERE id = ?',
+            input.loan_due_date, at, chairId, approval.posted_loan_balance_id,
+          );
+        }
+        await writeCorrectionLog(db, {
+          group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: prev.id,
+          action: 'edit', field_changed: 'Loan Due Date', old_value: oldDue, new_value: input.loan_due_date,
+          difference: 0, reason, chairperson_id: chairId, at,
+        });
+        result.changes.push({ field: 'Loan Due Date', old_value: oldDue, new_value: input.loan_due_date, difference: 0 });
+      }
+    }
+    if (result.changes.length === 0) throw new Error('Nothing was changed. Enter a different value to correct.');
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', at, groupId);
+  });
+  return result;
+}
+
+export type DeletedHistoricalEntry = {
+  member_id: number; category: string; import_id: number; amount: number;
+  transaction_date: string; loan_due_date: string | null;
+};
+
+/** DELETE WRONG ENTRY: voids one entry completely. It is no longer counted anywhere. */
+export async function deleteWrongHistoricalEntry(input: {
+  group_id: number; draft_id: number; reason_code: CorrectionReasonCode; reason_text: string;
+}): Promise<DeletedHistoricalEntry> {
+  const groupId = input.group_id;
+  await assertHistoricalMigrationOpen(groupId);
+  const chairId = await requireCorrectionTrust(groupId);
+  const reason = buildCorrectionReason(input.reason_code, input.reason_text);
+  const db = await getDatabase();
+  const draft = await db.getFirstAsync<CorrectionDraftRow>(
+    `SELECT * FROM historical_migration_drafts WHERE id = ? AND group_id = ? LIMIT 1`, input.draft_id, groupId,
+  );
+  if (!draft || draft.member_id == null) throw new Error('That entry could not be found.');
+  if (draft.status === 'rejected') throw new Error('That entry was already removed.');
+  const member = await loadCorrectionMember(db, groupId, Number(draft.member_id));
+  const at = now();
+  await db.withTransactionAsync(async () => {
+    const approval = await getApprovalForDraft(db, draft.id);
+    await voidDraft(db, groupId, draft, approval, chairId, reason, at);
+    await writeCorrectionLog(db, {
+      group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: draft.id,
+      action: 'delete', field_changed: CATEGORY_LABEL[draft.category] ?? draft.category,
+      old_value: String(draft.amount), new_value: '0', difference: -Number(draft.amount),
+      reason, chairperson_id: chairId, at,
+    });
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', at, groupId);
+  });
+  return {
+    member_id: member.id, category: draft.category, import_id: Number(draft.import_id),
+    amount: Number(draft.amount), transaction_date: draft.transaction_date, loan_due_date: draft.loan_due_date ?? null,
+  };
+}
+
+/** ENTER CORRECT ENTRY: saves the right value as a confirmed correction (only valid right after a delete). */
+export async function addCorrectedHistoricalEntry(input: {
+  group_id: number; member_id: number; category: CorrectableCategory; amount: number;
+  import_id?: number; transaction_date?: string; loan_due_date?: string | null;
+  reason_code: CorrectionReasonCode; reason_text: string; replaces_draft_id?: number | null;
+}): Promise<number> {
+  const groupId = input.group_id;
+  await assertHistoricalMigrationOpen(groupId);
+  const chairId = await requireCorrectionTrust(groupId);
+  const reason = buildCorrectionReason(input.reason_code, input.reason_text);
+  if (!Number.isFinite(input.amount) || input.amount < 0) throw new Error('Enter a valid amount.');
+  const db = await getDatabase();
+  const member = await loadCorrectionMember(db, groupId, input.member_id);
+  const date = input.transaction_date && /^\d{4}-\d{2}-\d{2}/.test(input.transaction_date)
+    ? input.transaction_date.slice(0, 10) : todayIsoDate();
+  if (date > todayIsoDate()) throw new Error('The date cannot be in the future.');
+  const existing = await db.getFirstAsync<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM historical_migration_drafts
+     WHERE group_id = ? AND member_id = ? AND category = ? AND status <> 'rejected'`,
+    groupId, member.id, input.category,
+  );
+  if (Number(existing?.c) > 0) {
+    throw new Error('This member already has a current entry here. Use EDIT to correct it, or delete the wrong entry first.');
+  }
+  let importId = input.import_id ?? 0;
+  if (!importId) {
+    const imp = await db.getFirstAsync<{ id: number }>(
+      'SELECT id FROM historical_migration_imports WHERE group_id = ? ORDER BY id DESC LIMIT 1', groupId,
+    );
+    importId = Number(imp?.id ?? 0);
+  }
+  if (!importId) throw new Error('No historical book exists for this group.');
+  const at = now();
+  let newId = 0;
+  await db.withTransactionAsync(async () => {
+    newId = await insertConfirmedCorrection(db, groupId, member, {
+      category: input.category, amount: input.amount, import_id: importId, transaction_date: date,
+      loan_due_date: input.loan_due_date ?? null, replaces_draft_id: input.replaces_draft_id ?? null,
+    }, chairId, reason, at);
+    await writeCorrectionLog(db, {
+      group_id: groupId, member_id: member.id, member_number: member.member_number, draft_id: newId,
+      action: 'add', field_changed: CATEGORY_LABEL[input.category] ?? input.category, old_value: '0',
+      new_value: String(input.amount), difference: input.amount, reason, chairperson_id: chairId, at,
+    });
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', at, groupId);
+  });
+  return newId;
+}
+
+/** Audit only. This list is never added into any total. */
+export async function getHistoricalCorrectionsLog(groupId: number, memberId?: number): Promise<HistoricalCorrectionLogRow[]> {
+  const db = await getDatabase();
+  if (memberId !== undefined) {
+    return db.getAllAsync<HistoricalCorrectionLogRow>(
+      'SELECT * FROM historical_corrections_log WHERE group_id = ? AND member_id = ? ORDER BY id DESC', groupId, memberId,
+    );
+  }
+  return db.getAllAsync<HistoricalCorrectionLogRow>(
+    'SELECT * FROM historical_corrections_log WHERE group_id = ? ORDER BY id DESC', groupId,
+  );
+}
 
 export async function getHistoricalFinancialSummary(
   groupId: number,
 ): Promise<HistoricalFinancialSummary> {
   const db = await getDatabase();
-  const row = await db.getFirstAsync<{
-    records: number;
-    savings: number;
-    loanDisbursements: number;
-    loanRepayments: number;
-    recordedHistoricalInterest: number;
-  }>(
-    `SELECT COUNT(*) AS records,
-       COALESCE(SUM(CASE WHEN historical_type = 'savings' THEN amount ELSE 0 END), 0) AS savings,
-       COALESCE(SUM(CASE WHEN historical_type = 'loan_disbursement' THEN amount ELSE 0 END), 0) AS loanDisbursements,
-       COALESCE(SUM(CASE WHEN historical_type = 'loan_repayment' THEN amount ELSE 0 END), 0) AS loanRepayments,
-       COALESCE(SUM(CASE WHEN historical_type = 'loan_disbursement' THEN historical_interest ELSE 0 END), 0) AS recordedHistoricalInterest
-     FROM historical_transaction_imports WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0`,
-    groupId,
-  );
-  const extras = await db.getFirstAsync<{ records: number; fines: number; insurance: number; externalLoans: number }>(
-    `SELECT COUNT(*) AS records,
-      COALESCE(SUM(CASE WHEN entry_type = 'fine' THEN amount ELSE 0 END), 0) AS fines,
-      COALESCE(SUM(CASE WHEN entry_type = 'insurance' THEN amount ELSE 0 END), 0) AS insurance,
-      COALESCE(SUM(CASE WHEN entry_type = 'external_loan' THEN amount ELSE 0 END), 0) AS externalLoans
+  const checklist = await getHistoricalChecklistTotals(groupId);
+  const extras = await db.getFirstAsync<{ externalLoans: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN entry_type = 'external_loan' THEN amount ELSE 0 END), 0) AS externalLoans
      FROM historical_extra_entries WHERE group_id = ? AND is_deleted = 0`, groupId,
   );
   return {
-    records: Number(row?.records ?? 0) + Number(extras?.records ?? 0),
-    savings: Number(row?.savings ?? 0),
-    loanDisbursements: Number(row?.loanDisbursements ?? 0),
-    loanRepayments: Number(row?.loanRepayments ?? 0),
-    recordedHistoricalInterest: Number(row?.recordedHistoricalInterest ?? 0),
-    fines: Number(extras?.fines ?? 0),
-    insurance: Number(extras?.insurance ?? 0),
+    records: checklist.records,
+    savings: checklist.posted.savings,
+    loanDisbursements: checklist.posted.currentLoan,
+    loanRepayments: 0,
+    recordedHistoricalInterest: 0,
+    fines: checklist.posted.fines,
+    insurance: checklist.posted.insurance,
     externalLoans: Number(extras?.externalLoans ?? 0),
+    loanBalances: checklist.posted.previousLoan,
   };
 }
 
+export type HistoricalOutsideChecklist = {
+  legacy: Array<{ id: number; transaction_id: number; member_id: number; member_name: string; historical_type: string; amount: number; transaction_date: string }>;
+  extras: Array<{ id: number; member_name: string; entry_type: string; amount: number; transaction_date: string }>;
+  snapshots: Array<{ id: number; member_name: string; balance: number; transaction_date: string }>;
+};
+
+/** Entries that are in the books but are NOT part of the checklist (manual or old-system entries). */
+export async function getHistoricalOutsideChecklist(groupId: number): Promise<HistoricalOutsideChecklist> {
+  const db = await getDatabase();
+  const legacy = await db.getAllAsync<HistoricalOutsideChecklist['legacy'][number]>(
+    `SELECT h.id, h.transaction_id, h.member_id, COALESCE(m.full_name, '') AS member_name,
+            h.historical_type, h.amount, h.transaction_date
+     FROM historical_transaction_imports h
+     LEFT JOIN members m ON m.id = h.member_id
+     WHERE h.group_id = ? AND COALESCE(h.is_deleted, 0) = 0
+     ORDER BY h.transaction_date, h.id`, groupId,
+  );
+  const extras = await db.getAllAsync<HistoricalOutsideChecklist['extras'][number]>(
+    `SELECT e.id, COALESCE(m.full_name, '') AS member_name, e.entry_type, e.amount, e.transaction_date
+     FROM historical_extra_entries e
+     LEFT JOIN members m ON m.id = e.member_id
+     WHERE e.group_id = ? AND e.is_deleted = 0 AND e.entry_type IN ('fine', 'insurance')
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         WHERE a.group_id = e.group_id AND a.posted_transaction_id = e.transaction_id)
+     ORDER BY e.transaction_date, e.id`, groupId,
+  );
+  const snapshots = await db.getAllAsync<HistoricalOutsideChecklist['snapshots'][number]>(
+    `SELECT h.id, COALESCE(m.full_name, '') AS member_name, h.balance, h.transaction_date
+     FROM historical_member_loan_balances h
+     LEFT JOIN members m ON m.id = h.member_id
+     WHERE h.group_id = ? AND h.is_deleted = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         WHERE a.group_id = h.group_id AND a.posted_loan_balance_id = h.id)
+     ORDER BY h.transaction_date, h.id`, groupId,
+  );
+  return { legacy, extras, snapshots };
+}
+
+/**
+ * Removes (marks deleted and reverses in the ledger, nothing is erased) every
+ * entry that is not in the checklist, so the books follow Check All Records.
+ * Safe to run again: already removed entries are skipped.
+ */
+export async function removeHistoricalEntriesOutsideChecklist(
+  groupId: number, chairpersonMemberId: number,
+): Promise<{ legacy: number; extras: number; snapshots: number }> {
+  await requireHistoricalChairperson(groupId, chairpersonMemberId);
+  const outside = await getHistoricalOutsideChecklist(groupId);
+  const db = await getDatabase();
+  let legacyCount = 0; let extraCount = 0; let snapshotCount = 0;
+
+  for (const row of outside.legacy) {
+    const timestamp = now();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        `UPDATE historical_transaction_imports SET is_deleted = 1, edited_at = ?, edited_by_member_id = ?
+         WHERE id = ? AND group_id = ? AND COALESCE(is_deleted, 0) = 0`,
+        timestamp, chairpersonMemberId, row.id, groupId,
+      );
+      await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ? AND group_id = ?', row.transaction_id, groupId);
+      await db.runAsync(
+        'UPDATE member_passbook_records SET amount = 0, description = ? WHERE transaction_id = ? AND group_id = ?',
+        `REMOVED on ${timestamp.slice(0, 10)}: not in Check All Records`, row.transaction_id, groupId,
+      );
+      await rebuildHistoricalPassbookBalance(db, groupId, Number(row.member_id));
+    });
+    legacyCount += 1;
+  }
+  for (const row of outside.extras) {
+    await softDeleteHistoricalEntry(groupId, 'extra', row.id, chairpersonMemberId);
+    extraCount += 1;
+  }
+  for (const row of outside.snapshots) {
+    await softDeleteHistoricalLoanBalanceEntry(groupId, row.id, chairpersonMemberId);
+    snapshotCount += 1;
+  }
+  return { legacy: legacyCount, extras: extraCount, snapshots: snapshotCount };
+}
+
 export async function canManageHistoricalEntries(groupId: number, memberId: number): Promise<boolean> {
-  try { await requireHistoricalGroupAdmin(groupId, memberId); return true; } catch { return false; }
+  try { await requireHistoricalChairperson(groupId, memberId); return true; } catch { return false; }
 }
 
 export type HistoricalExtraType = 'fine' | 'insurance' | 'external_loan';
@@ -2433,25 +4014,27 @@ export type HistoricalExtraRecord = {
   transaction_id: number | null; entry_type: HistoricalExtraType; amount: number; transaction_date: string;
   fine_reason: string; lender_name: string; interest_amount: number; due_date: string | null;
   source_reference: string; source_notes: string; is_deleted: number; created_at: string;
-  edited_at: string | null;
+  edited_at: string | null; back4app_object_id: string | null;
 };
 export type HistoricalEditInput = {
   amount: number; transaction_date: string; fine_reason?: string; lender_name?: string;
   interest_amount?: number; due_date?: string | null; source_notes?: string;
 };
 
-function validateHistoricalDate(value: string, field = 'Transaction date'): void {
+function validateHistoricalDate(value: string | null | undefined, field = 'Transaction date'): void {
   if (!validIsoDateOnly(value)) throw new Error(`${field} must be a real date in YYYY-MM-DD format.`);
 }
 
-async function requireHistoricalGroupAdmin(groupId: number, memberId: number): Promise<void> {
+async function requireHistoricalChairperson(groupId: number, memberId: number): Promise<void> {
   const db = await getDatabase();
-  const member = await db.getFirstAsync<{ group_id: number; status: string; is_super_user: number; assigned_roles: string | null }>(
-    'SELECT group_id, status, is_super_user, assigned_roles FROM members WHERE id = ? AND group_id = ? LIMIT 1', memberId, groupId,
+  const member = await db.getFirstAsync<{ group_id: number; status: string; assigned_roles: string | null; role: string | null }>(
+    'SELECT group_id, status, assigned_roles, role FROM members WHERE id = ? AND group_id = ? LIMIT 1', memberId, groupId,
   );
-  const roles = (member?.assigned_roles || '').split(',').map((role) => role.trim().toLowerCase());
-  if (!member || member.status !== 'active' || (!Number(member.is_super_user) && !roles.includes('admin') && !roles.includes('group admin') && !roles.includes('chairperson') && !roles.includes('chair'))) {
-    throw new Error('Only this group’s administrator or Chairperson can edit or delete imported entries.');
+  const roles = [member?.role || '', ...(member?.assigned_roles || '').split(',')]
+    .map((role) => role.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
+  const isChairperson = roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
+  if (!member || member.status !== 'active' || !isChairperson) {
+    throw new Error('Only the active Chairperson can edit or delete historical entries.');
   }
 }
 
@@ -2475,6 +4058,16 @@ export async function getHistoricalLoanBalanceEntries(
      FROM historical_member_loan_balances h
      JOIN members m ON m.id = h.member_id
      WHERE h.group_id = ? AND h.is_deleted = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a1
+         JOIN historical_migration_drafts d1 ON d1.id = a1.draft_id
+         JOIN historical_migration_approvals a2 ON a2.group_id = a1.group_id AND a2.posted_loan_balance_id IS NOT NULL
+         JOIN historical_migration_drafts d2 ON d2.id = a2.draft_id
+         WHERE a1.posted_loan_balance_id = h.id
+           AND d2.member_id = d1.member_id
+           AND d2.category = 'previous_loan_balance'
+           AND d2.import_id > d1.import_id
+       )
      ORDER BY h.transaction_date DESC, h.id DESC
      LIMIT ?`,
     groupId, safeLimit,
@@ -2521,7 +4114,7 @@ export async function recordHistoricalLoanBalance(
 export async function editHistoricalLoanBalanceEntry(
   groupId: number, entryId: number, input: HistoricalLoanBalanceInput, editorMemberId: number,
 ): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, editorMemberId);
+  await requireHistoricalChairperson(groupId, editorMemberId);
   const db = await getDatabase();
   const memberId = Number(input.member_id);
   const balance = Number(input.balance);
@@ -2556,15 +4149,15 @@ export async function editHistoricalLoanBalanceEntry(
 }
 
 export async function softDeleteHistoricalLoanBalanceEntry(
-  groupId: number, entryId: number, adminMemberId: number,
+  groupId: number, entryId: number, chairpersonMemberId: number,
 ): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, adminMemberId);
+  await requireHistoricalChairperson(groupId, chairpersonMemberId);
   const db = await getDatabase();
   const timestamp = now();
   const result = await db.runAsync(
     `UPDATE historical_member_loan_balances SET is_deleted = 1, edited_at = ?, edited_by_member_id = ?
      WHERE id = ? AND group_id = ? AND is_deleted = 0`,
-    timestamp, adminMemberId, entryId, groupId,
+    timestamp, chairpersonMemberId, entryId, groupId,
   );
   if (Number(result.changes) === 0) throw new Error('This loan balance entry is already deleted or does not exist.');
 }
@@ -2579,7 +4172,18 @@ export async function getHistoricalExtraEntries(groupId: number, limit = 100): P
   );
 }
 
-export async function recordHistoricalExtraEntry(groupId: number, input: HistoricalExtraInput): Promise<{ id: number }> {
+/**
+ * Historical records stay open through the FIRST meeting, so records the
+ * admin has confirmed can still be entered after meeting 1 is closed. They
+ * lock permanently once the SECOND meeting is closed. (Existing-group
+ * opening balances still lock at the first meeting, as before.)
+ */
+// Historical records are never locked by meeting closure.
+export async function isHistoricalSetupLocked(_groupId: number): Promise<boolean> {
+  return false;
+}
+
+export async function recordHistoricalExtraEntry(groupId: number, input: HistoricalExtraInput): Promise<{ id: number; cloudSynced: boolean }> {
   const db = await getDatabase();
   const amount = Number(input.amount); const date = normalizeText(input.transaction_date);
   if (!Number.isInteger(groupId) || groupId <= 0) throw new Error('Select a valid group.');
@@ -2602,7 +4206,7 @@ export async function recordHistoricalExtraEntry(groupId: number, input: Histori
   await db.withTransactionAsync(async () => {
     await ensureFinancialAccountsForGroup(db, groupId);
     const accountType: FinancialAccountType = input.entry_type === 'fine' ? 'fines' : input.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
-    const transactionType = input.entry_type === 'fine' ? 'fine' : input.entry_type === 'insurance' ? 'insurance_contribution' : 'external_loan_received';
+    const transactionType = input.entry_type === 'fine' ? 'fine_payment' : input.entry_type === 'insurance' ? 'insurance_contribution' : 'external_loan_received';
     const transaction = await db.runAsync(
       `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
       groupId, accountType, amount, input.entry_type === 'fine' ? `Historical fine: ${input.fine_reason || 'other'}` : input.entry_type === 'insurance' ? 'Historical insurance contribution' : `External group loan from ${normalizeText(input.lender_name)}`,
@@ -2617,73 +4221,92 @@ export async function recordHistoricalExtraEntry(groupId: number, input: Histori
     if (input.member_id != null) await addPassbookEntry(db, groupId, input.member_id, null, transaction.lastInsertRowId, input.entry_type === 'fine' ? 'fine' : 'insurance_contribution', amount, input.entry_type === 'fine' ? `Fine: ${input.fine_reason || 'other'}` : 'Insurance contribution', `${date}T12:00:00.000Z`);
     await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', timestamp, groupId);
   });
-  return { id };
+  // Historical entries are stored safely in local SQLite. Remote backup is
+  // handled by the existing Cloudflare backup workflow, not a legacy provider.
+  return { id, cloudSynced: false };
 }
 
 export async function editHistoricalEntry(groupId: number, entryKind: 'standard' | 'extra', entryId: number, input: HistoricalEditInput, editorMemberId: number): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, editorMemberId);
-  const db = await getDatabase(); const amount = Number(input.amount); const date = normalizeText(input.transaction_date); const timestamp = now();
+  // Legacy standard imports are preserved for reading but cannot be edited.
+  if (entryKind === 'standard') {
+    throw new Error('Editing through the old historical import system is disabled. Existing records are preserved.');
+  }
+
+  await requireHistoricalChairperson(groupId, editorMemberId);
+  const db = await getDatabase();
+  const amount = Number(input.amount);
+  const date = normalizeText(input.transaction_date);
+  const timestamp = now();
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('Amount must be greater than zero.');
   validateHistoricalDate(date);
+
   await db.withTransactionAsync(async () => {
-    if (entryKind === 'standard') {
-      const row = await db.getFirstAsync<any>('SELECT * FROM historical_transaction_imports WHERE id = ? AND group_id = ? AND is_deleted = 0 LIMIT 1', entryId, groupId);
-      if (!row) throw new Error('This entry is no longer available. Refresh the list.');
-      const signedOld = row.historical_type === 'loan_disbursement' ? -Number(row.amount) : Number(row.amount);
-      const signedNew = row.historical_type === 'loan_disbursement' ? -amount : amount;
-      const accountType: FinancialAccountType = row.historical_type === 'savings' ? 'savings' : row.historical_type === 'loan_disbursement' ? 'loan_fund' : 'loan_repayment';
-      let editedShareCount = row.share_count;
-      if (row.historical_type === 'savings') {
-        const unit = Number(row.share_value || 0);
-        if (unit <= 0 || Math.abs(amount / unit - Math.round(amount / unit)) > 0.0001) throw new Error('Savings amount must be a whole number of the original share value.');
-        editedShareCount = Math.round(amount / unit);
-      }
-      const audit = `Edited on ${timestamp.slice(0, 10)} by ${editorMemberId}; previous amount ${row.amount}; previous date ${row.transaction_date}.`;
-      await db.runAsync('UPDATE historical_transaction_imports SET amount = ?, transaction_date = ?, share_count = ?, source_notes = ?, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?', amount, date, editedShareCount, [normalizeText(input.source_notes || row.source_notes || ''), audit].filter(Boolean).join(' | '), timestamp, editorMemberId, entryId, groupId);
-      await db.runAsync('UPDATE financial_transactions SET amount = ?, created_at = ? WHERE id = ? AND group_id = ?', signedNew, `${date}T12:00:00.000Z`, row.transaction_id, groupId);
-      await db.runAsync('UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?', signedNew - signedOld, timestamp, groupId, accountType);
-      await db.runAsync('UPDATE member_passbook_records SET amount = ?, created_at = ?, description = ? WHERE transaction_id = ? AND group_id = ?', amount, `${date}T12:00:00.000Z`, `Historical ${row.historical_type.replace('_', ' ')} (edited on ${timestamp.slice(0, 10)})`, row.transaction_id, groupId);
-      await rebuildHistoricalPassbookBalance(db, groupId, Number(row.member_id));
-    } else {
-      const row = await db.getFirstAsync<any>('SELECT * FROM historical_extra_entries WHERE id = ? AND group_id = ? AND is_deleted = 0 LIMIT 1', entryId, groupId);
-      if (!row) throw new Error('This entry is no longer available. Refresh the list.');
-      const dueDate = normalizeText(input.due_date || '') || null; if (dueDate) validateHistoricalDate(dueDate, 'Due date');
-      const interest = Number(input.interest_amount ?? row.interest_amount ?? 0); if (!Number.isFinite(interest) || interest < 0) throw new Error('Interest must be zero or greater.');
-      const audit = `Edited on ${timestamp.slice(0, 10)} by ${editorMemberId}; previous amount ${row.amount}; previous date ${row.transaction_date}.`;
-      const accountType: FinancialAccountType = row.entry_type === 'fine' ? 'fines' : row.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
-      await db.runAsync('UPDATE historical_extra_entries SET amount = ?, transaction_date = ?, fine_reason = ?, lender_name = ?, interest_amount = ?, due_date = ?, source_notes = ?, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?', amount, date, normalizeText(input.fine_reason || row.fine_reason || ''), normalizeText(input.lender_name || row.lender_name || ''), interest, dueDate, [normalizeText(input.source_notes || row.source_notes || ''), audit].filter(Boolean).join(' | '), timestamp, editorMemberId, entryId, groupId);
-      await db.runAsync('UPDATE financial_transactions SET amount = ?, created_at = ?, reason = ? WHERE id = ? AND group_id = ?', amount, `${date}T12:00:00.000Z`, `${row.entry_type} (edited on ${timestamp.slice(0, 10)})`, row.transaction_id, groupId);
-      await db.runAsync('UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?', amount - Number(row.amount), timestamp, groupId, accountType);
-      if (row.member_id != null) await db.runAsync('UPDATE member_passbook_records SET amount = ?, created_at = ?, description = ? WHERE transaction_id = ? AND group_id = ?', amount, `${date}T12:00:00.000Z`, `${row.entry_type} (edited on ${timestamp.slice(0, 10)})`, row.transaction_id, groupId);
+    const row = await db.getFirstAsync<any>(
+      'SELECT * FROM historical_extra_entries WHERE id = ? AND group_id = ? AND is_deleted = 0 LIMIT 1',
+      entryId, groupId,
+    );
+    if (!row) throw new Error('This entry is no longer available. Refresh the list.');
+
+    const dueDate = normalizeText(input.due_date || '') || null;
+    if (dueDate) validateHistoricalDate(dueDate, 'Due date');
+    const interest = Number(input.interest_amount ?? row.interest_amount ?? 0);
+    if (!Number.isFinite(interest) || interest < 0) throw new Error('Interest must be zero or greater.');
+    const audit = `Edited on ${timestamp.slice(0, 10)} by ${editorMemberId}; previous amount ${row.amount}; previous date ${row.transaction_date}.`;
+    const accountType: FinancialAccountType = row.entry_type === 'fine' ? 'fines' : row.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
+
+    await db.runAsync(
+      'UPDATE historical_extra_entries SET amount = ?, transaction_date = ?, fine_reason = ?, lender_name = ?, interest_amount = ?, due_date = ?, source_notes = ?, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?',
+      amount, date, normalizeText(input.fine_reason || row.fine_reason || ''), normalizeText(input.lender_name || row.lender_name || ''), interest, dueDate,
+      [normalizeText(input.source_notes || row.source_notes || ''), audit].filter(Boolean).join(' | '), timestamp, editorMemberId, entryId, groupId,
+    );
+    await db.runAsync(
+      'UPDATE financial_transactions SET amount = ?, created_at = ?, reason = ? WHERE id = ? AND group_id = ?',
+      amount, `${date}T12:00:00.000Z`, `${row.entry_type} (edited on ${timestamp.slice(0, 10)})`, row.transaction_id, groupId,
+    );
+    await db.runAsync(
+      'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+      amount - Number(row.amount), timestamp, groupId, accountType,
+    );
+    if (row.member_id != null) {
+      await db.runAsync(
+        'UPDATE member_passbook_records SET amount = ?, created_at = ?, description = ? WHERE transaction_id = ? AND group_id = ?',
+        amount, `${date}T12:00:00.000Z`, `${row.entry_type} (edited on ${timestamp.slice(0, 10)})`, row.transaction_id, groupId,
+      );
     }
   });
 }
 
-export async function softDeleteHistoricalEntry(groupId: number, entryKind: 'standard' | 'extra', entryId: number, adminMemberId: number): Promise<void> {
-  await requireHistoricalGroupAdmin(groupId, adminMemberId);
-  const db = await getDatabase(); const timestamp = now();
+export async function softDeleteHistoricalEntry(groupId: number, entryKind: 'standard' | 'extra', entryId: number, chairpersonMemberId: number): Promise<void> {
+  // Legacy standard imports are preserved for reading but cannot be deleted.
+  if (entryKind === 'standard') {
+    throw new Error('Deleting through the old historical import system is disabled. Existing records are preserved.');
+  }
+
+  await requireHistoricalChairperson(groupId, chairpersonMemberId);
+  const db = await getDatabase();
+  const timestamp = now();
   await db.withTransactionAsync(async () => {
-    if (entryKind === 'standard') {
-      const row = await db.getFirstAsync<any>('SELECT * FROM historical_transaction_imports WHERE id = ? AND group_id = ? AND is_deleted = 0 LIMIT 1', entryId, groupId);
-      if (!row) throw new Error('This entry is already deleted or does not exist.');
-      const signed = row.historical_type === 'loan_disbursement' ? -Number(row.amount) : Number(row.amount);
-      const accountType: FinancialAccountType = row.historical_type === 'savings' ? 'savings' : row.historical_type === 'loan_disbursement' ? 'loan_fund' : 'loan_repayment';
-      await db.runAsync('UPDATE historical_transaction_imports SET is_deleted = 1, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?', timestamp, adminMemberId, entryId, groupId);
-      await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ? AND group_id = ?', row.transaction_id, groupId);
-      await db.runAsync('UPDATE financial_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND account_type = ?', signed, timestamp, groupId, accountType);
-      await db.runAsync('UPDATE member_passbook_records SET amount = 0, description = ? WHERE transaction_id = ? AND group_id = ?', `DELETED on ${timestamp.slice(0, 10)} by admin ${adminMemberId}`, row.transaction_id, groupId);
+    const row = await db.getFirstAsync<any>(
+      'SELECT * FROM historical_extra_entries WHERE id = ? AND group_id = ? AND is_deleted = 0 LIMIT 1',
+      entryId, groupId,
+    );
+    if (!row) throw new Error('This entry is already deleted or does not exist.');
+    const accountType: FinancialAccountType = row.entry_type === 'fine' ? 'fines' : row.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
+    await db.runAsync(
+      'UPDATE historical_extra_entries SET is_deleted = 1, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?',
+      timestamp, chairpersonMemberId, entryId, groupId,
+    );
+    await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ? AND group_id = ?', row.transaction_id, groupId);
+    await db.runAsync(
+      'UPDATE financial_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+      Number(row.amount), timestamp, groupId, accountType,
+    );
+    if (row.member_id != null) {
+      await db.runAsync(
+        'UPDATE member_passbook_records SET amount = 0, description = ? WHERE transaction_id = ? AND group_id = ?',
+        `DELETED on ${timestamp.slice(0, 10)} by admin ${chairpersonMemberId}`, row.transaction_id, groupId,
+      );
       await rebuildHistoricalPassbookBalance(db, groupId, Number(row.member_id));
-    } else {
-      const row = await db.getFirstAsync<any>('SELECT * FROM historical_extra_entries WHERE id = ? AND group_id = ? AND is_deleted = 0 LIMIT 1', entryId, groupId);
-      if (!row) throw new Error('This entry is already deleted or does not exist.');
-      const accountType: FinancialAccountType = row.entry_type === 'fine' ? 'fines' : row.entry_type === 'insurance' ? 'insurance_fund' : 'external_fund';
-      await db.runAsync('UPDATE historical_extra_entries SET is_deleted = 1, edited_at = ?, edited_by_member_id = ? WHERE id = ? AND group_id = ?', timestamp, adminMemberId, entryId, groupId);
-      await db.runAsync('UPDATE financial_transactions SET reversed = 1 WHERE id = ? AND group_id = ?', row.transaction_id, groupId);
-      await db.runAsync('UPDATE financial_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND account_type = ?', Number(row.amount), timestamp, groupId, accountType);
-      if (row.member_id != null) {
-        await db.runAsync('UPDATE member_passbook_records SET amount = 0, description = ? WHERE transaction_id = ? AND group_id = ?', `DELETED on ${timestamp.slice(0, 10)} by admin ${adminMemberId}`, row.transaction_id, groupId);
-        await rebuildHistoricalPassbookBalance(db, groupId, Number(row.member_id));
-      }
     }
   });
 }
@@ -2736,6 +4359,182 @@ export async function getMemberShareOutBasis(
 }
 
 /* ============================================================
+   PROFIT PER SHARE
+   Total Profit = Loan Interest + Fines + Other Income - Expenses
+   Profit Per Share = Total Profit / Total Shares
+   Member Profit = Member Shares x Profit Per Share
+   Profit is PAID only on share-out day; before then it is an estimate.
+   ============================================================ */
+
+export type ProfitPerShareMember = {
+  memberId: number;
+  memberNumber: string;
+  memberName: string;
+  shares: number;
+  sharesEstimated: boolean;
+  savings: number;
+  profit: number;
+  savingsPlusProfit: number;
+};
+
+export type ProfitPerShareSummary = {
+  groupId: number;
+  currency: string;
+  shareValue: number;
+  shareOutDate: string | null;
+  /** True only when a share-out date is set and today is on or after it. */
+  isShareOutDay: boolean;
+  loanInterest: number;
+  fines: number;
+  otherIncome: number;
+  expenses: number;
+  /** Raw result of the formula; negative means the group made a net loss. */
+  totalProfit: number;
+  totalShares: number;
+  /** 0 when there are no shares or the group made no profit. */
+  profitPerShare: number;
+  members: ProfitPerShareMember[];
+  calculatedAt: string;
+};
+
+/**
+ * Splits `total` (whole currency units) across weights so that the parts add
+ * up exactly to `total` (largest-remainder method, ties broken by index).
+ */
+export function allocateByWeight(total: number, weights: number[]): number[] {
+  const sumWeights = weights.reduce((a, b) => a + b, 0);
+  if (!(total > 0) || !(sumWeights > 0)) return weights.map(() => 0);
+  const whole = Math.round(total);
+  const raw = weights.map((w) => (whole * w) / sumWeights);
+  const parts = raw.map((r) => Math.floor(r));
+  let remaining = whole - parts.reduce((a, b) => a + b, 0);
+  const order = raw
+    .map((r, index) => ({ index, remainder: r - Math.floor(r) }))
+    .sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+  for (let i = 0; remaining > 0 && order.length > 0; i = (i + 1) % order.length) {
+    parts[order[i].index] += 1;
+    remaining -= 1;
+  }
+  return parts;
+}
+
+export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPerShareSummary> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ currency: string | null }>(
+    `SELECT currency FROM groups WHERE id = ? LIMIT 1`, groupId,
+  );
+  if (!group) throw new Error('Group was not found.');
+  const rules = await getVSLASetupRules(groupId);
+  await migrateHistoricalLoanRepaymentSplits(db);
+  await recalculateFinancialAccountsForGroup(db, groupId);
+
+  const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string }>(
+    `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
+  );
+
+  // 1) Interest actually received, recorded as the interest component of each
+  // repayment. This is authoritative; do not estimate it from the remaining
+  // loan balance because that can misstate profit when repayments are flexible.
+  const collectedInterestRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.repayment_interest), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.account_type = 'loan_repayment'
+       AND ft.transaction_type = 'loan_repayment' AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
+  const loanInterest = Number(collectedInterestRow?.total || 0);
+
+  // 2) Fines that members have actually paid.
+  const finesRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     LEFT JOIN financial_transactions original
+       ON ft.transaction_type = 'reversal' AND original.id = ft.reversed_transaction_id
+     WHERE ft.group_id = ? AND ft.account_type = 'fines'
+       AND CASE WHEN ft.transaction_type = 'reversal'
+                THEN COALESCE(original.transaction_type, 'reversal')
+                ELSE ft.transaction_type END = 'fine_payment'
+       AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
+
+  // 3) Other income: manual "other income" entries plus income posted to the
+  // loan fund. External-fund money is a loan the group must repay, not income.
+  const manualRows = await db.getAllAsync<{ category: string; total: number }>(
+    `SELECT category, COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category IN ('other_income', 'expenditure')
+     GROUP BY category`,
+    groupId,
+  );
+  const manual: Record<string, number> = {};
+  for (const row of manualRows) manual[row.category] = Number(row.total) || 0;
+  const directIncomeRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.account_type = 'loan_fund'
+       AND ft.transaction_type = 'income' AND ft.reversed = 0`,
+    groupId,
+  );
+  const otherIncome = (manual.other_income || 0) + (Number(directIncomeRow?.total) || 0);
+
+  // 4) Expenses, exactly as Total Fund counts them (expenditure_fund is a
+  // negative balance, manual expenditure entries are positive).
+  const expenseAccount = await db.getFirstAsync<{ balance: number }>(
+    `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'expenditure_fund' LIMIT 1`,
+    groupId,
+  );
+  const expenses = Math.max(0, (manual.expenditure || 0) - (Number(expenseAccount?.balance) || 0));
+
+  // Shares per active member (existing share basis: imported history,
+  // opening shares and app-entered savings / share value).
+  const active = members.filter((m) => m.status === 'active');
+  const basis = await Promise.all(active.map((m) => getMemberShareOutBasis(groupId, Number(m.id))));
+  const shares = basis.map((b) => Math.max(0, Math.round(Number(b.shares) || 0)));
+  const totalShares = shares.reduce((a, b) => a + b, 0);
+
+  const totalProfit = loanInterest + Number(finesRow?.total || 0) + otherIncome - expenses;
+  const payableProfit = totalProfit > 0 ? totalProfit : 0;
+  const profitPerShare = totalShares > 0 ? payableProfit / totalShares : 0;
+  const profits = allocateByWeight(payableProfit, shares);
+
+  const today = new Date();
+  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const shareOutDate = rules?.share_out_date ? String(rules.share_out_date) : null;
+
+  return {
+    groupId,
+    currency: group.currency || 'UGX',
+    shareValue: Number(rules?.share_value ?? 0),
+    shareOutDate,
+    isShareOutDay: !!shareOutDate && todayIso >= shareOutDate,
+    loanInterest: Math.round(loanInterest),
+    fines: Math.round(Number(finesRow?.total || 0)),
+    otherIncome: Math.round(otherIncome),
+    expenses: Math.round(expenses),
+    totalProfit: Math.round(totalProfit),
+    totalShares,
+    profitPerShare,
+    members: active.map((m, i) => {
+      const savings = Math.round(Number(basis[i].savings) || 0);
+      return {
+        memberId: Number(m.id),
+        memberNumber: m.member_number,
+        memberName: m.full_name,
+        shares: shares[i],
+        sharesEstimated: basis[i].sharesEstimated,
+        savings,
+        profit: profits[i],
+        savingsPlusProfit: savings + profits[i],
+      };
+    }),
+    calculatedAt: new Date().toISOString(),
+  };
+}
+
+/* ============================================================
    BACKUP / RESTORE
    ============================================================ */
 
@@ -2748,17 +4547,20 @@ export type EbadsaveBackup = {
 const BACKUP_TABLES = [
   'groups', 'group_registration_attempts', 'members', 'member_opening_balances', 'onboarding_balance_audit',
   'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history', 'next_of_kin_benefits', 'group_rules',
-  'vsla_setup_rules', 'group_meetings', 'member_credentials',
+  'vsla_setup_rules', 'group_meetings', 'meeting_postponements', 'member_credentials',
   'member_auth_attempts', 'member_transaction_signatures', 'app_access_sessions',
   'app_access_authorizers', 'meeting_attendance', 'meeting_closures',
   'financial_accounts', 'financial_collections', 'financial_collection_items',
-  'financial_transactions', 'historical_transaction_imports', 'historical_extra_entries', 'historical_member_loan_balances', 'financial_transaction_reversals', 'receipts',
+  'financial_transactions', 'insurance_replenishment_obligations', 'insurance_replenishment_payments',
+  'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
+  'historical_transaction_imports', 'historical_extra_entries', 'historical_member_loan_balances', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'financial_transaction_reversals', 'receipts',
   'notification_queue', 'notification_delivery', 'meeting_audit_records',
   'sync_queue', 'member_passbook_records', 'member_statement_records',
   'loan_interest_charges', 'meeting_loan_interest_charges', 'loan_policy_settings', 'loan_committee_members', 'loan_applications',
   'loan_records', 'loan_repayment_schedule', 'loan_contract_interest_charges', 'loan_guarantors',
   'loan_committee_approvals', 'loan_deductions',
   'loan_emergency_freezes', 'loan_audit_log',
+  'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
 ] as const;
 
 export async function createDatabaseBackup(): Promise<string> {
@@ -2799,8 +4601,10 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
   // empty, so adding a table cannot accidentally leak other groups' data.
   const groupTables = new Set([
     'group_registration_attempts', 'group_rules', 'vsla_setup_rules',
-    'group_meetings', 'financial_accounts', 'financial_collections',
+    'group_meetings', 'meeting_postponements', 'financial_accounts', 'financial_collections',
     'financial_collection_items', 'financial_transactions',
+    'insurance_replenishment_obligations', 'insurance_replenishment_payments',
+    'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
     'financial_transaction_reversals', 'receipts', 'notification_queue',
     'notification_delivery', 'meeting_audit_records', 'sync_queue',
     'member_passbook_records', 'member_statement_records',
@@ -2809,8 +4613,11 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     'loan_records', 'loan_repayment_schedule', 'loan_contract_interest_charges',
     'loan_guarantors', 'loan_committee_approvals', 'loan_deductions',
     'loan_emergency_freezes', 'loan_audit_log', 'member_opening_balances',
+    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
     'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
+    'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
+    'manual_fund_entries', 'historical_corrections_log',
   ]);
   const memberTables = new Set([
     'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history',
@@ -2822,7 +4629,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
   const schemaCache = new Map<string, Set<string>>();
   for (const table of BACKUP_TABLES) {
     const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${table}")`);
-    const columnNames = new Set(columns.map((column) => column.name));
+    const columnNames = new Set<string>(columns.map((column) => String(column.name)));
     schemaCache.set(table, columnNames);
 
     if (table === 'groups') {
@@ -2841,6 +4648,46 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
       tables[table] = await db.getAllAsync(
         'SELECT * FROM group_registration_attempts WHERE CAST(group_number AS TEXT) = ?',
         String(group.group_number),
+      );
+      continue;
+    }
+
+    // meeting_closures has no group_id or member_id column. Its ownership is
+    // inherited through meeting_id -> group_meetings.group_id.
+    if (table === 'meeting_closures') {
+      tables[table] = await db.getAllAsync(
+        `SELECT mc.*
+         FROM meeting_closures mc
+         INNER JOIN group_meetings gm ON gm.id = mc.meeting_id
+         WHERE gm.group_id = ?`,
+        groupId,
+      );
+      continue;
+    }
+
+    // loan_repayment_schedule has no group_id or member_id column. Its
+    // ownership is inherited through loan_id -> loan_records.group_id.
+    if (table === 'loan_repayment_schedule') {
+      tables[table] = await db.getAllAsync(
+        `SELECT lrs.*
+         FROM loan_repayment_schedule lrs
+         INNER JOIN loan_records lr ON lr.id = lrs.loan_id
+         WHERE lr.group_id = ?`,
+        groupId,
+      );
+      continue;
+    }
+
+    // financial_transaction_reversals has no group_id column. Its ownership is
+    // inherited from the transaction it reverses (financial_transactions.group_id,
+    // the same owner as that transaction's meeting). Mapped explicitly, never skipped.
+    if (table === 'financial_transaction_reversals') {
+      tables[table] = await db.getAllAsync(
+        `SELECT ftr.*
+         FROM financial_transaction_reversals ftr
+         INNER JOIN financial_transactions ft ON ft.id = ftr.original_transaction_id
+         WHERE ft.group_id = ?`,
+        groupId,
       );
       continue;
     }
@@ -2912,9 +4759,11 @@ export async function restoreGroupDatabaseBackup(
     throw new Error('Backup group identity does not match the requested KYA group. No local data was changed.');
   }
 
+  const optionalNewTables = new Set(['insurance_replenishment_obligations', 'insurance_replenishment_payments', 'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit', 'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures', 'manual_fund_entries', 'historical_corrections_log', 'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines']);
   for (const table of BACKUP_TABLES) {
     if (!Array.isArray(parsed.tables[table])) {
-      throw new Error(`Group backup is missing table ${table}. No local data was changed.`);
+      if (optionalNewTables.has(table)) parsed.tables[table] = [];
+      else throw new Error(`Group backup is missing table ${table}. No local data was changed.`);
     }
   }
 
@@ -2956,9 +4805,11 @@ export async function restoreGroupDatabaseBackup(
   }
 
   const groupOwnedTables = new Set([
-    'group_registration_attempts', 'group_rules', 'vsla_setup_rules', 'group_meetings',
+    'group_registration_attempts', 'group_rules', 'vsla_setup_rules', 'group_meetings', 'meeting_postponements',
     'financial_accounts', 'financial_collections', 'financial_collection_items',
-    'financial_transactions', 'financial_transaction_reversals', 'receipts',
+    'financial_transactions', 'insurance_replenishment_obligations', 'insurance_replenishment_payments',
+    'insurance_payout_clearance_pending', 'insurance_payout_clearance_audit',
+    'financial_transaction_reversals', 'receipts',
     'notification_queue', 'notification_delivery', 'meeting_audit_records', 'sync_queue',
     'member_passbook_records', 'member_statement_records', 'loan_interest_charges',
     'meeting_loan_interest_charges', 'loan_policy_settings', 'loan_committee_members',
@@ -2967,7 +4818,19 @@ export async function restoreGroupDatabaseBackup(
     'loan_deductions', 'loan_emergency_freezes', 'loan_audit_log',
     'member_opening_balances', 'onboarding_balance_audit', 'historical_transaction_imports',
     'historical_extra_entries', 'historical_member_loan_balances',
+    'historical_migration_imports', 'historical_migration_drafts', 'historical_migration_approvals', 'historical_migration_closures',
+    'manual_fund_entries', 'historical_corrections_log',
+    'rotating_fund_settings', 'rotating_fund_pots', 'rotating_fund_topups', 'rotating_fund_cycles', 'rotating_fund_participants', 'rotating_fund_payments', 'rotating_fund_fines', 'rotating_fund_declines',
   ]);
+  const backupMeetingIds = new Set(
+    (parsed.tables.group_meetings as Record<string, unknown>[]).map((meeting) => Number(meeting.id)),
+  );
+  const backupLoanIds = new Set(
+    (parsed.tables.loan_records as Record<string, unknown>[]).map((loan) => Number(loan.id)),
+  );
+  const backupTransactionIds = new Set(
+    (parsed.tables.financial_transactions as Record<string, unknown>[]).map((tx) => Number(tx.id)),
+  );
   const memberOwnedTables = new Set([
     'deleted_member_numbers', 'member_next_of_kin', 'next_of_kin_change_history',
     'next_of_kin_benefits', 'member_credentials', 'member_auth_attempts',
@@ -2976,10 +4839,22 @@ export async function restoreGroupDatabaseBackup(
   ]);
   for (const table of BACKUP_TABLES) {
     if (table === 'groups') continue;
-    const rows = parsed.tables[table] as Record<string, unknown>[];
+    const rows = Array.isArray(parsed.tables[table]) ? parsed.tables[table] as Record<string, unknown>[] : [];
     const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${table}")`);
     const names = new Set(columns.map((column) => column.name));
     for (const row of rows) {
+      if (table === 'meeting_closures' && !backupMeetingIds.has(Number(row.meeting_id))) {
+        throw new Error('Backup table meeting_closures contains a closure for a meeting outside this group. No local data was changed.');
+      }
+      if (table === 'loan_repayment_schedule' && !backupLoanIds.has(Number(row.loan_id))) {
+        throw new Error('Backup table loan_repayment_schedule contains a repayment schedule for a loan outside this group. No local data was changed.');
+      }
+      if (table === 'financial_transaction_reversals' && !backupTransactionIds.has(Number(row.original_transaction_id))) {
+        throw new Error('Backup table financial_transaction_reversals contains a reversal for a transaction outside this group. No local data was changed.');
+      }
+      if (table === 'historical_migration_closures' && !memberIds.has(Number(row.signed_off_by_member_id))) {
+        throw new Error('Backup historical migration closure refers to an unknown sign-off member. No local data was changed.');
+      }
       if (groupOwnedTables.has(table) && names.has('group_id') && Number(row.group_id) !== groupId) {
         throw new Error(`Backup table ${table} contains a row for another group. No local data was changed.`);
       }
@@ -2995,7 +4870,7 @@ export async function restoreGroupDatabaseBackup(
   await db.execAsync('BEGIN TRANSACTION;');
   try {
     for (const table of BACKUP_TABLES) {
-      const rows = parsed.tables[table] as Record<string, unknown>[];
+      const rows = Array.isArray(parsed.tables[table]) ? parsed.tables[table] as Record<string, unknown>[] : [];
       for (const row of rows) {
         const keys = Object.keys(row);
         if (!keys.length) continue;
@@ -3021,6 +4896,7 @@ export async function restoreGroupDatabaseBackup(
   if (restoredGroup) {
     await ensureFinancialAccountsForAllGroups(db);
     await recalculateFinancialAccountsForGroup(db, restoredGroup.id);
+    await activateMembersWithoutCredentials(restoredGroup.id);
   }
 }
 
@@ -3053,6 +4929,7 @@ export async function restoreDatabaseBackup(backup: string): Promise<void> {
     for (const group of await db.getAllAsync<{ id: number }>('SELECT id FROM groups')) {
       await recalculateFinancialAccountsForGroup(db, group.id);
     }
+    await activateMembersWithoutCredentials();
   } catch (error) {
     await db.execAsync('ROLLBACK;');
     throw error;
@@ -3065,6 +4942,11 @@ export async function restoreDatabaseBackup(backup: string): Promise<void> {
 
 export async function initializeDatabase(): Promise<void> {
   await getDatabase();
+  try {
+    await activateMembersWithoutCredentials();
+  } catch (error) {
+    console.warn('Member activation check failed', error);
+  }
 }
 
 export async function initDatabase(): Promise<void> {
@@ -3178,10 +5060,12 @@ export async function createGroup(
   district: string,
   country: string,
   isTestGroup: boolean = false,
+  reservedGroupNumber?: number,
+  cloudflareGroupId?: string,
+  currency?: string,
 ): Promise<number> {
-  if (!isTestGroup) {
-    const registered = await registerGroupWithCloudflare({ groupName, district, country });
-    return registered.id;
+  if (!isTestGroup && (!Number.isInteger(reservedGroupNumber) || reservedGroupNumber! < GROUP_START || reservedGroupNumber! > GROUP_END)) {
+    throw new Error('A Cloudflare-reserved production group number is required.');
   }
 
   const db = await getDatabase();
@@ -3207,18 +5091,25 @@ export async function createGroup(
     throw new Error('Country is required.');
   }
 
-  const groupNumber =
-    await findNextAvailableGroupNumber(
-      db,
-      isTestGroup
-        ? TEST_GROUP_START
-        : GROUP_START,
-      isTestGroup
-        ? TEST_GROUP_END
-        : GROUP_END,
+  const groupNumber = isTestGroup
+    ? await findNextAvailableGroupNumber(db, TEST_GROUP_START, TEST_GROUP_END)
+    : reservedGroupNumber!;
+
+  if (!isTestGroup) {
+    const duplicate = await db.getFirstAsync<{ id: number }>(
+      'SELECT id FROM groups WHERE CAST(group_number AS INTEGER) = ? LIMIT 1',
+      groupNumber,
     );
+    if (duplicate) throw new Error(`KYA ${groupNumber} is already stored on this device. Contact support to reconcile this registration.`);
+  }
 
   const timestamp = now();
+
+  // The group's currency is chosen at registration (default: the country's
+  // usual currency, otherwise UGX). It is locked after the first record.
+  const groupCurrency = normalizeCurrency(
+    currency || currencyForCountry(cleanCountry) || DEFAULT_CURRENCY,
+  );
 
   const result =
     await db.runAsync(
@@ -3227,17 +5118,21 @@ export async function createGroup(
         group_name,
         district,
         country,
+        currency,
         status,
         created_at,
-        last_activity_at
+        last_activity_at,
+        cloudflare_group_id
       )
-      VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
       groupNumber,
       cleanName,
       cleanDistrict,
       cleanCountry,
+      groupCurrency,
       timestamp,
       timestamp,
+      cloudflareGroupId ?? null,
     );
 
   const groupId =
@@ -3261,219 +5156,55 @@ export async function createGroup(
   return groupId;
 }
 
-/* ============================================================
-   CLOUDFLARE GROUP REGISTRATION
-   Production KYA group numbers are issued by the Cloudflare Worker.
-   Test groups stay local (see createGroup).
-   ============================================================ */
-
-const CLOUDFLARE_API_URL = (process.env.EXPO_PUBLIC_CLOUDFLARE_API_URL ?? '').replace(/\/+$/, '');
-const CLOUDFLARE_API_KEY = process.env.EXPO_PUBLIC_CLOUDFLARE_API_KEY ?? '';
-
-async function callCloudflare<T>(path: string, params: Record<string, unknown>): Promise<T> {
-  if (!CLOUDFLARE_API_URL) {
-    throw new Error('Cloudflare is not configured. Set EXPO_PUBLIC_CLOUDFLARE_API_URL.');
-  }
-  let response: Response;
-  try {
-    response = await fetch(`${CLOUDFLARE_API_URL}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(CLOUDFLARE_API_KEY ? { Authorization: `Bearer ${CLOUDFLARE_API_KEY}` } : {}),
-      },
-      body: JSON.stringify(params),
-    });
-  } catch {
-    throw new Error('Could not reach Cloudflare. Check your internet connection and try again.');
+export async function registerGroup(input: {
+  groupName: string;
+  district: string;
+  country: string;
+  currency?: string;
+  isTestGroup?: boolean;
+}): Promise<GroupRecord> {
+  if (input.isTestGroup === true) {
+    const groupId = await createGroup(
+      input.groupName,
+      input.district,
+      input.country,
+      true,
+      undefined,
+      undefined,
+      input.currency,
+    );
+    const testGroup = await getGroupById(groupId);
+    if (!testGroup) throw new Error('Test group was created but could not be loaded.');
+    return testGroup;
   }
 
-  const responseText = await response.text();
-  let payload: any = {};
-  if (responseText) {
-    try { payload = JSON.parse(responseText); } catch { payload = { error: responseText }; }
-  }
-  if (!response.ok) {
-    throw new Error(payload?.error ? `Cloudflare registration error: ${payload.error}` : `Cloudflare request failed (${response.status}).`);
-  }
-  return payload as T;
-}
-
-function legacyRegistrationId(group: GroupRecord): string {
-  const identity = [
-    parseGroupNumber(group.group_number),
-    group.group_name,
-    group.district,
-    group.country,
-  ].join('_').toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 180);
-  return `legacy_${identity}`;
-}
-
-async function syncExistingGroupsToCloudflare(groups: GroupRecord[]): Promise<void> {
-  const productionGroups = groups
-    .map((group) => ({
-      groupNumber: parseGroupNumber(group.group_number),
-      groupName: group.group_name,
-      district: group.district,
-      country: group.country,
-      status: group.status,
-      lastActivityAt: group.last_activity_at,
-      registrationId: group.cloud_registration_id || legacyRegistrationId(group),
-    }))
-    .filter((group) => group.groupNumber >= GROUP_START && group.groupNumber <= GROUP_END);
-
-  if (productionGroups.length === 0) return;
-  await callCloudflare<unknown>('/groups/sync', { groups: productionGroups });
-}
-
-async function getOrCreatePendingGroupRegistration(
-  localDb: SQLite.SQLiteDatabase,
-  groupName: string,
-  district: string,
-  country: string,
-  timestamp: string,
-): Promise<{ id: string; created_at: string }> {
-  const pending = await localDb.getFirstAsync<{ id: string; created_at: string }>(
-    `SELECT id, created_at FROM group_registration_attempts
-     WHERE status = 'pending' AND group_name = ? AND district = ? AND country = ?
-     ORDER BY created_at DESC LIMIT 1`,
-    groupName,
-    district,
-    country,
-  );
-  if (pending) return pending;
-
-  const id = generateLocalId();
-  await localDb.runAsync(
-    `INSERT INTO group_registration_attempts (
-      id, group_name, district, country, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-    id,
-    groupName,
-    district,
-    country,
-    timestamp,
-    timestamp,
-  );
-  return { id, created_at: timestamp };
+  return registerGroupWithCloudflare(input);
 }
 
 export async function registerGroupWithCloudflare(input: {
   groupName: string;
   district: string;
   country: string;
+  currency?: string;
 }): Promise<GroupRecord> {
-  const cleanName = normalizeText(input.groupName);
-  const cleanDistrict = normalizeText(input.district);
-  const cleanCountry = normalizeText(input.country);
+  const groupName = normalizeText(input.groupName);
+  const district = normalizeText(input.district);
+  const country = normalizeText(input.country);
+  if (!groupName || !district || !country) throw new Error('Group name, district and country are required.');
 
-  if (!cleanName) throw new Error('Group name is required.');
-  if (!cleanDistrict) throw new Error('District is required.');
-  if (!cleanCountry) throw new Error('Country is required.');
-
-  const localDb = await getDatabase();
-  const timestamp = now();
-  const pending = await getOrCreatePendingGroupRegistration(
-    localDb,
-    cleanName,
-    cleanDistrict,
-    cleanCountry,
-    timestamp,
+  // Cloudflare is the sole authority for production KYA allocation.
+  const reservation = await cloudflareRequest<{ ok: boolean; groupNumber: number; groupId: string }>(
+    CLOUDFLARE_ENDPOINTS.registerGroup,
+    { method: 'POST', body: { groupName, district, country } },
   );
-  const registrationId = pending.id;
-
-  // Sync numbers already on this device first so a migrated local production
-  // group is never assigned to a different group in the cloud registry.
-  await syncExistingGroupsToCloudflare(await getAllGroups());
-
-  const reservation = await callCloudflare<{ groupNumber: number; registrationId?: string }>(
-    '/groups/reserve',
-    {
-      registrationId,
-      groupName: cleanName,
-      district: cleanDistrict,
-      country: cleanCountry,
-      createdAt: pending.created_at,
-    },
-  );
-  const groupNumber = Number(reservation?.groupNumber);
-  if (!Number.isInteger(groupNumber) || groupNumber < GROUP_START || groupNumber > GROUP_END) {
-    throw new Error('Cloudflare did not return a valid KYA group number.');
+  if (!reservation.ok || !Number.isInteger(reservation.groupNumber) || !reservation.groupId) {
+    throw new Error('Cloudflare did not return a valid production group reservation.');
   }
 
-  await localDb.runAsync(
-    `UPDATE group_registration_attempts SET group_number = ?, updated_at = ? WHERE id = ?`,
-    groupNumber,
-    now(),
-    registrationId,
-  );
-
-  let localGroup = await localDb.getFirstAsync<{ id: number; status: string }>(
-    `SELECT id, status FROM groups WHERE cloud_registration_id = ? LIMIT 1`,
-    registrationId,
-  );
-
-  if (!localGroup) {
-    const createdAt = pending.created_at || now();
-    const result = await localDb.runAsync(
-      `INSERT INTO groups (
-        group_number, group_name, district, country, status,
-        created_at, last_activity_at, cloud_registration_id
-      ) VALUES (?, ?, ?, ?, 'pending_registration', ?, ?, ?)`,
-      groupNumber,
-      cleanName,
-      cleanDistrict,
-      cleanCountry,
-      createdAt,
-      now(),
-      registrationId,
-    );
-    localGroup = { id: Number(result.lastInsertRowId), status: 'pending_registration' };
-  }
-
-  const groupId = localGroup.id;
-  await ensureFinancialAccountsForGroup(localDb, groupId);
-  await insertDefaultConstitution(localDb, groupId);
-  await createDefaultVSLASetupRules(localDb, groupId);
-
-  await callCloudflare<{ groupNumber: number; status: string }>('/groups/finalize', {
-    registrationId,
-    groupNumber,
-    groupName: cleanName,
-    district: cleanDistrict,
-    country: cleanCountry,
-  });
-
-  await localDb.runAsync(
-    `UPDATE groups SET status = 'active', last_activity_at = ? WHERE id = ?`,
-    now(),
-    groupId,
-  );
-  await localDb.runAsync(
-    `UPDATE group_registration_attempts SET status = 'completed', updated_at = ? WHERE id = ?`,
-    now(),
-    registrationId,
-  );
-
-  const result = await getGroupById(groupId);
-  if (!result) throw new Error('Group was registered but could not be loaded.');
-  return result;
-}
-
-export async function registerGroup(input: {
-  groupName: string;
-  district: string;
-  country: string;
-  isTestGroup?: boolean;
-}): Promise<GroupRecord> {
-  // Test groups stay local. Production KYA numbers come from Cloudflare.
-  if (input.isTestGroup === true) {
-    const groupId = await createGroup(input.groupName, input.district, input.country, true);
-    const testGroup = await getGroupById(groupId);
-    if (!testGroup) throw new Error('Test group was created but could not be loaded.');
-    return testGroup;
-  }
-  return registerGroupWithCloudflare(input);
+  const groupId = await createGroup(groupName, district, country, false, reservation.groupNumber, reservation.groupId, input.currency);
+  const group = await getGroupById(groupId);
+  if (!group) throw new Error('Cloudflare reserved the group number, but the local group could not be loaded. Contact support; do not register again.');
+  return group;
 }
 
 export async function deleteGroup(
@@ -3581,8 +5312,8 @@ export async function getGroupOnboardingLock(groupId: number): Promise<{
   if (!row) throw new Error('Group not found.');
   return {
     onboarding_mode: row.onboarding_mode,
-    onboarding_locked: Number(row.onboarding_locked) === 1,
-    onboarding_locked_at: row.onboarding_locked_at,
+    onboarding_locked: false,
+    onboarding_locked_at: null,
   };
 }
 
@@ -3598,11 +5329,8 @@ export async function setGroupOnboardingMode(
     groupId,
   );
   if (!group) throw new Error('Group not found.');
-  if (Number(group.onboarding_locked) === 1) {
-    throw new Error('Onboarding is permanently locked because the first digital meeting has been closed.');
-  }
   await db.runAsync(
-    `UPDATE groups SET onboarding_mode = ? WHERE id = ? AND onboarding_locked = 0`,
+    `UPDATE groups SET onboarding_mode = ? WHERE id = ?`,
     mode,
     groupId,
   );
@@ -3654,9 +5382,6 @@ export async function saveMemberOpeningBalances(
     groupId,
   );
   if (!group) throw new Error('Group not found.');
-  if (Number(group.onboarding_locked) === 1) {
-    throw new Error('Onboarding is permanently locked because the first digital meeting has been closed.');
-  }
 
   for (const entry of entries) {
     const values = [entry.opening_shares, entry.share_value, entry.opening_savings, entry.opening_loan_balance];
@@ -3674,9 +5399,6 @@ export async function saveMemberOpeningBalances(
       groupId,
     );
     if (!currentGroup) throw new Error('Group not found.');
-    if (Number(currentGroup.onboarding_locked) === 1) {
-      throw new Error('Onboarding is permanently locked because the first digital meeting has been closed.');
-    }
 
     for (const entry of entries) {
       const member = await db.getFirstAsync<{ id: number }>(
@@ -3733,12 +5455,39 @@ export async function getGroupById(
 ): Promise<GroupRecord | null> {
   const db = await getDatabase();
 
-  return db.getFirstAsync<GroupRecord>(
+  const group = await db.getFirstAsync<GroupRecord>(
     `${GROUP_SELECT}
      WHERE id = ?
      LIMIT 1`,
     groupId,
   );
+  // Every screen shows amounts in the group's own currency.
+  if (group) setActiveCurrency(group.currency);
+  return group;
+}
+
+/**
+ * Changes a group's currency ONLY while the group has no money records at
+ * all (no meetings, transactions, loans or historical entries). After the
+ * first record the currency is locked so old amounts never change meaning.
+ */
+export async function setGroupCurrency(groupId: number, currency: string): Promise<void> {
+  const code = String(currency ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code)) throw new Error('Choose a valid 3-letter currency code, for example UGX or KES.');
+  const db = await getDatabase();
+  const used = async (sql: string) =>
+    Number((await db.getFirstAsync<{ c: number }>(sql, groupId))?.c ?? 0) > 0;
+  const locked =
+    (await used('SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM financial_transactions WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM historical_migration_imports WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM member_opening_balances WHERE group_id = ?')) ||
+    (await used('SELECT COUNT(*) AS c FROM loan_records WHERE group_id = ?'));
+  if (locked) {
+    throw new Error('The currency is locked because this group already has records. It cannot be changed.');
+  }
+  await db.runAsync('UPDATE groups SET currency = ? WHERE id = ?', code, groupId);
+  setActiveCurrency(code);
 }
 
 export async function updateGroup(
@@ -4106,14 +5855,14 @@ export async function applyMeetingDayLoanInterest(
         if (!Number.isFinite(rate) || rate <= 0) continue;
 
         const alreadyCharged = await db.getFirstAsync<{ id: number }>(
-          `SELECT id FROM loan_contract_interest_charges WHERE loan_id = ? AND meeting_id = ? LIMIT 1`,
+          `SELECT id FROM loan_contract_interest_charges WHERE loan_id = ? AND meeting_id = ? AND is_voided = 0 LIMIT 1`,
           loan.id, meetingId,
         );
         if (alreadyCharged) continue;
 
         let scheduledInterestDate: string | null = null;
         const explicitDateCount = await db.getFirstAsync<{ count: number }>(
-          `SELECT COUNT(*) AS count FROM loan_interest_schedule_dates WHERE loan_id = ?`, loan.id,
+          `SELECT COUNT(*) AS count FROM loan_interest_schedule_dates WHERE loan_id = ? AND is_voided = 0`, loan.id,
         );
         if (Number(explicitDateCount?.count ?? 0) > 0) {
           // Period 1 interest is included in the Day-1 disbursement amount.
@@ -4121,11 +5870,11 @@ export async function applyMeetingDayLoanInterest(
           const nextSavedDate = await db.getFirstAsync<{ scheduled_date: string }>(
             `SELECT d.scheduled_date
              FROM loan_interest_schedule_dates d
-             WHERE d.loan_id = ? AND d.period_number > 1
+             WHERE d.loan_id = ? AND d.is_voided = 0 AND d.period_number > 1
                AND d.scheduled_date <= ?
                AND NOT EXISTS (
                  SELECT 1 FROM loan_contract_interest_charges c
-                 WHERE c.loan_id = d.loan_id AND c.scheduled_interest_date = d.scheduled_date
+                 WHERE c.loan_id = d.loan_id AND c.scheduled_interest_date = d.scheduled_date AND c.is_voided = 0
                )
              ORDER BY d.period_number ASC LIMIT 1`,
             loan.id, dateOnly(loan.due_date) ?? loan.due_date,
@@ -4140,7 +5889,7 @@ export async function applyMeetingDayLoanInterest(
             const latestScheduled = await db.getFirstAsync<{ scheduled_interest_date: string | null }>(
               `SELECT MAX(scheduled_interest_date) AS scheduled_interest_date
                FROM loan_contract_interest_charges
-               WHERE loan_id = ? AND scheduled_interest_date IS NOT NULL`,
+               WHERE loan_id = ? AND scheduled_interest_date IS NOT NULL AND is_voided = 0`,
               loan.id,
             );
             const lastScheduledDate = dateOnly(latestScheduled?.scheduled_interest_date);
@@ -4151,7 +5900,7 @@ export async function applyMeetingDayLoanInterest(
             if (meetingDate < scheduledInterestDate) continue;
             const alreadyForScheduledDate = await db.getFirstAsync<{ id: number }>(
               `SELECT id FROM loan_contract_interest_charges
-               WHERE loan_id = ? AND scheduled_interest_date = ? LIMIT 1`,
+               WHERE loan_id = ? AND scheduled_interest_date = ? AND is_voided = 0 LIMIT 1`,
               loan.id, scheduledInterestDate,
             );
             if (alreadyForScheduledDate) continue;
@@ -4160,7 +5909,7 @@ export async function applyMeetingDayLoanInterest(
           // prior 27–35 day cadence; the selected-date rule applies to new loans.
           const priorCharge = await db.getFirstAsync<{ charge_date: string | null }>(
             `SELECT MAX(charge_date) AS charge_date
-             FROM loan_contract_interest_charges WHERE loan_id = ?`,
+             FROM loan_contract_interest_charges WHERE loan_id = ? AND is_voided = 0`,
             loan.id,
           );
           const referenceDate = dateOnly(priorCharge?.charge_date) ?? dateOnly(loan.issue_date);
@@ -4174,7 +5923,7 @@ export async function applyMeetingDayLoanInterest(
           `SELECT COALESCE(SUM(
               MAX(0, principal_due - principal_paid) + MAX(0, interest_due - interest_paid)
             ), 0) AS balance
-           FROM loan_repayment_schedule WHERE loan_id = ?`,
+           FROM loan_repayment_schedule WHERE loan_id = ? AND is_voided = 0`,
           loan.id,
         );
         const outstandingBalance = Math.max(0, Number(outstanding?.balance ?? 0));
@@ -4191,7 +5940,7 @@ export async function applyMeetingDayLoanInterest(
 
         const nextInstallment = await db.getFirstAsync<{ id: number; interest_due: number }>(
           `SELECT id, interest_due FROM loan_repayment_schedule
-           WHERE loan_id = ?
+           WHERE loan_id = ? AND is_voided = 0
              AND (principal_paid + 0.000001 < principal_due OR interest_paid + 0.000001 < interest_due)
            ORDER BY due_date ASC, installment_number ASC LIMIT 1`,
           loan.id,
@@ -4242,7 +5991,7 @@ export async function applyMeetingDayLoanInterest(
     // Keep compatibility for old loans without a saved loan contract.
     if (legacyPeriod !== 'per month' || !Number.isFinite(legacyPercentage) || legacyPercentage <= 0) continue;
     const alreadyForMeeting = await db.getFirstAsync<{ id: number }>(
-      `SELECT id FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND meeting_id = ? LIMIT 1`,
+      `SELECT id FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND meeting_id = ? AND is_voided = 0 LIMIT 1`,
       groupId, member.id, meetingId,
     );
     if (alreadyForMeeting) continue;
@@ -4266,11 +6015,11 @@ export async function applyMeetingDayLoanInterest(
     checkedMembers += 1;
 
     const priorLegacyCharge = await db.getFirstAsync<{ charge_date: string | null }>(
-      `SELECT MAX(substr(created_at, 1, 10)) AS charge_date FROM loan_interest_charges WHERE group_id = ? AND member_id = ?`,
+      `SELECT MAX(substr(created_at, 1, 10)) AS charge_date FROM loan_interest_charges WHERE group_id = ? AND member_id = ? AND is_voided = 0`,
       groupId, member.id,
     );
     const priorMeetingCharge = await db.getFirstAsync<{ charge_date: string | null }>(
-      `SELECT MAX(charge_date) AS charge_date FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ?`,
+      `SELECT MAX(charge_date) AS charge_date FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND is_voided = 0`,
       groupId, member.id,
     );
     const referenceDates = [
@@ -4281,7 +6030,19 @@ export async function applyMeetingDayLoanInterest(
     const referenceDate = referenceDates.length ? referenceDates[referenceDates.length - 1] : null;
     if (!referenceDate) continue;
 
-    const days = daysBetweenDates(referenceDate, meetingDate);
+    // For legacy member-level loans, evaluate the monthly window against
+    // the cancelled meeting date, but record the charge on the actual meeting
+    // date. This avoids missing a legitimate monthly charge when a postponement
+    // pushes the meeting just beyond the normal 27–35 day window.
+    const postponedDueDate = await db.getFirstAsync<{ original_meeting_date: string }>(
+      `SELECT original_meeting_date FROM meeting_postponements
+       WHERE group_id = ? AND date(rescheduled_meeting_date) <= date(?)
+         AND date(original_meeting_date) > date(?)
+       ORDER BY id DESC LIMIT 1`,
+      groupId, meetingDate, referenceDate,
+    );
+    const interestWindowDate = dateOnly(postponedDueDate?.original_meeting_date) ?? meetingDate;
+    const days = daysBetweenDates(referenceDate, interestWindowDate);
     if (days < 27 || days > 35) continue;
 
     // The old 'fixed' method remains a one-time charge for legacy loans.
@@ -4289,9 +6050,9 @@ export async function applyMeetingDayLoanInterest(
       const anyPriorInterest = await db.getFirstAsync<{ count: number }>(
         `SELECT
            (SELECT COUNT(*) FROM loan_interest_charges
-             WHERE group_id = ? AND member_id = ? AND substr(created_at, 1, 10) >= ?)
+             WHERE group_id = ? AND member_id = ? AND is_voided = 0 AND substr(created_at, 1, 10) >= ?)
            + (SELECT COUNT(*) FROM meeting_loan_interest_charges
-             WHERE group_id = ? AND member_id = ? AND charge_date >= ?)
+             WHERE group_id = ? AND member_id = ? AND is_voided = 0 AND charge_date >= ?)
            AS count`,
         groupId, member.id, dateOnly(issued?.latest_date) ?? meetingDate,
         groupId, member.id, dateOnly(issued?.latest_date) ?? meetingDate,
@@ -4301,7 +6062,7 @@ export async function applyMeetingDayLoanInterest(
 
     const accumulatedMeetingInterest = await db.getFirstAsync<{ total: number }>(
       `SELECT COALESCE(SUM(interest_amount), 0) AS total
-       FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ?`,
+       FROM meeting_loan_interest_charges WHERE group_id = ? AND member_id = ? AND is_voided = 0`,
       groupId, member.id,
     );
     const compoundBalance = outstandingPrincipal + Number(accumulatedMeetingInterest?.total ?? 0);
@@ -4409,7 +6170,7 @@ export async function applyMonthlyLoanInterest(
       `SELECT id
        FROM loan_interest_charges
        WHERE group_id = ?
-       AND member_id = ?
+       AND member_id = ? AND is_voided = 0
        AND loan_month = ?
        LIMIT 1`,
       groupId,
@@ -4549,6 +6310,20 @@ export async function updateVSLASetupRules(
       ? Number(data.insuranceContributionAmount)
       : Number(current.insurance_contribution_amount ?? 0);
 
+  const insuranceReplenishmentAmount = data.insuranceReplenishmentAmount !== undefined
+    ? Number(data.insuranceReplenishmentAmount)
+    : Number(current.insurance_replenishment_amount ?? 0);
+  if (!Number.isFinite(insuranceReplenishmentAmount) || insuranceReplenishmentAmount < 0) {
+    throw new Error('Insurance replenishment amount cannot be negative.');
+  }
+
+  const insuranceRepaymentPeriodMonths = data.insuranceRepaymentPeriodMonths !== undefined
+    ? Number(data.insuranceRepaymentPeriodMonths)
+    : Number(current.insurance_repayment_period_months ?? 1);
+  if (![1, 2, 3, 4, 6].includes(insuranceRepaymentPeriodMonths)) {
+    throw new Error('Insurance repayment period must be 1, 2, 3, 4, or 6 months.');
+  }
+
   const absenceFine =
     data.absenceFine ??
     current.absence_fine;
@@ -4586,6 +6361,11 @@ export async function updateVSLASetupRules(
       ? Number(current.allow_fines_for_loans ?? 1)
       : data.allowFinesForLoans ? 1 : 0;
 
+  const allowOtherIncomeForLoans =
+    data.allowOtherIncomeForLoans === undefined
+      ? Number(current.allow_other_income_for_loans ?? 1)
+      : data.allowOtherIncomeForLoans ? 1 : 0;
+
   const meetingFrequency =
     normalizeText(
       data.meetingFrequency ??
@@ -4605,23 +6385,30 @@ export async function updateVSLASetupRules(
     data.leadershipTermMonths ??
     current.leadership_term_months;
 
-  const shareOutEnabled =
-    data.shareOutEnabled === undefined
-      ? current.share_out_enabled
-      : data.shareOutEnabled
-        ? 1
-        : 0;
+  const shareOutDate =
+    data.shareOutDate !== undefined
+      ? data.shareOutDate
+      : current.share_out_date;
 
   const shareOutMethodology =
     data.shareOutMethodology ??
-    current.share_out_methodology ??
-    'savings_based';
+    (['by_shares', 'equal', 'hybrid'].includes(current.share_out_methodology)
+      ? current.share_out_methodology
+      : 'by_shares');
 
-  if (
-    shareOutMethodology !== 'savings_based' &&
-    shareOutMethodology !== 'share_based'
-  ) {
+  if (!['by_shares', 'equal', 'hybrid'].includes(shareOutMethodology)) {
     throw new Error('Select a valid share-out methodology.');
+  }
+
+  if (shareOutDate !== null && shareOutDate !== undefined) {
+    const dateMatch = String(shareOutDate).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const year = dateMatch ? Number(dateMatch[1]) : 0;
+    const month = dateMatch ? Number(dateMatch[2]) : 0;
+    const day = dateMatch ? Number(dateMatch[3]) : 0;
+    const parsed = dateMatch ? new Date(year, month - 1, day) : new Date(Number.NaN);
+    if (!dateMatch || Number.isNaN(parsed.getTime()) || parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) {
+      throw new Error('Share-Out Day must be a valid calendar date in YYYY-MM-DD format.');
+    }
   }
 
   if (
@@ -4826,6 +6613,8 @@ export async function updateVSLASetupRules(
        maximum_loan_repayment_period = ?,
        social_fund_contribution = ?,
        insurance_contribution_amount = ?,
+       insurance_repayment_period_months = ?,
+       insurance_replenishment_amount = ?,
        absence_fine = ?,
        late_fine = ?,
        non_insurance_contribution = ?,
@@ -4834,11 +6623,12 @@ export async function updateVSLASetupRules(
        allow_social_fund_for_loans = ?,
        allow_external_fund_for_loans = ?,
        allow_fines_for_loans = ?,
+       allow_other_income_for_loans = ?,
        meeting_frequency = ?,
        meeting_start_date = ?,
        cycle_duration_months = ?,
        leadership_term_months = ?,
-       share_out_enabled = ?,
+       share_out_date = ?,
        share_out_methodology = ?,
        updated_at = ?
      WHERE group_id = ?`,
@@ -4855,6 +6645,8 @@ export async function updateVSLASetupRules(
     maximumLoanRepaymentPeriod,
     socialFundContribution,
     insuranceContributionAmount,
+    insuranceRepaymentPeriodMonths,
+    insuranceReplenishmentAmount,
     absenceFine,
     lateFine,
     nonInsuranceContribution,
@@ -4863,11 +6655,12 @@ export async function updateVSLASetupRules(
     allowSocialFundForLoans,
     allowExternalFundForLoans,
     allowFinesForLoans,
+    allowOtherIncomeForLoans,
     meetingFrequency,
     meetingStartDate,
     cycleDurationMonths,
     leadershipTermMonths,
-    shareOutEnabled,
+    shareOutDate ?? null,
     shareOutMethodology,
     timestamp,
     groupId,
@@ -4888,6 +6681,17 @@ export async function updateVSLASetupRules(
 /* ============================================================
    MEMBERS
    ============================================================ */
+
+/** Counts every saved member row, including inactive members. This is used
+ * to decide whether a group is still a member-free draft. */
+export async function getGroupMemberCount(groupId: number): Promise<number> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ member_count: number }>(
+    `SELECT COUNT(*) AS member_count FROM members WHERE group_id = ?`,
+    groupId,
+  );
+  return Number(row?.member_count ?? 0);
+}
 
 export async function getMembersByGroupId(
   groupId: number,
@@ -4923,7 +6727,7 @@ export async function updateMemberRole(
   memberId: number,
   role: string,
 ): Promise<void> {
-  const db = await dbPromise;
+  const db = await getDatabase();
 
   await db.runAsync(
     `UPDATE members
@@ -4933,66 +6737,50 @@ export async function updateMemberRole(
     memberId,
   );
 }
-async function getNextMemberSequence(
+/**
+ * Selects a random, unused three-digit member suffix within this group.
+ * Existing and deleted numbers are both reserved, so a member number is
+ * never repeated or recycled within the same group.
+ */
+async function getRandomMemberSuffix(
   db: SQLite.SQLiteDatabase,
   groupId: number,
 ): Promise<number> {
-  const members =
-    await db.getAllAsync<{
-      member_number: string;
-    }>(
-      `SELECT member_number
-       FROM members
-       WHERE group_id = ?`,
-      groupId,
-    );
+  const members = await db.getAllAsync<{ member_number: string }>(
+    `SELECT member_number FROM members WHERE group_id = ?`,
+    groupId,
+  );
 
-  const deleted =
-    await db.getAllAsync<{
-      member_number: string;
-    }>(
-      `SELECT member_number
-       FROM deleted_member_numbers
-       WHERE group_id = ?`,
-      groupId,
-    );
+  const deleted = await db.getAllAsync<{ member_number: string }>(
+    `SELECT member_number FROM deleted_member_numbers WHERE group_id = ?`,
+    groupId,
+  );
 
   const used = new Set<number>();
 
-  for (const item of [
-    ...members,
-    ...deleted,
-  ]) {
-    const match =
-      item.member_number.match(
-        /(\d{3})$/,
-      );
-
-    if (match) {
-      used.add(Number(match[1]));
-    }
+  for (const item of [...members, ...deleted]) {
+    const match = item.member_number.match(/(\d{3})$/);
+    if (match) used.add(Number(match[1]));
   }
 
-  for (
-    let number = 1;
-    number <= 999;
-    number += 1
-  ) {
-    if (!used.has(number)) {
-      return number;
-    }
+  const available: number[] = [];
+  for (let suffix = 1; suffix <= 999; suffix += 1) {
+    if (!used.has(suffix)) available.push(suffix);
   }
 
-  throw new Error(
-    'This group has reached the 999-member limit.',
-  );
+  if (available.length === 0) {
+    throw new Error('This group has reached the 999-member number limit.');
+  }
+
+  // Random selection from the unused suffixes; no sequential allocation.
+  return available[Math.floor(Math.random() * available.length)];
 }
 
 function createMemberNumber(
   groupNumber: number,
-  sequence: number,
+  randomSuffix: number,
 ): string {
-  return `KYA${String(groupNumber).padStart(4, '0')}${String(sequence).padStart(3, '0')}`;
+  return `KYA${String(groupNumber).padStart(4, '0')}${String(randomSuffix).padStart(3, '0')}`;
 }
 
 export type RequiredMemberNextOfKin = {
@@ -5078,17 +6866,12 @@ export async function registerMember(
     throw new Error('Group not found.');
   }
 
-  const sequence =
-    await getNextMemberSequence(
-      db,
-      groupId,
-    );
+  const randomSuffix = await getRandomMemberSuffix(db, groupId);
 
-  const memberNumber =
-    createMemberNumber(
-      group.group_number,
-      sequence,
-    );
+  const memberNumber = createMemberNumber(
+    group.group_number,
+    randomSuffix,
+  );
 
   const timestamp = now();
 
@@ -5687,13 +7470,465 @@ export async function recordNextOfKinBenefit(
   );
 }
 
+
+/** Result shared by the two permanent cleanup actions. */
+export type PermanentGroupCleanupResult = {
+  deleted_rows: number;
+  preserved_members: number;
+  reset_historical_drafts?: number;
+};
+
+/**
+ * Delete a selected set of group-owned rows and all FK-dependent child rows.
+ * Uses rowid sets so child tables without group_id (collection items, etc.) are
+ * included. Only tables explicitly seeded by the caller are selected initially.
+ */
+async function permanentlyDeleteSeededRows(
+  db: SQLite.SQLiteDatabase,
+  seedQueries: Array<{ table: string; where: string; params: any[] }>,
+): Promise<number> {
+  const tableRows = await db.getAllAsync<{ name: string }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
+  );
+  const tables: string[] = tableRows.map((row) => String(row.name));
+  const tableSet = new Set(tables);
+  const selected = new Map<string, Set<number>>();
+  const foreignKeys = new Map<string, Array<{ table: string; from: string; to: string }>>();
+  for (const table of tables) {
+    selected.set(table, new Set<number>());
+    const fks = await db.getAllAsync<{ table: string; from: string; to: string }>(`PRAGMA foreign_key_list("${table}")`);
+    foreignKeys.set(table, fks.filter((fk) => tableSet.has(fk.table)));
+  }
+
+  for (const seed of seedQueries) {
+    if (!tableSet.has(seed.table)) continue;
+    const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${seed.table}")`);
+    const names = new Set(columns.map((column) => column.name));
+    const rows = await db.getAllAsync<{ __rowid: number }>(
+      `SELECT rowid AS __rowid FROM "${seed.table}" WHERE ${seed.where}`,
+      ...seed.params,
+    );
+    const set = selected.get(seed.table)!;
+    rows.forEach((row) => set.add(Number(row.__rowid)));
+  }
+
+  // Expand the selected set through FK relationships, preserving unrelated
+  // rows (including historical pipeline drafts/imports).
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const child of tables) {
+      const childSet = selected.get(child)!;
+      const childColumns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${child}")`);
+      const columnNames = new Set(childColumns.map((column) => column.name));
+      for (const fk of foreignKeys.get(child) || []) {
+        if (!columnNames.has(fk.from)) continue;
+        const parentIds = Array.from(selected.get(fk.table) || []);
+        for (let i = 0; i < parentIds.length; i += 350) {
+          const part = parentIds.slice(i, i + 350);
+          if (!part.length) continue;
+          const marks = part.map(() => '?').join(',');
+          const historicalProtection = child === 'financial_transactions'
+            ? ` AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = "financial_transactions".id)
+                AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = "financial_transactions".id)
+                AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = "financial_transactions".id)`
+            : '';
+          const found = await db.getAllAsync<{ __rowid: number }>(
+            `SELECT rowid AS __rowid FROM "${child}" WHERE "${fk.from}" IN (${marks})${historicalProtection}`, ...part,
+          );
+          for (const row of found) {
+            const id = Number(row.__rowid);
+            if (!childSet.has(id)) { childSet.add(id); changed = true; }
+          }
+        }
+      }
+    }
+  }
+
+  const remaining = new Set<string>(tables.filter((table) => (selected.get(table)?.size || 0) > 0));
+  const ordered: string[] = [];
+  while (remaining.size) {
+    let progressed = false;
+    for (const table of Array.from(remaining)) {
+      const hasChild = tables.some((child) => remaining.has(child)
+        && (foreignKeys.get(child) || []).some((fk) => fk.table === table));
+      if (!hasChild) { ordered.push(table); remaining.delete(table); progressed = true; }
+    }
+    if (!progressed) { ordered.push(...Array.from(remaining)); break; }
+  }
+
+  let deleted = 0;
+  await db.execAsync('PRAGMA defer_foreign_keys = ON;');
+  for (const table of ordered) {
+    const ids = Array.from(selected.get(table) || []);
+    for (let i = 0; i < ids.length; i += 350) {
+      const part = ids.slice(i, i + 350);
+      const marks = part.map(() => '?').join(',');
+      const result = await db.runAsync(`DELETE FROM "${table}" WHERE rowid IN (${marks})`, ...part);
+      deleted += Number(result.changes || 0);
+    }
+  }
+  return deleted;
+}
+
+/**
+ * Historical cleanup: removes old-book postings and every Home/ledger row
+ * created by those postings, but retains the imports and drafts. Existing
+ * approval rows are cleared and approved drafts are returned to the approval
+ * queue, allowing the chairperson/secretary/treasurer workflow to post them
+ * again after duplicate legacy postings have been removed.
+ */
+export async function deleteHistoricalRecordsPermanently(
+  groupId: number,
+): Promise<PermanentGroupCleanupResult> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>('SELECT id FROM groups WHERE id = ? LIMIT 1', groupId);
+  if (!group) throw new Error('Group not found.');
+  const members = await db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM members WHERE group_id = ?', groupId);
+  let deleted = 0;
+  let resetDrafts = 0;
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    const reset = await db.runAsync(
+      `UPDATE historical_migration_drafts
+       SET status = 'awaiting_verification', validation_error = '', updated_at = ?
+       WHERE group_id = ? AND status = 'approved'`, now(), groupId,
+    );
+    resetDrafts = Number(reset.changes || 0);
+    await db.runAsync(
+      `UPDATE historical_migration_imports SET status = 'awaiting_verification', updated_at = ?
+       WHERE group_id = ? AND status = 'approved'`, now(), groupId,
+    );
+    // Remove the old approval rows and their unique(draft_id) lock. The draft
+    // itself remains, ready to be approved and posted afresh.
+    await db.runAsync('DELETE FROM historical_migration_closures WHERE group_id = ?', groupId);
+
+    const seeds: Array<{ table: string; where: string; params: any[] }> = [
+      { table: 'historical_transaction_imports', where: 'group_id = ?', params: [groupId] },
+      { table: 'historical_extra_entries', where: 'group_id = ?', params: [groupId] },
+      { table: 'historical_member_loan_balances', where: 'group_id = ?', params: [groupId] },
+      { table: 'member_opening_balances', where: 'group_id = ?', params: [groupId] },
+      { table: 'onboarding_balance_audit', where: 'group_id = ?', params: [groupId] },
+      { table: 'financial_transactions', where: `group_id = ? AND (
+        id IN (SELECT transaction_id FROM historical_transaction_imports WHERE group_id = ?)
+        OR id IN (SELECT transaction_id FROM historical_extra_entries WHERE group_id = ?)
+        OR id IN (SELECT posted_transaction_id FROM historical_migration_approvals WHERE group_id = ? AND posted_transaction_id IS NOT NULL)
+      )`, params: [groupId, groupId, groupId, groupId] },
+      { table: 'historical_corrections_log', where: 'group_id = ?', params: [groupId] },
+      { table: 'historical_correction_trust', where: 'group_id = ?', params: [groupId] },
+      ];
+    deleted = await permanentlyDeleteSeededRows(db, seeds);
+    // Remove approval links for every retained draft, including approvals
+    // that had no posting id; this releases the UNIQUE(draft_id) lock.
+    await db.runAsync('DELETE FROM historical_migration_approvals WHERE group_id = ?', groupId);
+    // Rebuild account balances from the records that remain.
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+  } catch (error) {
+    try { await db.execAsync('ROLLBACK;'); } catch { /* preserve original error */ }
+    throw error;
+  }
+  return { deleted_rows: deleted, preserved_members: Number(members?.count || 0), reset_historical_drafts: resetDrafts };
+}
+
+/** Permanently deletes meeting activity while excluding historical postings. */
+export async function deleteMeetingRecordsPermanently(
+  groupId: number,
+): Promise<PermanentGroupCleanupResult> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>('SELECT id FROM groups WHERE id = ? LIMIT 1', groupId);
+  if (!group) throw new Error('Group not found.');
+  const members = await db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM members WHERE group_id = ?', groupId);
+  const meetingTables = [
+    'group_meetings', 'meeting_postponements', 'meeting_attendance', 'financial_collections',
+    'financial_collection_corrections', 'meeting_audit_records', 'meeting_loan_interest_charges',
+    'receipts',
+  ];
+  const seeds: Array<{ table: string; where: string; params: any[] }> = [];
+  for (const table of meetingTables) seeds.push({ table, where: table === 'receipts' ? 'group_id = ? AND meeting_id IS NOT NULL' : 'group_id = ?', params: [groupId] });
+  seeds.push(
+    { table: 'financial_transactions', where: `group_id = ? AND (
+      meeting_id IS NOT NULL OR id IN (
+        SELECT disbursement_transaction_id FROM loan_records WHERE group_id = ? AND meeting_id IS NOT NULL
+        UNION SELECT disbursed_transaction_id FROM loan_applications WHERE group_id = ? AND meeting_id IS NOT NULL AND disbursed_transaction_id IS NOT NULL
+      )
+    )
+      AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = financial_transactions.id)
+      AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = financial_transactions.id)
+      AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = financial_transactions.id)`, params: [groupId, groupId, groupId] },
+    { table: 'loan_interest_charges', where: `group_id = ? AND EXISTS (
+      SELECT 1 FROM loan_records lr WHERE lr.group_id = loan_interest_charges.group_id
+        AND lr.member_id = loan_interest_charges.member_id AND lr.meeting_id IS NOT NULL
+        AND loan_interest_charges.loan_month >= substr(lr.issue_date, 1, 7)
+        AND loan_interest_charges.loan_month <= substr(lr.due_date, 1, 7)
+    )`, params: [groupId] },
+    { table: 'manual_fund_entries', where: 'group_id = ? AND meeting_id IS NOT NULL', params: [groupId] },
+    { table: 'financial_collection_items', where: 'collection_id IN (SELECT id FROM financial_collections WHERE group_id = ?)', params: [groupId] },
+  );
+  let deleted = 0;
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    deleted = await permanentlyDeleteSeededRows(db, seeds);
+    // Remove any meeting-only snapshots/statement caches. Recreated naturally
+    // from live records by the normal app flows.
+    for (const table of ['member_statement_records', 'member_passbook_records']) {
+      const cols = await db.getAllAsync<{ name: string }>(`PRAGMA table_info("${table}")`);
+      const names = new Set(cols.map((c) => c.name));
+      if (names.has('group_id') && names.has('meeting_id')) {
+        await db.runAsync(`DELETE FROM "${table}" WHERE group_id = ? AND meeting_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = "${table}".transaction_id)`, groupId);
+      }
+    }
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+  } catch (error) {
+    try { await db.execAsync('ROLLBACK;'); } catch { /* preserve original error */ }
+    throw error;
+  }
+  return { deleted_rows: deleted, preserved_members: Number(members?.count || 0) };
+}
+
 export type HomeDashboardSummary = FinancialSummary & {
+  /** Cash physically in the box: the figure sent in meeting messages. */
+  moneyInBox: number;
   loansOut: number;
+  outstandingFines: number;
   members: number;
   currency: string;
   openMeetingId: number | null;
   lastClosedMeetingId: number | null;
+  // Old-book (historical) figures, from the same function Check All Records uses.
+  historical: HistoricalChecklistTotals;
+  totalPaid: number;
+  // true = Home shows the old-book totals (no meeting has sat yet).
+  baselineMode: boolean;
+  // true = old-book entries exist but NONE is confirmed yet: Home shows PENDING.
+  historicalPending: boolean;
+  loanFundPending: boolean;
+  fundBreakdown: FundBreakdown | null;
 };
+
+/**
+ * One-time, audit-preserving cleanup of meeting activity that existed before
+ * the group's fresh migration cycle. Rows are retained; financial transactions
+ * are reversed and old loan records/schedules/interest are marked void.
+ * The per-group log prevents a second tap from voiding future meetings.
+ */
+export type ClearOldMeetingDataResult = {
+  already_cleared: boolean;
+  transactions_reversed: number;
+  loans_cancelled: number;
+};
+
+export async function clearOldMeetingTransactions(
+  groupId: number,
+): Promise<ClearOldMeetingDataResult> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>(
+    'SELECT id FROM groups WHERE id = ? LIMIT 1', groupId,
+  );
+  if (!group) throw new Error('Group not found.');
+
+  const previous = await db.getFirstAsync<{
+    old_meeting_data_cleared_at: string | null;
+    old_meeting_data_clear_transactions: number;
+    old_meeting_data_clear_loans: number;
+  }>(
+    `SELECT old_meeting_data_cleared_at, old_meeting_data_clear_transactions,
+            old_meeting_data_clear_loans FROM groups WHERE id = ? LIMIT 1`,
+    groupId,
+  );
+  if (previous?.old_meeting_data_cleared_at) {
+    return {
+      already_cleared: true,
+      transactions_reversed: Number(previous.old_meeting_data_clear_transactions) || 0,
+      loans_cancelled: Number(previous.old_meeting_data_clear_loans) || 0,
+    };
+  }
+
+  const timestamp = now();
+  const reversalReason = 'Cleared old meeting data before fresh migration';
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    // Re-check inside the transaction so the action remains one-time per group.
+    const raced = await db.getFirstAsync<{
+      old_meeting_data_cleared_at: string | null;
+      old_meeting_data_clear_transactions: number;
+      old_meeting_data_clear_loans: number;
+    }>(
+      `SELECT old_meeting_data_cleared_at, old_meeting_data_clear_transactions,
+              old_meeting_data_clear_loans FROM groups WHERE id = ? LIMIT 1`,
+      groupId,
+    );
+    if (raced?.old_meeting_data_cleared_at) {
+      await db.execAsync('COMMIT;');
+      return {
+        already_cleared: true,
+        transactions_reversed: Number(raced.old_meeting_data_clear_transactions) || 0,
+        loans_cancelled: Number(raced.old_meeting_data_clear_loans) || 0,
+      };
+    }
+
+    // Historical migration postings and historical fine/insurance entries are
+    // explicitly excluded, even if a legacy row happens to carry a meeting_id.
+    const transactionCount = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count
+       FROM financial_transactions ft
+       WHERE ft.group_id = ? AND ft.meeting_id IS NOT NULL AND ft.reversed = 0
+         AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = ft.id)`,
+      groupId,
+    );
+    const loanCount = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count
+       FROM loan_records lr
+       WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_transaction_imports h
+           WHERE h.transaction_id = lr.disbursement_transaction_id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_approvals a
+           WHERE a.posted_transaction_id = lr.disbursement_transaction_id
+         )`,
+      groupId,
+    );
+
+    await db.runAsync(
+      `UPDATE financial_transactions AS ft
+       SET reversed = 1, reversal_reason = ?
+       WHERE ft.group_id = ? AND ft.meeting_id IS NOT NULL AND ft.reversed = 0
+         AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = ft.id)
+         AND NOT EXISTS (SELECT 1 FROM historical_extra_entries e WHERE e.transaction_id = ft.id)`,
+      reversalReason, groupId,
+    );
+
+    await db.runAsync(
+      `UPDATE loan_records
+       SET status = 'cancelled', updated_at = ?
+       WHERE group_id = ? AND meeting_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_transaction_imports h
+           WHERE h.transaction_id = loan_records.disbursement_transaction_id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_approvals a
+           WHERE a.posted_transaction_id = loan_records.disbursement_transaction_id
+         )`,
+      timestamp, groupId,
+    );
+
+    // Keep schedule and interest rows for audit, but prevent them being used by
+    // future repayment and interest calculations.
+    await db.runAsync(
+      `UPDATE loan_repayment_schedule SET is_voided = 1, updated_at = ?
+       WHERE loan_id IN (
+         SELECT lr.id FROM loan_records lr
+         WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = lr.disbursement_transaction_id)
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = lr.disbursement_transaction_id)
+       )`,
+      timestamp, groupId,
+    );
+    await db.runAsync(
+      `UPDATE loan_interest_schedule_dates SET is_voided = 1
+       WHERE loan_id IN (
+         SELECT lr.id FROM loan_records lr
+         WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = lr.disbursement_transaction_id)
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = lr.disbursement_transaction_id)
+       )`,
+      groupId,
+    );
+    await db.runAsync(
+      `UPDATE loan_contract_interest_charges SET is_voided = 1
+       WHERE group_id = ? AND loan_id IN (
+         SELECT lr.id FROM loan_records lr
+         WHERE lr.group_id = ? AND lr.meeting_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h WHERE h.transaction_id = lr.disbursement_transaction_id)
+           AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a WHERE a.posted_transaction_id = lr.disbursement_transaction_id)
+       )`,
+      groupId, groupId,
+    );
+    // This table has meeting_id/member_id but no loan_id. Void only charges
+    // whose meeting and member match a qualifying cancelled old meeting loan.
+    // Historical loan disbursements are excluded by the same checks used above.
+    await db.runAsync(
+      `UPDATE meeting_loan_interest_charges AS mic
+       SET is_voided = 1
+       WHERE mic.group_id = ?
+         AND EXISTS (
+           SELECT 1
+           FROM loan_records lr
+           WHERE lr.group_id = mic.group_id
+             AND lr.meeting_id = mic.meeting_id
+             AND lr.member_id = mic.member_id
+             AND lr.meeting_id IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_transaction_imports h
+               WHERE h.transaction_id = lr.disbursement_transaction_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_migration_approvals a
+               WHERE a.posted_transaction_id = lr.disbursement_transaction_id
+             )
+         )`,
+      groupId,
+    );
+
+    // This legacy monthly table has no loan_id or meeting_id. Match by member
+    // and the loan's issue/due month window, and exclude historical loans.
+    await db.runAsync(
+      `UPDATE loan_interest_charges AS lic
+       SET is_voided = 1
+       WHERE lic.group_id = ?
+         AND EXISTS (
+           SELECT 1
+           FROM loan_records lr
+           WHERE lr.group_id = lic.group_id
+             AND lr.member_id = lic.member_id
+             AND lr.meeting_id IS NOT NULL
+             AND lic.loan_month >= substr(lr.issue_date, 1, 7)
+             AND lic.loan_month <= substr(lr.due_date, 1, 7)
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_transaction_imports h
+               WHERE h.transaction_id = lr.disbursement_transaction_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM historical_migration_approvals a
+               WHERE a.posted_transaction_id = lr.disbursement_transaction_id
+             )
+         )`,
+      groupId,
+    );
+
+    const transactionsReversed = Number(transactionCount?.count) || 0;
+    const loansCancelled = Number(loanCount?.count) || 0;
+    await db.runAsync(
+      `UPDATE groups
+       SET old_meeting_data_cleared_at = ?,
+           old_meeting_data_clear_transactions = ?,
+           old_meeting_data_clear_loans = ?
+       WHERE id = ?`,
+      timestamp, transactionsReversed, loansCancelled, groupId,
+    );
+
+    // Rebuild account balances from active transactions plus eligible opening
+    // savings. getHomeDashboardSummary then reads the same canonical totals.
+    await recalculateFinancialAccountsForGroup(db, groupId);
+    await db.execAsync('COMMIT;');
+    return {
+      already_cleared: false,
+      transactions_reversed: transactionsReversed,
+      loans_cancelled: loansCancelled,
+    };
+  } catch (error) {
+    await db.execAsync('ROLLBACK;');
+    throw error;
+  }
+}
 
 export async function getHomeDashboardSummary(
   groupId: number,
@@ -5701,70 +7936,87 @@ export async function getHomeDashboardSummary(
   const db = await getDatabase();
   const group = await getGroupById(groupId);
   if (!group) throw new Error('Group not found.');
-  const financial = await getFinancialSummary(groupId);
   const members = await db.getFirstAsync<{ count: number }>(
     `SELECT COUNT(*) AS count FROM members WHERE group_id = ? AND status = 'active'`,
     groupId,
   );
-
-  // Loans Out is the actual outstanding amount owed by members.
-  // It is NOT the Loan Fund balance.
-  const outstandingLoans = await db.getFirstAsync<{ total: number }>(
-    `SELECT COALESCE(SUM(balance), 0) AS total
-     FROM (
-       SELECT m.id, MAX(0,
-         COALESCE((SELECT SUM(ABS(ft.amount))
-           FROM financial_transactions ft
-           WHERE ft.group_id = ?
-             AND ft.member_id = m.id
-             AND ft.account_type = 'loan_fund'
-             AND ft.transaction_type = 'loan_issued'
-             AND ft.reversed = 0), 0)
-         + COALESCE((SELECT SUM(lic.interest_amount)
-           FROM loan_interest_charges lic
-           WHERE lic.group_id = ?
-             AND lic.member_id = m.id), 0)
-         + COALESCE((SELECT SUM(lr.total_interest)
-           FROM loan_records lr
-           JOIN financial_transactions lft ON lft.id = lr.disbursement_transaction_id
-           WHERE lr.group_id = ? AND lr.member_id = m.id
-             AND lr.status != 'cancelled' AND lft.reversed = 0), 0)
-         + COALESCE((SELECT SUM(mlic.interest_amount)
-           FROM meeting_loan_interest_charges mlic
-           WHERE mlic.group_id = ? AND mlic.member_id = m.id), 0)
-         - COALESCE((SELECT SUM(ft2.amount)
-           FROM financial_transactions ft2
-           WHERE ft2.group_id = ?
-             AND ft2.member_id = m.id
-             AND ft2.account_type = 'loan_repayment'
-             AND ft2.transaction_type = 'loan_repayment'
-             AND ft2.reversed = 0), 0)
-       ) AS balance
-       FROM members m
-       WHERE m.group_id = ?
-         AND m.status = 'active'
-     )`,
-    groupId,
-    groupId,
-    groupId,
-    groupId,
-    groupId,
-    groupId,
-  );
-
-  const loansOut = Number(outstandingLoans?.total) || 0;
   const open = await getOpenMeeting(groupId);
   const closed = await getLastConcludedMeeting(groupId);
-  return {
-    ...financial,
-    // Fund Balance is the cash currently available in the box plus the
-    // outstanding amount members still owe. Expenditure is reported separately.
-    fundBalance: financial.loanFund + loansOut,
-    loansOut,
+
+  // Old-book totals come from the SAME function as Check All Records,
+  // and count CONFIRMED records only. Live Home balances are recalculated by
+  // getFinancialSummary/getTotalFund from financial_transactions WHERE
+  // reversed = 0, plus eligible member_opening_balances. Reversed old-meeting
+  // rows remain stored for audit but cannot contribute to Home totals.
+  const historical = await getHistoricalChecklistTotals(groupId);
+  const meetingRow = await db.getFirstAsync<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM group_meetings WHERE group_id = ?', groupId,
+  );
+  // Until the first meeting sits, Home reads the old book (confirmed) and nothing else.
+  const baselineMode = historical.records > 0 && Number(meetingRow?.c) === 0;
+  const totalFund = await getTotalFund(groupId);
+  const insuranceAccount = await getFinancialAccount(groupId, 'insurance_fund');
+
+  const common = {
+    moneyInBox: moneyInBox(totalFund, insuranceAccount?.balance),
     members: Number(members?.count) || 0,
     currency: group.currency || 'UGX',
     openMeetingId: open?.id ?? null,
     lastClosedMeetingId: closed?.id ?? null,
+    historical,
+    totalPaid: historical.paid,
+  };
+
+  if (baselineMode) {
+    // Historical and live ledger views use the same posted financial accounts.
+    // Unconfirmed drafts are not posted into these accounts.
+    const financial = await getFinancialSummary(groupId);
+    const historicalPending = historical.historicalPending;
+    const breakdown = historical.fund;
+    const loanFundPending = breakdown.loanFundPending;
+    return {
+      savings: financial.savings,
+      loanFund: totalFund.loanFund,
+      loanRepayment: financial.loanRepayment,
+      socialFund: financial.socialFund,
+      fines: financial.fines,
+      externalFund: financial.externalFund,
+      expenditureFund: financial.expenditureFund,
+      insuranceFund: financial.insuranceFund,
+      fundBalance: totalFund.totalFund,
+      loansOut: totalFund.loansOut,
+      outstandingFines: 0,
+      ...common,
+      baselineMode: true,
+      historicalPending,
+      loanFundPending,
+      fundBreakdown: breakdown,
+    };
+  }
+
+  const financial = await getFinancialSummary(groupId);
+
+  const loansOut = totalFund.loansOut;
+  const fineTotals = await db.getFirstAsync<{ assessed: number; paid: number }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN transaction_type = 'fine' THEN amount ELSE 0 END), 0) AS assessed,
+       COALESCE(SUM(CASE WHEN transaction_type = 'fine_payment' THEN amount ELSE 0 END), 0) AS paid
+     FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'fines' AND reversed = 0`, groupId,
+  );
+  const outstandingFines = Math.max(0, Number(fineTotals?.assessed ?? 0) - Number(fineTotals?.paid ?? 0));
+  return {
+    ...financial,
+    // One canonical formula shared with Financial Summary.
+    fundBalance: totalFund.totalFund,
+    loanFund: totalFund.loanFund,
+    loansOut,
+    outstandingFines,
+    ...common,
+    baselineMode: false,
+    historicalPending: false,
+    loanFundPending: false,
+    fundBreakdown: null,
   };
 }
 
@@ -6053,6 +8305,140 @@ export async function getMemberPassbookDashboardData(
     groupInsuranceBalance: Number(groupSummary.insuranceFund || 0),
     activity,
   };
+}
+
+/** Build a Cloudflare passbook snapshot from the existing SQLite ledger.
+ * The administrator's authenticated sync action uploads this snapshot; amounts
+ * are derived here from the app's canonical financial helpers and ledger rows.
+ */
+export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
+  groupSummary: Record<string, string | number>;
+  members: Array<Record<string, unknown>>;
+}> {
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ group_number: number; group_name: string; currency: string }>(
+    `SELECT group_number, group_name, currency FROM groups WHERE id = ? LIMIT 1`, groupId,
+  );
+  if (!group) throw new Error('Group was not found.');
+  const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string }>(
+    `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
+  );
+  const financial = await getFinancialSummary(groupId);
+  // Profit per share travels to each member's passbook as one summary row
+  // (type 'profit_summary'). A failure here must never block the sync.
+  let profitSummary: ProfitPerShareSummary | null = null;
+  try { profitSummary = await getGroupProfitPerShare(groupId); } catch { profitSummary = null; }
+  const activeMembers = members.filter((m) => m.status === 'active');
+  let outstandingLoansUgx = 0;
+  const memberSnapshots: Array<Record<string, unknown>> = [];
+  for (const member of activeMembers) {
+    const [savings, loan, dueDate, txs] = await Promise.all([
+      getMemberSavings(groupId, Number(member.id)),
+      getMemberLoanBalance(groupId, Number(member.id)),
+      getMemberLoanDueDate(groupId, Number(member.id)),
+      db.getAllAsync<{ id: number; transaction_type: string; amount: number; reason: string; created_at: string }>(
+        `SELECT id, transaction_type, amount, reason, created_at FROM financial_transactions
+         WHERE group_id = ? AND member_id = ? AND reversed = 0 ORDER BY created_at DESC, id DESC LIMIT 500`,
+        groupId, Number(member.id),
+      ),
+    ]);
+    outstandingLoansUgx += Math.max(0, Number(loan.balance || 0));
+    memberSnapshots.push({
+      memberNumber: member.member_number,
+      memberName: member.full_name,
+      totalSavingsUgx: Math.max(0, Math.round(savings)),
+      loanBalanceUgx: Math.max(0, Math.round(loan.balance || 0)),
+      loanDueDate: dueDate,
+      transactions: [
+        ...(() => {
+          const row = profitSummary?.members.find((p) => p.memberId === Number(member.id));
+          if (!profitSummary || !row) return [];
+          return [{
+            transactionId: `PPS-${groupId}-${member.id}`,
+            transactionType: 'profit_summary',
+            amountUgx: Math.max(0, Math.round(row.profit)),
+            // Kept under the Worker's 240-character description limit.
+            description: JSON.stringify({
+              v: 1, sh: row.shares, ts: profitSummary.totalShares,
+              pps: Math.round(profitSummary.profitPerShare * 100) / 100,
+              p: row.profit, sv: row.savings,
+              pay: profitSummary.isShareOutDay ? 1 : 0, d: profitSummary.shareOutDate,
+            }),
+            transactionDate: new Date().toISOString(),
+          }];
+        })(),
+        ...txs.map((tx) => ({
+          transactionId: String(tx.id), transactionType: tx.transaction_type,
+          amountUgx: Math.max(0, Math.round(Math.abs(Number(tx.amount) || 0))),
+          description: tx.reason || '', transactionDate: tx.created_at,
+        })),
+      ],
+    });
+  }
+  const now = new Date();
+  const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const previousDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const previousMonth = `${previousDate.getFullYear()}-${String(previousDate.getMonth() + 1).padStart(2, '0')}`;
+  const expenditureRows = await db.getAllAsync<{ period: string; total: number }>(
+    `SELECT substr(created_at, 1, 7) AS period, COALESCE(SUM(ABS(amount)), 0) AS total
+     FROM financial_transactions
+     WHERE group_id = ? AND reversed = 0 AND account_type = 'expenditure_fund'
+     GROUP BY substr(created_at, 1, 7)`, groupId,
+  );
+  const expenditureByMonth = new Map(expenditureRows.map((r) => [r.period, Math.round(Number(r.total) || 0)]));
+  const registeredCount = members.length;
+  return {
+    groupSummary: {
+      groupNumber: String(group.group_number), groupName: group.group_name,
+      currency: group.currency || 'UGX',
+      totalSavingsUgx: Math.max(0, Math.round(financial.savings)),
+      // financial.loanFund is the reconciled cash balance available in the loan account.
+      availableLoanFundUgx: Math.max(0, Math.round(financial.loanFund)),
+      outstandingLoansUgx: Math.max(0, Math.round(outstandingLoansUgx)),
+      insuranceFundUgx: Math.max(0, Math.round(financial.insuranceFund)),
+      finesFundUgx: Math.max(0, Math.round(financial.fines)),
+      registeredMembers: registeredCount, activeMembers: activeMembers.length,
+      totalExpenditureUgx: expenditureByMonth.get(currentMonth) || 0,
+      previousPeriodExpenditureUgx: expenditureByMonth.get(previousMonth) || 0,
+      reportingPeriod: currentMonth, previousReportingPeriod: previousMonth,
+    },
+    members: memberSnapshots,
+  };
+}
+
+export type CloudActivationMember = {
+  id: number;
+  member_number: string;
+  full_name: string;
+  has_pin: boolean;
+};
+
+/** Active members of a group, with whether each already has a local PIN.
+ * Only members with a PIN can be given a cloud account. */
+export async function listMembersForCloudActivation(
+  groupId: number,
+): Promise<CloudActivationMember[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{
+    id: number;
+    member_number: string;
+    full_name: string;
+    passcode_hash: string | null;
+  }>(
+    `SELECT m.id, m.member_number, m.full_name, c.passcode_hash
+     FROM members m
+     LEFT JOIN member_credentials c ON c.member_id = m.id
+     WHERE m.group_id = ? AND m.status = 'active'
+     ORDER BY m.member_number, m.id`,
+    groupId,
+  );
+
+  return rows.map((row) => ({
+    id: Number(row.id),
+    member_number: row.member_number,
+    full_name: row.full_name,
+    has_pin: Boolean(row.passcode_hash),
+  }));
 }
 
 /* ============================================================
@@ -6682,6 +9068,50 @@ export async function recordSavings(
   }
 
   /*
+   * Enforce the group's saved maximum shares for this specific meeting.
+   * The limit is cumulative across all savings entries for this member in
+   * this meeting, so splitting a contribution into several transactions
+   * cannot bypass the rule. Reversed transactions are excluded.
+   */
+  const setupRules = await getVSLASetupRules(groupId);
+  const shareValue = Number(setupRules?.share_value ?? 0);
+  const maximumShares = Number(setupRules?.maximum_shares_per_meeting ?? 0);
+
+  if (!Number.isFinite(shareValue) || shareValue <= 0) {
+    throw new Error('The group share value is not configured correctly. Please check Setup Rules.');
+  }
+  if (!Number.isFinite(maximumShares) || maximumShares <= 0) {
+    throw new Error('The maximum shares per meeting is not configured correctly. Please check Setup Rules.');
+  }
+
+  const maximumAmount = shareValue * maximumShares;
+  const savedThisMeeting = await db.getFirstAsync<{ total: number | null }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM financial_transactions
+     WHERE group_id = ?
+       AND member_id = ?
+       AND meeting_id = ?
+       AND account_type = 'savings'
+       AND transaction_type = 'savings_contribution'
+       AND reversed = 0`,
+    groupId,
+    memberId,
+    activeMeetingId,
+  );
+
+  const alreadySaved = Number(savedThisMeeting?.total ?? 0);
+  const remainingAllowance = Math.max(0, maximumAmount - alreadySaved);
+  const proposedTotal = alreadySaved + amount;
+
+  if (proposedTotal > maximumAmount + 0.000001) {
+    const money = (value: number) => `${cur()} ${Math.round(value).toLocaleString()}`;
+    throw new Error(
+      `Maximum savings reached for this meeting. The group allows ${maximumShares} shares (${money(maximumAmount)}) per meeting. ` +
+      `This member has already saved ${money(alreadySaved)} and can save only ${money(remainingAllowance)} more in this meeting.`,
+    );
+  }
+
+  /*
    * Savings are independent of attendance. A member may save even when
    * marked absent. Roll call still starts the meeting and remains available
    * for fines, records and other meeting rules.
@@ -7149,6 +9579,7 @@ export async function disburseApprovedLoanApplication(
       contractInterestPeriod === 'per month' ? 1 : 0, timestamp, timestamp,
     );
     const loanId = contract.lastInsertRowId;
+    await db.runAsync('UPDATE loan_records SET ticket_no = ? WHERE id = ?', `LOAN-${String(loanId).padStart(7, '0')}`, loanId);
     await db.runAsync(
       `UPDATE loan_interest_schedule_dates SET loan_id = ? WHERE application_id = ? AND loan_id IS NULL`,
       loanId, applicationId,
@@ -7315,6 +9746,7 @@ export async function createLoanContract(
       contractInterestPeriod === 'per month' ? 1 : 0, timestamp, timestamp,
     );
     const loanId = inserted.lastInsertRowId;
+    await db.runAsync('UPDATE loan_records SET ticket_no = ? WHERE id = ?', `LOAN-${String(loanId).padStart(7, '0')}`, loanId);
     for (let index = 0; index < schedule.length; index += 1) {
       const item = schedule[index];
       await db.runAsync(
@@ -7600,12 +10032,16 @@ export async function refreshLoanApplicationDecision(applicationId: number): Pro
   );
   const totalGuarantors = Number(guarantors?.total ?? 0);
   const verifiedGuarantors = Number(guarantors?.verified ?? 0);
+  const borrowerSignature = await db.getFirstAsync<{ borrower_passcode_verified: number }>(
+    'SELECT borrower_passcode_verified FROM loan_applications WHERE id = ? LIMIT 1', applicationId,
+  );
+  const borrowerSignatureMet = Number(borrowerSignature?.borrower_passcode_verified ?? 0) === 1;
   const guarantorRequirementsMet = totalGuarantors > 0
     ? verifiedGuarantors === totalGuarantors
     : !Number(policy.require_guarantor);
   let status: 'pending' | 'approved' | 'rejected' = 'pending';
   if (Number(rejected?.count ?? 0) > 0) status = 'rejected';
-  else if ((!Number(policy.require_committee_approval) || Number(approvals?.count ?? 0) >= Number(policy.minimum_committee_approvals)) && guarantorRequirementsMet) status = 'approved';
+  else if (borrowerSignatureMet && (!Number(policy.require_committee_approval) || Number(approvals?.count ?? 0) >= Number(policy.minimum_committee_approvals)) && guarantorRequirementsMet) status = 'approved';
   if (status !== 'pending') {
     const timestamp = now();
     await db.runAsync('UPDATE loan_applications SET status = ?, reviewed_at = ?, updated_at = ? WHERE id = ? AND status = \'pending\'', status, timestamp, timestamp, applicationId);
@@ -7621,7 +10057,30 @@ export async function getLoanContract(loanId: number): Promise<LoanContractRecor
 
 export async function getLoanRepaymentSchedule(loanId: number): Promise<Array<Record<string, unknown>>> {
   const db = await getDatabase();
-  return db.getAllAsync(`SELECT * FROM loan_repayment_schedule WHERE loan_id = ? ORDER BY installment_number`, loanId);
+  return db.getAllAsync(`SELECT * FROM loan_repayment_schedule WHERE loan_id = ? AND is_voided = 0 ORDER BY installment_number`, loanId);
+}
+
+export async function saveLoanBorrowerSignature(
+  applicationId: number,
+  borrowerMemberId: number,
+  passcode: string,
+): Promise<void> {
+  const db = await getDatabase();
+  const application = await db.getFirstAsync<{ id: number; group_id: number; member_id: number; status: string }>(
+    'SELECT id, group_id, member_id, status FROM loan_applications WHERE id = ? LIMIT 1', applicationId,
+  );
+  if (!application) throw new Error('Loan application not found.');
+  if (application.status !== 'pending') throw new Error('This loan application is no longer awaiting signatures.');
+  if (borrowerMemberId !== application.member_id) throw new Error('Only the borrower can sign this loan agreement.');
+  const verification = await verifyMemberPasscode(borrowerMemberId, application.group_id, passcode);
+  if (!verification.success) throw new Error('Borrower passcode could not be verified.');
+  const timestamp = now();
+  await db.runAsync(
+    `UPDATE loan_applications SET borrower_passcode_verified = 1, borrower_signed_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'`,
+    timestamp, timestamp, applicationId,
+  );
+  await addLoanAudit(db, application.group_id, null, borrowerMemberId, 'borrower_signed_loan_agreement', { applicationId, signatureMethod: 'member_passcode' });
+  await refreshLoanApplicationDecision(applicationId);
 }
 
 export async function saveLoanGuarantorSignature(
@@ -7635,7 +10094,13 @@ export async function saveLoanGuarantorSignature(
     'SELECT id, group_id, member_id, status FROM loan_applications WHERE id = ? LIMIT 1', applicationId,
   );
   if (!application) throw new Error('Loan application not found.');
-  if (application.status !== 'pending') throw new Error('Guarantors can only sign while the loan application is pending.');
+  if (application.status !== 'pending') {
+    const alreadySigned = await db.getFirstAsync<{ passcode_verified: number }>(
+      `SELECT passcode_verified FROM loan_guarantors WHERE application_id = ? AND guarantor_member_id = ? AND status = 'active' LIMIT 1`, applicationId, guarantorMemberId,
+    );
+    if (Number(alreadySigned?.passcode_verified ?? 0) === 1) return 0;
+    throw new Error('This loan application is no longer awaiting guarantor signatures.');
+  }
   if (guarantorMemberId === application.member_id) throw new Error('The borrower cannot guarantee their own loan.');
   if (!Number.isFinite(guaranteeAmount) || guaranteeAmount <= 0) throw new Error('Guarantee amount must be greater than zero.');
   const guarantor = await db.getFirstAsync<{ id: number; group_id: number; status: string }>(
@@ -7673,6 +10138,52 @@ export async function saveLoanGuarantorSignature(
   await addLoanAudit(db, application.group_id, null, guarantorMemberId, 'guarantor_signed', { applicationId, guarantorMemberId, guaranteeAmount, signatureMethod: 'member_passcode' });
   await refreshLoanApplicationDecision(applicationId);
   return result.lastInsertRowId;
+}
+
+export async function replaceLoanApplicationGuarantor(
+  applicationId: number,
+  oldGuarantorMemberId: number,
+  newGuarantorMemberId: number,
+): Promise<void> {
+  const db = await getDatabase();
+  if (oldGuarantorMemberId === newGuarantorMemberId) throw new Error('Choose a different replacement guarantor.');
+  const application = await db.getFirstAsync<{ id: number; group_id: number; member_id: number; status: string }>(
+    'SELECT id, group_id, member_id, status FROM loan_applications WHERE id = ? LIMIT 1', applicationId,
+  );
+  if (!application) throw new Error('Loan application not found.');
+  if (application.status !== 'pending') throw new Error('Only a pending loan application can have a guarantor replaced.');
+  if (newGuarantorMemberId === application.member_id) throw new Error('The borrower cannot guarantee their own loan.');
+  const oldGuarantor = await db.getFirstAsync<{ id: number; guarantee_amount: number; passcode_verified: number; status: string }>(
+    `SELECT id, guarantee_amount, passcode_verified, status FROM loan_guarantors WHERE application_id = ? AND guarantor_member_id = ? LIMIT 1`,
+    applicationId, oldGuarantorMemberId,
+  );
+  if (!oldGuarantor || oldGuarantor.status !== 'active') throw new Error('The selected guarantor is no longer active on this application.');
+  if (Number(oldGuarantor.passcode_verified) === 1) throw new Error('A guarantor who has already signed cannot be replaced.');
+  const replacement = await db.getFirstAsync<{ id: number; group_id: number; status: string }>(
+    'SELECT id, group_id, status FROM members WHERE id = ? LIMIT 1', newGuarantorMemberId,
+  );
+  if (!replacement || Number(replacement.group_id) !== Number(application.group_id) || replacement.status !== 'active') {
+    throw new Error('Choose an active member from the same VSLA group.');
+  }
+  const alreadySelected = await db.getFirstAsync<{ id: number }>(
+    `SELECT id FROM loan_guarantors WHERE application_id = ? AND guarantor_member_id = ? AND status = 'active' LIMIT 1`,
+    applicationId, newGuarantorMemberId,
+  );
+  if (alreadySelected) throw new Error('This member is already selected as a guarantor.');
+  const timestamp = now();
+  await db.runAsync(
+    `UPDATE loan_guarantors SET status = 'released', updated_at = ? WHERE id = ? AND passcode_verified = 0`,
+    timestamp, oldGuarantor.id,
+  );
+  await db.runAsync(
+    `INSERT INTO loan_guarantors (application_id, group_id, guarantor_member_id, guarantee_amount, signature_method, passcode_verified, signed_at, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'member_passcode', 0, NULL, 'active', ?, ?)`,
+    applicationId, application.group_id, newGuarantorMemberId, Number(oldGuarantor.guarantee_amount), timestamp, timestamp,
+  );
+  await addLoanAudit(db, application.group_id, null, newGuarantorMemberId, 'loan_guarantor_replaced', {
+    applicationId, replacedMemberId: oldGuarantorMemberId, replacementMemberId: newGuarantorMemberId,
+  });
+  await refreshLoanApplicationDecision(applicationId);
 }
 
 export async function assignLoanCommitteeMember(
@@ -7871,6 +10382,140 @@ export async function isLoanDisbursementFrozen(groupId: number, memberId?: numbe
   return Boolean(row);
 }
 
+/**
+ * One-time, idempotent migration for repayment transactions created before
+ * principal/interest components were stored on each ledger row. It replays
+ * repayments in chronological order against the original installment schedule
+ * (interest first, then principal), and uses legacy loan interest records only
+ * for amounts not represented by a schedule.
+ */
+async function migrateHistoricalLoanRepaymentSplits(db: SQLite.SQLiteDatabase): Promise<void> {
+  const groups = await db.getAllAsync<{ id: number }>(
+    `SELECT id FROM groups WHERE loan_repayment_split_migrated_at IS NULL ORDER BY id`,
+  );
+  for (const group of groups) {
+    await db.execAsync('BEGIN TRANSACTION;');
+    try {
+      const members = await db.getAllAsync<{ member_id: number }>(
+        `SELECT DISTINCT member_id FROM financial_transactions
+         WHERE group_id = ? AND account_type = 'loan_repayment'
+           AND transaction_type = 'loan_repayment' AND reversed = 0
+           AND member_id IS NOT NULL ORDER BY member_id`, group.id,
+      );
+      for (const member of members) {
+        const memberId = Number(member.member_id);
+        const schedule = await db.getAllAsync<{
+          id: number; issue_date: string; due_date: string;
+          interest_due: number; principal_due: number;
+        }>(
+          `SELECT s.id, lr.issue_date, s.due_date, s.interest_due, s.principal_due
+           FROM loan_repayment_schedule s
+           JOIN loan_records lr ON lr.id = s.loan_id
+           JOIN financial_transactions disbursement ON disbursement.id = lr.disbursement_transaction_id
+           WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status <> 'cancelled'
+             AND disbursement.reversed = 0 AND s.is_voided = 0
+           ORDER BY lr.issue_date ASC, s.due_date ASC, s.installment_number ASC, s.id ASC`,
+          group.id, memberId,
+        );
+        const scheduleInterest = schedule.reduce((sum, row) => sum + Math.max(0, Number(row.interest_due) || 0), 0);
+        const schedulePrincipal = schedule.reduce((sum, row) => sum + Math.max(0, Number(row.principal_due) || 0), 0);
+
+        const totalInterestRow = await db.getFirstAsync<{ total: number }>(
+          `SELECT
+             COALESCE((SELECT SUM(lic.interest_amount) FROM loan_interest_charges lic
+               WHERE lic.group_id = ? AND lic.member_id = ? AND lic.is_voided = 0), 0)
+             + COALESCE((SELECT SUM(lr.total_interest) FROM loan_records lr
+               JOIN financial_transactions d ON d.id = lr.disbursement_transaction_id
+               WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status <> 'cancelled' AND d.reversed = 0), 0)
+             + COALESCE((SELECT SUM(mlic.interest_amount) FROM meeting_loan_interest_charges mlic
+               WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.is_voided = 0), 0)
+             + COALESCE((SELECT SUM(hi.historical_interest) FROM historical_transaction_imports hi
+               WHERE hi.group_id = ? AND hi.member_id = ? AND hi.historical_type = 'loan_disbursement'
+                 AND COALESCE(hi.is_deleted, 0) = 0), 0) AS total`,
+          group.id, memberId, group.id, memberId, group.id, memberId, group.id, memberId,
+        );
+        const issuedRow = await db.getFirstAsync<{ total: number }>(
+          `SELECT COALESCE(SUM(ABS(amount)), 0) AS total FROM financial_transactions
+           WHERE group_id = ? AND member_id = ? AND account_type = 'loan_fund'
+             AND transaction_type = 'loan_issued' AND reversed = 0`, group.id, memberId,
+        );
+        const openingRow = await db.getFirstAsync<{ total: number }>(
+          `SELECT COALESCE(opening_loan_balance, 0) AS total FROM member_opening_balances
+           WHERE group_id = ? AND member_id = ? LIMIT 1`, group.id, memberId,
+        );
+        const legacyInterest = Math.max(0, (Number(totalInterestRow?.total) || 0) - scheduleInterest);
+        const legacyPrincipal = Math.max(0, (Number(issuedRow?.total) || 0) + (Number(openingRow?.total) || 0) - schedulePrincipal);
+        let remainingLegacyInterest = legacyInterest;
+        let remainingLegacyPrincipal = legacyPrincipal;
+        const remainingSchedule = schedule.map(row => ({
+          id: Number(row.id),
+          issueDate: String(row.issue_date || '').slice(0, 10),
+          interest: Math.max(0, Number(row.interest_due) || 0),
+          principal: Math.max(0, Number(row.principal_due) || 0),
+        }));
+        const repayments = await db.getAllAsync<{ id: number; amount: number; created_at: string }>(
+          `SELECT id, amount, created_at FROM financial_transactions
+           WHERE group_id = ? AND member_id = ? AND account_type = 'loan_repayment'
+             AND transaction_type = 'loan_repayment' AND reversed = 0
+           ORDER BY created_at ASC, id ASC`, group.id, memberId,
+        );
+        for (const repayment of repayments) {
+          let remaining = Math.max(0, Number(repayment.amount) || 0);
+          let interestPaid = 0;
+          let principalPaid = 0;
+          const paymentDate = String(repayment.created_at || '').slice(0, 10);
+          for (const item of remainingSchedule) {
+            if (remaining <= 0.000001) break;
+            if (item.issueDate && paymentDate && item.issueDate > paymentDate) continue;
+            const interestPart = Math.min(remaining, item.interest);
+            item.interest -= interestPart;
+            remaining -= interestPart;
+            interestPaid += interestPart;
+            const principalPart = Math.min(remaining, item.principal);
+            item.principal -= principalPart;
+            remaining -= principalPart;
+            principalPaid += principalPart;
+          }
+          if (remaining > 0.000001) {
+            const legacyInterestPart = Math.min(remaining, remainingLegacyInterest);
+            remainingLegacyInterest -= legacyInterestPart;
+            remaining -= legacyInterestPart;
+            interestPaid += legacyInterestPart;
+            const legacyPrincipalPart = Math.min(remaining, remainingLegacyPrincipal);
+            remainingLegacyPrincipal -= legacyPrincipalPart;
+            remaining -= legacyPrincipalPart;
+            principalPaid += legacyPrincipalPart;
+          }
+          // A repayment can include a small legacy overpayment/rounding residue.
+          // Preserve the ledger total and classify any such residue as principal,
+          // never as unverified profit.
+          if (remaining > 0.000001) principalPaid += remaining;
+          await db.runAsync(
+            `UPDATE financial_transactions SET repayment_principal = ?, repayment_interest = ? WHERE id = ?`,
+            principalPaid, interestPaid, repayment.id,
+          );
+        }
+      }
+      // Unassigned group-level repayments cannot be attributed to a member's
+      // loan interest; retain them as principal rather than inventing profit.
+      await db.runAsync(
+        `UPDATE financial_transactions
+         SET repayment_principal = amount, repayment_interest = 0
+         WHERE group_id = ? AND account_type = 'loan_repayment'
+           AND transaction_type = 'loan_repayment' AND reversed = 0 AND member_id IS NULL`,
+        group.id,
+      );
+      await db.runAsync(
+        `UPDATE groups SET loan_repayment_split_migrated_at = ? WHERE id = ?`, now(), group.id,
+      );
+      await db.execAsync('COMMIT;');
+    } catch (error) {
+      await db.execAsync('ROLLBACK;');
+      throw error;
+    }
+  }
+}
+
 export async function recordLoanRepayment(
   groupId: number,
   memberId: number,
@@ -7884,6 +10529,7 @@ export async function recordLoanRepayment(
 
   const db = await getDatabase();
   if (!normalizeText(reason)) throw new Error('A reason is required for every financial transaction.');
+  await migrateHistoricalLoanRepaymentSplits(db);
   await ensureFinancialAccountsForGroup(db, groupId);
   const timestamp = now();
   await db.execAsync('BEGIN TRANSACTION;');
@@ -7908,7 +10554,7 @@ export async function recordLoanRepayment(
               lr.repayment_amount_mode
        FROM loan_repayment_schedule s
        JOIN loan_records lr ON lr.id = s.loan_id
-       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active'
+       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active' AND s.is_voided = 0
          AND (s.principal_paid + 0.000001 < s.principal_due OR s.interest_paid + 0.000001 < s.interest_due)
        ORDER BY s.due_date ASC, lr.issue_date ASC, s.installment_number ASC
        LIMIT 1`,
@@ -7929,8 +10575,9 @@ export async function recordLoanRepayment(
     const result = await db.runAsync(
       `INSERT INTO financial_transactions (
         group_id, account_type, amount, reason, member_id, meeting_id,
-        transaction_type, reversed_transaction_id, reversed, created_at
-      ) VALUES (?, 'loan_repayment', ?, ?, ?, ?, 'loan_repayment', NULL, 0, ?)`,
+        transaction_type, reversed_transaction_id, reversed, created_at,
+        repayment_principal, repayment_interest
+      ) VALUES (?, 'loan_repayment', ?, ?, ?, ?, 'loan_repayment', NULL, 0, ?, 0, 0)`,
       groupId, amount, normalizeText(reason), memberId, meetingId, timestamp,
     );
     const transactionId = result.lastInsertRowId;
@@ -7943,6 +10590,8 @@ export async function recordLoanRepayment(
 
     // Apply the payment to the oldest scheduled installments first, interest then principal.
     let remainingPayment = amount;
+    let repaymentInterest = 0;
+    let repaymentPrincipal = 0;
     const installments = await db.getAllAsync<{
       id: number; loan_id: number; interest_due: number; interest_paid: number;
       principal_due: number; principal_paid: number; due_date: string; installment_number: number;
@@ -7950,7 +10599,7 @@ export async function recordLoanRepayment(
       `SELECT s.id, s.loan_id, s.interest_due, s.interest_paid, s.principal_due, s.principal_paid, s.due_date, s.installment_number
        FROM loan_repayment_schedule s
        JOIN loan_records lr ON lr.id = s.loan_id
-       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active'
+       WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status = 'active' AND s.is_voided = 0
          AND (s.interest_paid < s.interest_due OR s.principal_paid < s.principal_due)
        ORDER BY s.due_date ASC, lr.issue_date ASC, s.installment_number ASC`,
       groupId, memberId,
@@ -7963,10 +10612,12 @@ export async function recordLoanRepayment(
       const interestOutstanding = Math.max(0, Number(installment.interest_due) - interestPaid);
       const interestPayment = Math.min(remainingPayment, interestOutstanding);
       interestPaid += interestPayment;
+      repaymentInterest += interestPayment;
       remainingPayment -= interestPayment;
       const principalOutstanding = Math.max(0, Number(installment.principal_due) - principalPaid);
       const principalPayment = Math.min(remainingPayment, principalOutstanding);
       principalPaid += principalPayment;
+      repaymentPrincipal += principalPayment;
       remainingPayment -= principalPayment;
       const fullyPaid = interestPaid + 0.000001 >= Number(installment.interest_due)
         && principalPaid + 0.000001 >= Number(installment.principal_due);
@@ -7980,12 +10631,30 @@ export async function recordLoanRepayment(
     for (const loanId of affectedLoanIds) {
       const unpaid = await db.getFirstAsync<{ count: number }>(
         `SELECT COUNT(*) AS count FROM loan_repayment_schedule
-         WHERE loan_id = ? AND (interest_paid + 0.000001 < interest_due OR principal_paid + 0.000001 < principal_due)`, loanId,
+         WHERE loan_id = ? AND is_voided = 0 AND (interest_paid + 0.000001 < interest_due OR principal_paid + 0.000001 < principal_due)`, loanId,
       );
       if (Number(unpaid?.count ?? 0) === 0) {
-        await db.runAsync(`UPDATE loan_records SET status = 'paid', updated_at = ? WHERE id = ? AND status = 'active'`, timestamp, loanId);
+        await db.runAsync(`UPDATE loan_records SET status = 'paid', updated_at = ? WHERE id = ? AND status IN ('active', 'frozen')`, timestamp, loanId);
       }
     }
+    if (remainingPayment > 0.000001) {
+      const previouslyCollected = await db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(repayment_interest), 0) AS total FROM financial_transactions
+         WHERE group_id = ? AND member_id = ? AND account_type = 'loan_repayment'
+           AND transaction_type = 'loan_repayment' AND reversed = 0 AND id <> ?`,
+        groupId, memberId, transactionId,
+      );
+      const interestStillOwed = Math.max(0, Number(loan.interest || 0) - Number(previouslyCollected?.total || 0) - repaymentInterest);
+      const interestPart = Math.min(remainingPayment, interestStillOwed);
+      repaymentInterest += interestPart;
+      remainingPayment -= interestPart;
+      repaymentPrincipal += remainingPayment;
+      remainingPayment = 0;
+    }
+    await db.runAsync(
+      `UPDATE financial_transactions SET repayment_principal = ?, repayment_interest = ? WHERE id = ?`,
+      repaymentPrincipal, repaymentInterest, transactionId,
+    );
     await db.runAsync("UPDATE groups SET status = 'active', last_activity_at = ? WHERE id = ?", timestamp, groupId);
     await db.execAsync('COMMIT;');
     return transactionId;
@@ -8050,6 +10719,49 @@ export async function getMemberLoanIssueDate(
   return dateOnly(ledger.created_at) ?? ledger.created_at;
 }
 
+/** Returns every non-reversed loan disbursed during the selected meeting. */
+export async function getMeetingLoanDisbursements(
+  groupId: number,
+  meetingId: number,
+): Promise<Array<{
+  member_id: number;
+  member_number: string;
+  full_name: string;
+  principal_amount: number;
+  due_date: string;
+  issue_date: string;
+}>> {
+  const db = await getDatabase();
+  return db.getAllAsync<{
+    member_id: number;
+    member_number: string;
+    full_name: string;
+    principal_amount: number;
+    due_date: string;
+    issue_date: string;
+  }>(
+    `SELECT
+       lr.member_id,
+       m.member_number,
+       m.full_name,
+       lr.principal_amount,
+       lr.due_date,
+       substr(lr.issue_date, 1, 10) AS issue_date
+     FROM loan_records lr
+     INNER JOIN members m
+       ON m.id = lr.member_id AND m.group_id = lr.group_id
+     INNER JOIN financial_transactions ft
+       ON ft.id = lr.disbursement_transaction_id AND ft.group_id = lr.group_id
+     WHERE lr.group_id = ?
+       AND lr.meeting_id = ?
+       AND lr.status <> 'cancelled'
+       AND COALESCE(ft.reversed, 0) = 0
+     ORDER BY lr.issue_date DESC, lr.id DESC`,
+    groupId,
+    meetingId,
+  );
+}
+
 export async function getMemberLoanDueDate(
   groupId: number,
   memberId: number,
@@ -8076,6 +10788,16 @@ export async function getMemberLoanDueDate(
       groupId, memberId,
     );
     if (historicalLoan?.loan_due_date) return historicalLoan.loan_due_date;
+    // Historical Migration stores the old book's due date with the posted
+    // loan-balance snapshot (and any Loan Due Date correction updates it there).
+    const migratedLoan = await db.getFirstAsync<{ loan_due_date: string | null }>(
+      `SELECT loan_due_date FROM historical_member_loan_balances
+       WHERE group_id = ? AND member_id = ? AND is_deleted = 0
+         AND loan_due_date IS NOT NULL AND TRIM(loan_due_date) <> ''
+       ORDER BY transaction_date DESC, id DESC LIMIT 1`,
+      groupId, memberId,
+    );
+    if (migratedLoan?.loan_due_date) return migratedLoan.loan_due_date;
   } else {
     const recordedLoanLedger = await db.getFirstAsync<{ count: number }>(
       `SELECT COUNT(*) AS count FROM financial_transactions
@@ -8143,22 +10865,84 @@ export async function getMemberLoanBalance(
   // A historical balance is the final amount owed on that date, not a repayment.
   // It replaces all earlier/opening loan figures; only later digital-cycle activity
   // is added to or deducted from that snapshot.
-  const snapshot = await db.getFirstAsync<{ balance: number; transaction_date: string }>(
+  const migrationSnapshot = await db.getFirstAsync<{ balance: number; transaction_date: string }>(
+    `SELECT b.balance, b.transaction_date
+     FROM historical_member_loan_balances b
+     JOIN historical_migration_approvals a
+       ON a.posted_loan_balance_id = b.id AND a.group_id = b.group_id
+     JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+     WHERE b.group_id = ? AND b.member_id = ? AND b.is_deleted = 0
+       AND d.category = 'previous_loan_balance' AND d.status = 'approved'
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_drafts newer
+         WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+           AND newer.category = 'previous_loan_balance' AND newer.status = 'approved'
+           AND (newer.import_id > d.import_id
+             OR (newer.import_id = d.import_id AND newer.id > d.id))
+       )
+     ORDER BY d.import_id DESC, d.id DESC LIMIT 1`,
+    groupId, memberId,
+  );
+  const snapshot = migrationSnapshot ?? await db.getFirstAsync<{ balance: number; transaction_date: string }>(
     `SELECT balance, transaction_date
      FROM historical_member_loan_balances
      WHERE group_id = ? AND member_id = ? AND is_deleted = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         WHERE a.group_id = historical_member_loan_balances.group_id
+           AND a.posted_loan_balance_id = historical_member_loan_balances.id
+       )
      ORDER BY transaction_date DESC, id DESC
      LIMIT 1`,
     groupId, memberId,
   );
   if (snapshot) {
-    const snapshotDate = snapshot.transaction_date;
+    // The old book's "Current Loan" is posted to the ledger as a loan_issued row
+    // (via Historical Migration approval). It is what the member STILL OWES
+    // (Previous Loan - amount already paid), not a new loan, so it must replace
+    // the Previous Loan snapshot instead of being added on top of it.
+    const bookCurrent = await db.getFirstAsync<{ total: number; last_date: string | null }>(
+      `SELECT COALESCE(SUM(ABS(ft.amount)), 0) AS total, MAX(substr(ft.created_at, 1, 10)) AS last_date
+       FROM financial_transactions ft
+       JOIN historical_migration_approvals a ON a.posted_transaction_id = ft.id AND a.group_id = ft.group_id
+       JOIN historical_migration_drafts d ON d.id = a.draft_id
+       WHERE ft.group_id = ? AND ft.member_id = ? AND ft.account_type = 'loan_fund'
+         AND ft.transaction_type = 'loan_issued' AND ft.reversed = 0
+         AND d.category = 'loan_issued'
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_drafts newer
+           WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+             AND newer.category = 'loan_issued' AND newer.status = 'approved'
+             AND (newer.import_id > d.import_id
+               OR (newer.import_id = d.import_id AND newer.id > d.id))
+         )`,
+      groupId, memberId,
+    );
+    const hasBookCurrent = Number(bookCurrent?.total || 0) > 0 && !!bookCurrent?.last_date;
+    const snapshotDate = hasBookCurrent && (bookCurrent!.last_date as string) > snapshot.transaction_date
+      ? (bookCurrent!.last_date as string)
+      : snapshot.transaction_date;
+    const baseBalance = hasBookCurrent ? Number(bookCurrent!.total) : Number(snapshot.balance || 0);
     const issuedAfter = await db.getFirstAsync<{ total: number }>(
       `SELECT COALESCE(SUM(ABS(amount)), 0) AS total
        FROM financial_transactions
        WHERE group_id = ? AND member_id = ? AND account_type = 'loan_fund'
          AND transaction_type = 'loan_issued' AND reversed = 0
-         AND substr(created_at, 1, 10) > ?`,
+         AND substr(created_at, 1, 10) > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM historical_migration_approvals a
+           JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+           WHERE a.group_id = financial_transactions.group_id
+             AND a.posted_transaction_id = financial_transactions.id
+             AND d.category = 'loan_issued'
+             AND EXISTS (
+               SELECT 1 FROM historical_migration_drafts newer
+               WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+                 AND newer.category = 'loan_issued' AND newer.status = 'approved'
+                 AND (newer.import_id > d.import_id
+                   OR (newer.import_id = d.import_id AND newer.id > d.id))
+             )
+         )`,
       groupId, memberId, snapshotDate,
     );
     const repaymentsAfter = await db.getFirstAsync<{ total: number }>(
@@ -8172,13 +10956,13 @@ export async function getMemberLoanBalance(
     const interestAfter = await db.getFirstAsync<{ total: number }>(
       `SELECT
          COALESCE((SELECT SUM(lic.interest_amount) FROM loan_interest_charges lic
-           WHERE lic.group_id = ? AND lic.member_id = ? AND substr(lic.created_at, 1, 10) > ?), 0)
+           WHERE lic.group_id = ? AND lic.member_id = ? AND lic.is_voided = 0 AND substr(lic.created_at, 1, 10) > ?), 0)
          + COALESCE((SELECT SUM(lr.total_interest) FROM loan_records lr
            JOIN financial_transactions lft ON lft.id = lr.disbursement_transaction_id
            WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status != 'cancelled'
              AND lft.reversed = 0 AND lr.issue_date > ?), 0)
          + COALESCE((SELECT SUM(mlic.interest_amount) FROM meeting_loan_interest_charges mlic
-           WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.charge_date > ?), 0)
+           WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.is_voided = 0 AND mlic.charge_date > ?), 0)
          + COALESCE((SELECT SUM(hi.historical_interest) FROM historical_transaction_imports hi
            WHERE hi.group_id = ? AND hi.member_id = ? AND hi.historical_type = 'loan_disbursement'
              AND COALESCE(hi.is_deleted, 0) = 0 AND hi.transaction_date > ?), 0) AS total`,
@@ -8187,7 +10971,7 @@ export async function getMemberLoanBalance(
       groupId, memberId, snapshotDate,
       groupId, memberId, snapshotDate,
     );
-    const principal = Number(snapshot.balance || 0) + Number(issuedAfter?.total || 0);
+    const principal = baseBalance + Number(issuedAfter?.total || 0);
     const interest = Number(interestAfter?.total || 0);
     const paid = Number(repaymentsAfter?.total || 0);
     return { principal, interest, balance: Math.max(0, principal + interest - paid) };
@@ -8200,7 +10984,21 @@ export async function getMemberLoanBalance(
        AND member_id = ?
        AND account_type = 'loan_fund'
        AND transaction_type = 'loan_issued'
-       AND reversed = 0`,
+       AND reversed = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+         WHERE a.group_id = financial_transactions.group_id
+           AND a.posted_transaction_id = financial_transactions.id
+           AND d.category = 'loan_issued'
+           AND EXISTS (
+             SELECT 1 FROM historical_migration_drafts newer
+             WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+               AND newer.category = 'loan_issued' AND newer.status = 'approved'
+               AND (newer.import_id > d.import_id
+                 OR (newer.import_id = d.import_id AND newer.id > d.id))
+           )
+       )`,
     groupId,
     memberId,
   );
@@ -8221,12 +11019,12 @@ export async function getMemberLoanBalance(
     await db.getFirstAsync<{ total: number }>(
       `SELECT
          COALESCE((SELECT SUM(lic.interest_amount) FROM loan_interest_charges lic
-           WHERE lic.group_id = ? AND lic.member_id = ?), 0)
+           WHERE lic.group_id = ? AND lic.member_id = ? AND lic.is_voided = 0), 0)
          + COALESCE((SELECT SUM(lr.total_interest) FROM loan_records lr
            JOIN financial_transactions lft ON lft.id = lr.disbursement_transaction_id
            WHERE lr.group_id = ? AND lr.member_id = ? AND lr.status != 'cancelled' AND lft.reversed = 0), 0)
          + COALESCE((SELECT SUM(mlic.interest_amount) FROM meeting_loan_interest_charges mlic
-           WHERE mlic.group_id = ? AND mlic.member_id = ?), 0)
+           WHERE mlic.group_id = ? AND mlic.member_id = ? AND mlic.is_voided = 0), 0)
          + COALESCE((SELECT SUM(hi.historical_interest) FROM historical_transaction_imports hi
            WHERE hi.group_id = ? AND hi.member_id = ? AND hi.historical_type = 'loan_disbursement' AND COALESCE(hi.is_deleted, 0) = 0), 0)
          AS total`,
@@ -8624,18 +11422,195 @@ async function assertMemberInsuranceEligible(
     throw new Error('This member must have both required next-of-kin contacts (Slots 1 and 2, each with a name and phone number) completed before any insurance benefit can be disbursed.');
   }
 
-  const requiredAmount = await getAgreedInsuranceContribution(db, groupId);
-  const contribution = await db.getFirstAsync<{ total: number }>(
-    `SELECT COALESCE(SUM(amount), 0) AS total
-     FROM financial_transactions
-     WHERE group_id = ? AND member_id = ? AND meeting_id = ?
-       AND account_type = 'insurance_fund'
-       AND transaction_type = 'insurance_contribution'
-       AND reversed = 0`,
-    groupId, memberId, meetingId,
+  const outstanding = await getInsuranceReplenishmentBalance(groupId, memberId, db);
+  if (outstanding > 0.0001) {
+    throw new Error(`This member still owes ${outstanding.toLocaleString()} in insurance replenishment. The outstanding amount must be fully cleared at the time of payout before the benefit can be disbursed.`);
+  }
+}
+
+async function getInsuranceReplenishmentBalance(
+  groupId: number,
+  memberId: number,
+  dbOverride?: SQLite.SQLiteDatabase,
+): Promise<number> {
+  const db = dbOverride ?? await getDatabase();
+  const row = await db.getFirstAsync<{ outstanding: number }>(
+    `SELECT COALESCE(SUM(o.required_amount - COALESCE(p.paid_amount, 0)), 0) AS outstanding
+     FROM insurance_replenishment_obligations o
+     LEFT JOIN (
+       SELECT p.obligation_id, SUM(p.amount) AS paid_amount
+       FROM insurance_replenishment_payments p
+       INNER JOIN financial_transactions ft ON ft.id = p.transaction_id
+       WHERE ft.reversed = 0
+       GROUP BY p.obligation_id
+     ) p ON p.obligation_id = o.id
+     INNER JOIN financial_transactions payout_tx ON payout_tx.id = o.payout_transaction_id AND payout_tx.reversed = 0
+     WHERE o.group_id = ? AND o.member_id = ?`,
+    groupId, memberId,
   );
-  if (Number(contribution?.total ?? 0) + 0.0001 < requiredAmount) {
-    throw new Error('This member has not paid the agreed insurance contribution for the current meeting and is not eligible to receive an insurance benefit.');
+  return Math.max(0, Number(row?.outstanding ?? 0));
+}
+
+export async function beginInsurancePayoutAttempt(groupId: number, memberId: number): Promise<number> {
+  const db = await getDatabase();
+  const outstanding = await getInsuranceReplenishmentBalance(groupId, memberId, db);
+  if (outstanding <= 0.0001) return 0;
+  await db.runAsync(
+    `INSERT INTO insurance_payout_clearance_pending (group_id, member_id, attempted_at, outstanding_at_attempt)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(group_id, member_id) DO UPDATE SET outstanding_at_attempt = MAX(insurance_payout_clearance_pending.outstanding_at_attempt, excluded.outstanding_at_attempt)`,
+    groupId, memberId, now(), outstanding,
+  );
+  return outstanding;
+}
+
+export type InsuranceReplenishmentStatus = {
+  required_amount: number;
+  paid_amount: number;
+  outstanding_amount: number;
+  due_date: string;
+  payout_date: string;
+  payout_meeting_id: number;
+  obligation_id: number;
+};
+
+export async function getInsuranceReplenishmentStatus(
+  groupId: number,
+  memberId: number,
+): Promise<InsuranceReplenishmentStatus[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<InsuranceReplenishmentStatus>(
+    `SELECT o.id AS obligation_id, o.required_amount,
+       COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0) AS paid_amount,
+       MAX(0, o.required_amount - COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0)) AS outstanding_amount,
+       o.due_date, o.created_at AS payout_date, o.payout_meeting_id
+     FROM insurance_replenishment_obligations o
+     INNER JOIN financial_transactions payout_tx ON payout_tx.id = o.payout_transaction_id AND payout_tx.reversed = 0
+     WHERE o.group_id = ? AND o.member_id = ?
+     ORDER BY o.id ASC`,
+    groupId, memberId,
+  );
+}
+
+export type InsurancePayoutClearanceAuditRecord = {
+  id: number;
+  member_id: number;
+  member_name: string;
+  member_number: string;
+  payout_transaction_id: number;
+  cleared_amount: number;
+  cleared_at: string;
+  audit_color: 'red';
+};
+
+export async function getInsurancePayoutClearanceAudit(
+  groupId: number,
+): Promise<InsurancePayoutClearanceAuditRecord[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<InsurancePayoutClearanceAuditRecord>(
+    `SELECT a.id, a.member_id, m.full_name AS member_name, m.member_number,
+       a.payout_transaction_id, a.cleared_amount, a.cleared_at, a.audit_color
+     FROM insurance_payout_clearance_audit a
+     INNER JOIN members m ON m.id = a.member_id
+     WHERE a.group_id = ?
+     ORDER BY a.id DESC`, groupId,
+  );
+}
+
+export async function recordInsuranceReplenishmentPayment(
+  groupId: number,
+  memberId: number,
+  amount: number,
+  meetingId: number,
+): Promise<number> {
+  const db = await getDatabase();
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error('Enter a repayment amount greater than zero.');
+  await requireOpenInsuranceMeeting(db, groupId, meetingId);
+  const member = await db.getFirstAsync<{ status: string; group_id: number }>(
+    'SELECT status, group_id FROM members WHERE id = ? LIMIT 1', memberId,
+  );
+  if (!member || Number(member.group_id) !== groupId || String(member.status).toLowerCase() !== 'active') {
+    throw new Error('Only active members of this group can repay insurance replenishment.');
+  }
+  const obligations = await db.getAllAsync<{ id: number; required_amount: number; paid_amount: number; payout_meeting_id: number }>(
+    `SELECT o.id, o.required_amount,
+       COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0) AS paid_amount,
+       o.payout_meeting_id
+     FROM insurance_replenishment_obligations o
+     INNER JOIN financial_transactions payout_tx ON payout_tx.id = o.payout_transaction_id AND payout_tx.reversed = 0
+     WHERE o.group_id = ? AND o.member_id = ? AND o.payout_meeting_id < ?
+       AND o.required_amount > COALESCE((SELECT SUM(p.amount) FROM insurance_replenishment_payments p INNER JOIN financial_transactions ft ON ft.id = p.transaction_id WHERE p.obligation_id = o.id AND ft.reversed = 0), 0)
+     ORDER BY o.id ASC`, groupId, memberId, meetingId,
+  );
+  if (!obligations.length) throw new Error('This member has no outstanding insurance replenishment balance.');
+  let outstanding = obligations.reduce((sum, item) => sum + Number(item.required_amount) - Number(item.paid_amount), 0);
+  if (amount > outstanding + 0.0001) throw new Error(`Repayment cannot exceed the outstanding balance of ${outstanding.toLocaleString()}.`);
+  if (!obligations.some((item) => Number(meetingId) > Number(item.payout_meeting_id))) {
+    throw new Error('Insurance replenishment starts at the next meeting after the benefit payout.');
+  }
+
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    const transactionId = await recordFinancialIncome(
+      groupId, 'insurance_fund', amount, 'Insurance replenishment repayment', memberId, meetingId, 'insurance_replenishment',
+    );
+    let remaining = amount;
+    for (const obligation of obligations) {
+      if (remaining <= 0.0001) break;
+      const due = Number(obligation.required_amount) - Number(obligation.paid_amount);
+      const allocated = Math.min(due, remaining);
+      if (allocated <= 0) continue;
+      await db.runAsync(
+        `INSERT INTO insurance_replenishment_payments
+          (obligation_id, group_id, member_id, meeting_id, transaction_id, amount, paid_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        obligation.id, groupId, memberId, meetingId, transactionId, allocated, now(),
+      );
+      remaining -= allocated;
+    }
+    await db.execAsync('COMMIT;');
+    return transactionId;
+  } catch (error) {
+    await db.execAsync('ROLLBACK;').catch(() => undefined);
+    throw error;
+  }
+}
+
+async function createInsuranceReplenishmentObligations(
+  db: SQLite.SQLiteDatabase,
+  groupId: number,
+  payoutTransactionId: number,
+  meetingId: number,
+): Promise<void> {
+  const setup = await db.getFirstAsync<{ insurance_replenishment_amount: number; insurance_repayment_period_months: number }>(
+    'SELECT insurance_replenishment_amount, insurance_repayment_period_months FROM vsla_setup_rules WHERE group_id = ? LIMIT 1', groupId,
+  );
+  const fixedAmount = Number(setup?.insurance_replenishment_amount ?? 0);
+  if (!Number.isFinite(fixedAmount) || fixedAmount <= 0) {
+    throw new Error('Set the fixed insurance replenishment amount per active member in Setup Rules before disbursing an insurance benefit.');
+  }
+  const periodMonths = [1, 2, 3, 4, 6].includes(Number(setup?.insurance_repayment_period_months))
+    ? Number(setup?.insurance_repayment_period_months) : 1;
+  const payoutMeeting = await db.getFirstAsync<{ meeting_date: string }>(
+    'SELECT meeting_date FROM group_meetings WHERE id = ? LIMIT 1', meetingId,
+  );
+  const due = new Date(`${payoutMeeting?.meeting_date ?? new Date().toISOString().slice(0, 10)}T12:00:00`);
+  const originalDay = due.getDate();
+  due.setDate(1);
+  due.setMonth(due.getMonth() + periodMonths);
+  const lastDayOfTargetMonth = new Date(due.getFullYear(), due.getMonth() + 1, 0).getDate();
+  due.setDate(Math.min(originalDay, lastDayOfTargetMonth));
+  const dueDate = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+  const activeMembers = await db.getAllAsync<{ id: number }>(
+    `SELECT id FROM members WHERE group_id = ? AND LOWER(status) = 'active' ORDER BY id ASC`, groupId,
+  );
+  for (const member of activeMembers) {
+    await db.runAsync(
+      `INSERT INTO insurance_replenishment_obligations
+        (group_id, payout_transaction_id, payout_meeting_id, member_id, required_amount, due_date, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      groupId, payoutTransactionId, meetingId, member.id, fixedAmount, dueDate, now(),
+    );
   }
 }
 
@@ -8745,6 +11720,23 @@ async function recordInsurancePayout(
       meetingId,
       'insurance_benefit',
     );
+    const pendingClearance = await db.getFirstAsync<{ id: number; outstanding_at_attempt: number }>(
+      'SELECT id, outstanding_at_attempt FROM insurance_payout_clearance_pending WHERE group_id = ? AND member_id = ? LIMIT 1',
+      groupId, memberId,
+    );
+    if (pendingClearance) {
+      await db.runAsync(
+        `INSERT INTO insurance_payout_clearance_audit
+          (group_id, member_id, payout_transaction_id, cleared_amount, cleared_at, audit_color)
+         VALUES (?, ?, ?, ?, ?, 'red')`,
+        groupId, memberId, transactionId, Number(pendingClearance.outstanding_at_attempt), now(),
+      );
+    }
+    // A different member may have been attempted earlier. Only the current
+    // beneficiary's successful clearance is audited; other pending attempts
+    // are discarded when this payout completes.
+    await db.runAsync('DELETE FROM insurance_payout_clearance_pending WHERE group_id = ?', groupId);
+    await createInsuranceReplenishmentObligations(db, groupId, transactionId, Number(meetingId));
 
     if (kinSlot !== undefined) {
       await db.runAsync(
@@ -8767,7 +11759,7 @@ async function recordInsurancePayout(
     }
 
     const currency = normalizeText(group?.currency ?? '') || 'UGX';
-    const message = `Executive insurance disbursement for ${member?.full_name ?? 'a group member'}; beneficiary: ${beneficiaryLabel}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}. A new insurance contribution is due from each member at the next meeting.`;
+    const message = `Executive insurance disbursement for ${member?.full_name ?? 'a group member'}; beneficiary: ${beneficiaryLabel}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}. Every active member now has a fixed insurance replenishment obligation due within the setup-defined repayment period.`;
     // member_id = NULL marks this as a group-wide notification in the existing queue.
     await queueNotification(
       groupId,
@@ -8825,7 +11817,12 @@ export async function recordInsuranceGroupBenefit(
   if (!cleanReason) throw new Error('A reason is required for every insurance group disbursement.');
 
   await requireOpenInsuranceMeeting(db, groupId, meetingId);
-  await getAgreedInsuranceContribution(db, groupId);
+  const replenishmentRule = await db.getFirstAsync<{ insurance_replenishment_amount: number }>(
+    'SELECT insurance_replenishment_amount FROM vsla_setup_rules WHERE group_id = ? LIMIT 1', groupId,
+  );
+  if (Number(replenishmentRule?.insurance_replenishment_amount ?? 0) <= 0) {
+    throw new Error('Set the fixed insurance replenishment amount per active member in Setup Rules before a Slot 4 disbursement.');
+  }
 
   const group = await db.getFirstAsync<{ group_name: string; currency: string }>(
     `SELECT group_name, currency FROM groups WHERE id = ? LIMIT 1`,
@@ -8880,8 +11877,12 @@ export async function recordInsuranceGroupBenefit(
       meetingId,
       'insurance_benefit',
     );
+    await createInsuranceReplenishmentObligations(db, groupId, transactionId, Number(meetingId));
+    // A different beneficiary was paid. Pending checks for other members are
+    // discarded; their repayment balances remain untouched.
+    await db.runAsync('DELETE FROM insurance_payout_clearance_pending WHERE group_id = ?', groupId);
 
-    const message = `Executive Slot 4 insurance disbursement from ${group.group_name} to ${targetGroup}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}; authorized by: ${executive.full_name}. This is a whole-sum group-to-group benefit and is not an individual member payout. Every member must contribute the agreed insurance amount again at the next meeting. Individual members who have not contributed for the current meeting remain ineligible for individual insurance benefits.`;
+    const message = `Executive Slot 4 insurance disbursement from ${group.group_name} to ${targetGroup}; amount: ${currency} ${amount.toLocaleString()}; reason: ${cleanReason}; authorized by: ${executive.full_name}. This is a whole-sum group-to-group benefit and is not an individual member payout. Every active member receives the fixed replenishment obligation, payable from the next meeting. Individual benefit eligibility is checked only at payout.`;
     await queueNotification(
       groupId,
       null,
@@ -8945,128 +11946,149 @@ export async function reverseFinancialTransaction(
     );
   }
 
-  const original =
-    await db.getFirstAsync<FinancialTransactionRecord>(
-      `SELECT *
-       FROM financial_transactions
-       WHERE id = ?
-       LIMIT 1`,
+  // Serialize undo operations. A second tap waits for the first operation,
+  // then sees that the original transaction has already been reversed.
+  await db.execAsync('BEGIN IMMEDIATE;');
+
+  try {
+    const original =
+      await db.getFirstAsync<FinancialTransactionRecord>(
+        `SELECT *
+         FROM financial_transactions
+         WHERE id = ?
+         LIMIT 1`,
+        transactionId,
+      );
+
+    if (!original) {
+      throw new Error(
+        'Financial transaction not found.',
+      );
+    }
+
+    if (Number(original.reversed) === 1) {
+      throw new Error(
+        'This transaction has already been reversed.',
+      );
+    }
+
+    const existing =
+      await db.getFirstAsync<{ id: number }>(
+        `SELECT id
+         FROM financial_transaction_reversals
+         WHERE original_transaction_id = ?
+         LIMIT 1`,
+        transactionId,
+      );
+
+    if (existing) {
+      throw new Error(
+        'This transaction already has a reversal.',
+      );
+    }
+
+    const timestamp = now();
+
+    // The original row is marked reversed below. The paired reversal row is
+    // an audit/passbook record only, so it must also be excluded from active
+    // financial totals. Otherwise summaries count the inverse a second time.
+    const reversal =
+      await db.runAsync(
+        `INSERT INTO financial_transactions (
+          group_id,
+          account_type,
+          amount,
+          reason,
+          member_id,
+          meeting_id,
+          collection_id,
+          transaction_type,
+          reversed_transaction_id,
+          reversed,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'reversal', ?, 1, ?)`,
+        original.group_id,
+        original.account_type,
+        -Number(original.amount),
+        normalizeText(reason),
+        original.member_id,
+        original.meeting_id,
+        original.collection_id ?? null,
+        transactionId,
+        timestamp,
+      );
+
+    const reversalId = reversal.lastInsertRowId;
+
+    const updateOriginal = await db.runAsync(
+      `UPDATE financial_transactions
+       SET reversed = 1
+       WHERE id = ? AND reversed = 0`,
       transactionId,
     );
 
-  if (!original) {
-    throw new Error(
-      'Financial transaction not found.',
-    );
-  }
+    if (Number(updateOriginal.changes ?? 0) !== 1) {
+      throw new Error(
+        'This transaction has already been reversed.',
+      );
+    }
 
-  if (original.reversed === 1) {
-    throw new Error(
-      'This transaction has already been reversed.',
-    );
-  }
-
-  const existing =
-    await db.getFirstAsync<{ id: number }>(
-      `SELECT id
-       FROM financial_transaction_reversals
-       WHERE original_transaction_id = ?
-       LIMIT 1`,
-      transactionId,
-    );
-
-  if (existing) {
-    throw new Error(
-      'This transaction already has a reversal.',
-    );
-  }
-
-  const timestamp = now();
-
-  const reversal =
+    // Update the live account exactly once. Recalculation also excludes both
+    // rows (original + audit reversal), so this adjustment is not repeated.
     await db.runAsync(
-      `INSERT INTO financial_transactions (
-        group_id,
-        account_type,
-        amount,
-        reason,
-        member_id,
-        meeting_id,
-        collection_id,
-        transaction_type,
-        reversed_transaction_id,
-        reversed,
-        created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'reversal', ?, 0, ?)`,
+      `UPDATE financial_accounts
+       SET balance = balance - ?,
+           updated_at = ?
+       WHERE group_id = ?
+         AND account_type = ?`,
+      Number(original.amount),
+      timestamp,
       original.group_id,
       original.account_type,
-      -original.amount,
-      normalizeText(reason),
-      original.member_id,
-      original.meeting_id,
-      original.collection_id ?? null,
+    );
+
+    await db.runAsync(
+      `INSERT INTO financial_transaction_reversals (
+        original_transaction_id,
+        reversal_transaction_id,
+        reason,
+        reversed_by,
+        created_at
+      )
+      VALUES (?, ?, ?, ?, ?)`,
       transactionId,
+      reversalId,
+      normalizeText(reason),
+      reversedByMemberId,
       timestamp,
     );
 
-  const reversalId =
-    reversal.lastInsertRowId;
+    if (original.member_id !== null) {
+      await addPassbookEntry(
+        db,
+        original.group_id,
+        original.member_id,
+        original.meeting_id,
+        reversalId,
+        'reversal',
+        -Number(original.amount),
+        reason,
+      );
+    }
 
-  await db.runAsync(
-    `UPDATE financial_accounts
-     SET
-       balance = balance + ?,
-       updated_at = ?
-     WHERE group_id = ?
-     AND account_type = ?`,
-    -original.amount,
-    timestamp,
-    original.group_id,
-    original.account_type,
-  );
+    await recordGroupActivity(original.group_id);
 
-  await db.runAsync(
-    `UPDATE financial_transactions
-     SET reversed = 1
-     WHERE id = ?`,
-    transactionId,
-  );
-
-  await db.runAsync(
-    `INSERT INTO financial_transaction_reversals (
-      original_transaction_id,
-      reversal_transaction_id,
-      reason,
-      reversed_by,
-      created_at
-    )
-    VALUES (?, ?, ?, ?, ?)`,
-    transactionId,
-    reversalId,
-    normalizeText(reason),
-    reversedByMemberId,
-    timestamp,
-  );
-
-  if (original.member_id !== null) {
-    await addPassbookEntry(
-      db,
-      original.group_id,
-      original.member_id,
-      original.meeting_id,
-      reversalId,
-      'reversal',
-      -original.amount,
-      reason,
-    );
+    await db.execAsync('COMMIT;');
+    return reversalId;
+  } catch (error) {
+    try {
+      await db.execAsync('ROLLBACK;');
+    } catch {
+      // Preserve the original failure if rollback itself is unavailable.
+    }
+    throw error;
   }
-
-  await recordGroupActivity(
-    original.group_id,
-  );
-
-  return reversalId;
 }
 
 export async function undoFinancialTransaction(
@@ -9098,6 +12120,7 @@ export async function getMeetingTransactionSummary(
   meetingId: number,
 ): Promise<MeetingTransactionSummary> {
   const db = await getDatabase();
+  await migrateHistoricalLoanRepaymentSplits(db);
 
   const meeting = await db.getFirstAsync<{ group_id: number }>(
     `SELECT group_id FROM group_meetings WHERE id = ? LIMIT 1`,
@@ -9112,12 +12135,15 @@ export async function getMeetingTransactionSummary(
     Number(setup?.allow_external_fund_for_loans ?? 0) === 1;
   const allowFinesForLoans =
     Number(setup?.allow_fines_for_loans ?? 1) === 1;
+  const allowOtherIncomeForLoans =
+    Number(setup?.allow_other_income_for_loans ?? 1) === 1;
 
   const rows = await db.getAllAsync<{
     account_type: string;
     transaction_type: string;
     original_transaction_type: string | null;
     amount: number;
+    repayment_principal: number | null;
     member_id: number | null;
   }>(
     `SELECT
@@ -9125,6 +12151,7 @@ export async function getMeetingTransactionSummary(
        ft.transaction_type,
        original.transaction_type AS original_transaction_type,
        ft.amount,
+       ft.repayment_principal,
        ft.member_id
      FROM financial_transactions ft
      LEFT JOIN financial_transactions original
@@ -9137,13 +12164,25 @@ export async function getMeetingTransactionSummary(
   let savings = 0;
   let fines = 0;
   let loanRepayment = 0;
+  let loanRepaymentPrincipal = 0;
   let socialFund = 0;
   let externalFund = 0;
+  const otherIncomeRow = meeting
+    ? await db.getFirstAsync<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total
+         FROM manual_fund_entries
+         WHERE meeting_id = ? AND group_id = ? AND is_deleted = 0
+           AND category = 'other_income'`,
+        meetingId,
+        meeting.group_id,
+      )
+    : null;
+  const otherIncome = Number(otherIncomeRow?.total) || 0;
   let directLoanFundIncome = 0;
   let loanDisbursement = 0;
   let miscellaneousExpense = 0;
   let insuranceFund = 0;
-  let totalCollected = 0;
+  let totalCollected = otherIncome;
 
   for (const row of rows) {
     const amount = Number(row.amount) || 0;
@@ -9172,6 +12211,7 @@ export async function getMeetingTransactionSummary(
       effectiveType === 'loan_repayment'
     ) {
       loanRepayment += amount;
+      loanRepaymentPrincipal += Number(row.repayment_principal ?? 0) || 0;
       totalCollected += amount;
     }
 
@@ -9223,9 +12263,10 @@ export async function getMeetingTransactionSummary(
   const loanFundCollections =
     savings +
     (allowFinesForLoans ? fines : 0) +
-    loanRepayment +
+    loanRepaymentPrincipal +
     (allowSocialFundForLoans ? socialFund : 0) +
     (allowExternalFundForLoans ? externalFund : 0) +
+    (allowOtherIncomeForLoans ? otherIncome : 0) +
     directLoanFundIncome;
   const loanFund = Math.max(0, loanFundCollections - loanDisbursement);
 
@@ -9235,6 +12276,7 @@ export async function getMeetingTransactionSummary(
     loanRepayment,
     socialFund,
     externalFund,
+    otherIncome,
     directLoanFundIncome,
     loanDisbursement,
     loanFundCollections,
@@ -9252,15 +12294,29 @@ async function recalculateFinancialAccountsForGroup(
 ): Promise<void> {
   await ensureFinancialAccountsForGroup(db, groupId);
 
+  // Older app versions left reversal rows active (reversed = 0). The original
+  // transaction was already marked reversed, so counting that inverse row
+  // applied a second deduction. Reversal rows are audit/passbook records and
+  // must never be included as active financial transactions.
+  await db.runAsync(
+    `UPDATE financial_transactions
+     SET reversed = 1
+     WHERE group_id = ?
+       AND transaction_type = 'reversal'
+       AND reversed = 0`,
+    groupId,
+  );
+
   const totals = await db.getAllAsync<{
     account_type: string;
     transaction_type: string;
     total: number;
   }>(
-    `SELECT account_type, transaction_type, COALESCE(SUM(amount), 0) AS total
-     FROM financial_transactions
-     WHERE group_id = ? AND reversed = 0
-     GROUP BY account_type, transaction_type`,
+    `SELECT ft.account_type, ft.transaction_type, COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}
+     GROUP BY ft.account_type, ft.transaction_type`,
     groupId,
   );
 
@@ -9292,8 +12348,40 @@ async function recalculateFinancialAccountsForGroup(
     if (row.account_type === 'loan_fund' && row.transaction_type !== 'loan_issued') balances.loan_fund += value;
   }
 
-  // Loan Fund follows the agreed formula:
-  // savings + paid fines + all other Loan Fund collections - loan disbursements.
+  // Opening group balance = the group's total savings on the day it started
+  // using Ebadsave (the sum of the members' opening savings). It is part of
+  // Total Savings and of the Loan Fund. A member whose old savings lines were
+  // imported one by one is not counted twice.
+  const openingSavings = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(o.opening_savings), 0) AS total
+     FROM member_opening_balances o
+     WHERE o.group_id = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_transaction_imports h
+         WHERE h.group_id = o.group_id AND h.member_id = o.member_id
+           AND h.historical_type = 'savings' AND COALESCE(h.is_deleted, 0) = 0
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+         WHERE a.group_id = o.group_id AND a.verified_member_id = o.member_id
+           AND a.posting_kind = 'opening_savings_balance'
+           AND d.category = 'savings' AND d.status = 'approved'
+           AND EXISTS (
+             SELECT 1 FROM historical_migration_drafts newer
+             WHERE newer.group_id = d.group_id AND newer.member_id = d.member_id
+               AND newer.category = 'savings' AND newer.status = 'approved'
+               AND (newer.import_id > d.import_id
+                 OR (newer.import_id = d.import_id AND newer.id > d.id))
+           )
+       )`,
+    groupId,
+  );
+  balances.savings += Number(openingSavings?.total) || 0;
+
+  // Loan Fund follows the agreed formula: savings + paid fines + permitted
+  // collections + repayment principal (not interest) - loan disbursements.
   // Insurance is separate. Expenditure Fund is also tracked separately and
   // is not subtracted from the Loan Fund formula.
   const issued = await db.getFirstAsync<{ total: number }>(
@@ -9312,15 +12400,33 @@ async function recalculateFinancialAccountsForGroup(
     Number(setup?.allow_external_fund_for_loans ?? 0) === 1;
   const allowFinesForLoans =
     Number(setup?.allow_fines_for_loans ?? 1) === 1;
+  const allowOtherIncomeForLoans =
+    Number(setup?.allow_other_income_for_loans ?? 1) === 1;
+  const otherIncomeRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE group_id = ? AND is_deleted = 0 AND category = 'other_income'`,
+    groupId,
+  );
+  const otherIncome = Number(otherIncomeRow?.total) || 0;
 
+  const principalRepayments = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.repayment_principal), 0) AS total
+     FROM financial_transactions ft
+     WHERE group_id = ? AND account_type = 'loan_repayment'
+       AND transaction_type = 'loan_repayment' AND reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}`,
+    groupId,
+  );
   balances.loan_fund = Math.max(
     0,
     balances.savings +
       (allowFinesForLoans ? balances.fines : 0) +
       (allowSocialFundForLoans ? balances.social_fund : 0) +
       (allowExternalFundForLoans ? balances.external_fund : 0) +
+      (allowOtherIncomeForLoans ? otherIncome : 0) +
       balances.loan_fund +
-      balances.loan_repayment -
+      (Number(principalRepayments?.total) || 0) -
       issuedAmount,
   );
 
@@ -9389,10 +12495,11 @@ export async function getFinancialSummary(
     insuranceFund: balances.insurance_fund,
   };
 
+  const totalFund = await getTotalFund(groupId);
   return {
     ...partial,
-    fundBalance:
-      calculateFundBalance(partial),
+    loanFund: totalFund.loanFund,
+    fundBalance: totalFund.totalFund,
   };
 }
 
@@ -9746,6 +12853,195 @@ export async function getOpenMeeting(
      LIMIT 1`,
     groupId,
   );
+}
+
+/**
+ * Records a postponed group meeting. Every loan scheduled for repayment on the
+ * cancelled meeting date is FROZEN (no new monthly interest is charged while it
+ * is frozen) and its repayment date, remaining instalment dates and not-yet-
+ * charged interest dates are extended to the SAME DAY NEXT MONTH. The loans are
+ * released back to 'active' automatically when the rescheduled meeting opens.
+ */
+export async function postponeMeetingDate(
+  groupId: number,
+  authorizedByMemberId: number,
+  originalMeetingDate: string,
+  rescheduledMeetingDate: string,
+  reason: string,
+  passcode: string,
+): Promise<{ postponementId: number; protectedLoanCount: number; daysPostponed: number; frozenLoanCount: number; newRepaymentDate: string }> {
+  const db = await getDatabase();
+  const originalDate = dateOnly(originalMeetingDate);
+  const newDate = dateOnly(rescheduledMeetingDate);
+  const cleanReason = normalizeText(reason);
+  if (!originalDate || !newDate) throw new Error('Enter both meeting dates in YYYY-MM-DD format.');
+  const originalParsed = new Date(`${originalDate}T00:00:00.000Z`);
+  const newParsed = new Date(`${newDate}T00:00:00.000Z`);
+  if (!Number.isFinite(originalParsed.getTime()) || originalParsed.toISOString().slice(0, 10) !== originalDate ||
+      !Number.isFinite(newParsed.getTime()) || newParsed.toISOString().slice(0, 10) !== newDate) {
+    throw new Error('One or both meeting dates are not valid calendar dates.');
+  }
+  if (newDate <= originalDate) throw new Error('The new meeting date must be after the original meeting date.');
+  if (!cleanReason) throw new Error('A reason for postponing the meeting is required.');
+
+  const actor = await db.getFirstAsync<{ status: string; role: string | null; assigned_roles: string | null; is_super_user: number | null }>(
+    `SELECT status, role, assigned_roles, is_super_user FROM members WHERE id = ? AND group_id = ? LIMIT 1`,
+    authorizedByMemberId, groupId,
+  );
+  const roles = (actor?.assigned_roles || '').split(',').map((value) => value.trim().toLowerCase()).filter(Boolean);
+  if (!actor || String(actor.status).toLowerCase() !== 'active' ||
+      (!(Number(actor.is_super_user) === 1) && String(actor.role || '').toLowerCase() !== 'executive' && roles.length === 0)) {
+    throw new Error('Only an active group executive can record a meeting postponement.');
+  }
+  const openMeeting = await getOpenMeeting(groupId);
+  if (openMeeting) throw new Error('Close the currently open meeting before postponing another meeting date.');
+
+  const daysPostponed = daysBetweenDates(originalDate, newDate);
+  const newRepaymentDate = addMonthsToDateOnly(originalDate, 1);
+  const existing = await db.getFirstAsync<{ id: number }>(
+    `SELECT id FROM meeting_postponements WHERE group_id = ? AND original_meeting_date = ? LIMIT 1`,
+    groupId, originalDate,
+  );
+  if (existing) throw new Error('This meeting date has already been postponed.');
+
+  // The executive must SIGN with their own PIN. Nothing below runs (no freeze, no date change) unless it is correct.
+  const signature = await verifyMemberPasscode(authorizedByMemberId, groupId, passcode);
+  if (!signature.success) throw new Error('Executive PIN could not be verified. The meeting was NOT postponed.');
+  if (signature.memberRole !== 'executive') throw new Error('Only an executive can sign a meeting postponement. The meeting was NOT postponed.');
+
+  await db.execAsync('BEGIN TRANSACTION;');
+  try {
+    const affectedLoans = await db.getAllAsync<{ id: number; status: string; due_date: string; member_id: number }>(
+      `SELECT id, status, due_date, member_id FROM loan_records
+       WHERE group_id = ? AND status IN ('active', 'frozen')
+         AND (date(due_date) = date(?) OR id IN (
+           SELECT loan_id FROM loan_repayment_schedule
+           WHERE date(due_date) = date(?) AND is_voided = 0
+         ))`,
+      groupId, originalDate, originalDate,
+    );
+    const frozenByThisPostponement: Array<{ loanId: number; previousStatus: string; previousDueDate: string; newDueDate: string }> = [];
+    for (const loan of affectedLoans) {
+      const loanId = Number(loan.id);
+      const previousDueDate = dateOnly(loan.due_date) ?? originalDate;
+      const newDueDate = previousDueDate >= originalDate ? addMonthsToDateOnly(previousDueDate, 1) : previousDueDate;
+
+      // Freeze the loan and move its repayment date to next month.
+      await db.runAsync(
+        `UPDATE loan_records SET status = 'frozen', due_date = ?, updated_at = ? WHERE id = ?`,
+        newDueDate, now(), loanId,
+      );
+
+      // Move every remaining instalment due on/after the cancelled date by one month.
+      const instalments = await db.getAllAsync<{ id: number; due_date: string; status: string; principal_paid: number; interest_paid: number }>(
+        `SELECT id, due_date, status, principal_paid, interest_paid FROM loan_repayment_schedule
+         WHERE loan_id = ? AND date(due_date) >= date(?) AND is_voided = 0`,
+        loanId, originalDate,
+      );
+      for (const item of instalments) {
+        const current = dateOnly(item.due_date);
+        if (!current) continue;
+        const nextStatus = item.status === 'overdue'
+          ? ((Number(item.principal_paid) + Number(item.interest_paid)) > 0 ? 'partial' : 'pending')
+          : item.status;
+        await db.runAsync(
+          `UPDATE loan_repayment_schedule SET due_date = ?, status = ?, updated_at = ? WHERE id = ?`,
+          addMonthsToDateOnly(current, 1), nextStatus, now(), item.id,
+        );
+      }
+
+      // Move interest dates that have not been charged yet, so no interest is added for the missed month.
+      const interestDates = await db.getAllAsync<{ id: number; scheduled_date: string }>(
+        `SELECT d.id, d.scheduled_date FROM loan_interest_schedule_dates d
+         WHERE d.loan_id = ? AND date(d.scheduled_date) >= date(?) AND d.is_voided = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM loan_contract_interest_charges c
+             WHERE c.loan_id = d.loan_id
+               AND c.scheduled_interest_date = d.scheduled_date
+               AND c.is_voided = 0
+           )
+         ORDER BY d.period_number DESC`,
+        loanId, originalDate,
+      );
+      for (const item of interestDates) {
+        const current = dateOnly(item.scheduled_date);
+        if (!current) continue;
+        await db.runAsync(
+          `UPDATE loan_interest_schedule_dates SET scheduled_date = ? WHERE id = ?`,
+          addMonthsToDateOnly(current, 1), item.id,
+        );
+      }
+
+      await addLoanAudit(db, groupId, loanId, authorizedByMemberId, 'loan_frozen_meeting_postponed', {
+        originalMeetingDate: originalDate,
+        rescheduledMeetingDate: newDate,
+        previousDueDate,
+        newDueDate,
+        reason: cleanReason,
+      });
+      // Only loans that were running normally are released again automatically.
+      if (loan.status === 'active') {
+        frozenByThisPostponement.push({ loanId, previousStatus: 'active', previousDueDate, newDueDate });
+      }
+    }
+
+    // Legacy member-level due dates for exactly the same original date also move to next month.
+    const legacyMembers = await db.getAllAsync<{ id: number }>(
+      `SELECT id FROM members
+       WHERE group_id = ? AND loan_due_date IS NOT NULL AND date(loan_due_date) = date(?)`,
+      groupId, originalDate,
+    );
+    for (const member of legacyMembers) {
+      await db.runAsync(`UPDATE members SET loan_due_date = ? WHERE id = ?`, newRepaymentDate, member.id);
+    }
+
+    const inserted = await db.runAsync(
+      `INSERT INTO meeting_postponements (
+        group_id, original_meeting_date, rescheduled_meeting_date, reason,
+        authorized_by_member_id, created_at, protected_loan_count, frozen_loans_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      groupId, originalDate, newDate, cleanReason, authorizedByMemberId, now(), affectedLoans.length,
+      JSON.stringify(frozenByThisPostponement),
+    );
+    const postponementId = Number(inserted.lastInsertRowId);
+    await db.runAsync(
+      `INSERT INTO member_transaction_signatures (member_id, transaction_type, transaction_id, signed_at)
+       VALUES (?, 'meeting_postponement', ?, ?)`,
+      authorizedByMemberId, postponementId, now(),
+    );
+    await db.execAsync('COMMIT;');
+    return {
+      postponementId,
+      protectedLoanCount: affectedLoans.length,
+      daysPostponed,
+      frozenLoanCount: affectedLoans.length,
+      newRepaymentDate,
+    };
+  } catch (error) {
+    await db.execAsync('ROLLBACK;');
+    throw error;
+  }
+}
+
+/** Releases loans frozen by meeting postponements once their rescheduled meeting date has arrived. */
+async function releaseLoansFrozenByPostponement(db: SQLite.SQLiteDatabase, groupId: number): Promise<void> {
+  const today = formatLocalDate(new Date());
+  const pending = await db.getAllAsync<{ id: number; frozen_loans_json: string | null }>(
+    `SELECT id, frozen_loans_json FROM meeting_postponements
+     WHERE group_id = ? AND loans_unfrozen_at IS NULL AND date(rescheduled_meeting_date) <= date(?)`,
+    groupId, today,
+  );
+  for (const row of pending) {
+    let items: Array<{ loanId: number }> = [];
+    try { items = JSON.parse(row.frozen_loans_json || '[]'); } catch { items = []; }
+    for (const item of items) {
+      await db.runAsync(
+        `UPDATE loan_records SET status = 'active', updated_at = ? WHERE id = ? AND group_id = ? AND status = 'frozen'`,
+        now(), Number(item.loanId), groupId,
+      );
+    }
+    await db.runAsync(`UPDATE meeting_postponements SET loans_unfrozen_at = ? WHERE id = ?`, now(), row.id);
+  }
 }
 
 export async function getLastConcludedMeeting(
@@ -10258,6 +13554,18 @@ export async function recordMeetingAttendance(
   );
 }
 
+export async function getMeetingAttendanceStatuses(
+  meetingId: number,
+): Promise<Array<{ member_id: number; attendance_status: string }>> {
+  const db = await getDatabase();
+  return db.getAllAsync<{ member_id: number; attendance_status: string }>(
+    `SELECT member_id, attendance_status
+     FROM meeting_attendance
+     WHERE meeting_id = ?`,
+    meetingId,
+  );
+}
+
 export async function isMeetingRollCallComplete(
   meetingId: number,
 ): Promise<boolean> {
@@ -10402,6 +13710,18 @@ export async function startNewMeeting(
     );
   }
 
+  const pendingPostponement = await db.getFirstAsync<{ rescheduled_meeting_date: string }>(
+    `SELECT rescheduled_meeting_date FROM meeting_postponements
+     WHERE group_id = ? ORDER BY id DESC LIMIT 1`, groupId,
+  );
+  if (pendingPostponement) {
+    const rescheduledDate = dateOnly(pendingPostponement.rescheduled_meeting_date);
+    const today = formatLocalDate(new Date());
+    if (rescheduledDate && today < rescheduledDate) {
+      throw new Error(`This meeting was postponed until ${rescheduledDate}. The group cannot open it before that date.`);
+    }
+  }
+
   const previousMeeting =
     await getLastConcludedMeeting(groupId);
 
@@ -10482,6 +13802,9 @@ export async function startNewMeeting(
 
   const meetingId =
     result.lastInsertRowId;
+
+  /* Loans frozen by a postponement return to normal when the rescheduled meeting opens. */
+  await releaseLoansFrozenByPostponement(db, groupId);
 
   /* Every meeting opens with a roll call. */
   await initializeMeetingRollCall(
@@ -10668,6 +13991,11 @@ export async function getMeetingMemberStatements(
   );
 }
 
+/** One formula for Home, meeting messages and Close Meeting. */
+function moneyInBox(fund: TotalFundBreakdown, insuranceBalance?: number): number {
+  return Math.max(0, Number(fund.cashInBox || 0) + Number(insuranceBalance || 0));
+}
+
 /* ============================================================
    MEETING CLOSURE
    ============================================================ */
@@ -10680,47 +14008,69 @@ export async function getMeetingCashReconciliation(
   cashAtHand: number;
   difference: number;
   balanced: boolean;
+  openingCash: number;
+  todaysNetCash: number;
 }> {
   if (!Number.isFinite(cashAtHand) || cashAtHand < 0) {
     throw new Error('Cash at hand must be zero or greater.');
   }
   const db = await getDatabase();
-  const meeting = await db.getFirstAsync<{ group_id: number; loan_fund_at_start: number; insurance_fund_at_start: number }>(
-    `SELECT group_id, loan_fund_at_start, insurance_fund_at_start FROM group_meetings WHERE id = ? LIMIT 1`,
+  const meeting = await db.getFirstAsync<{ group_id: number }>(
+    `SELECT group_id FROM group_meetings WHERE id = ? LIMIT 1`,
     meetingId,
   );
   if (!meeting) throw new Error('Meeting not found.');
 
+  /*
+   * Expected cash in the box =
+   *   Opening cash carried forward (previous box count + everything recorded
+   *   in earlier meetings)
+   *   + today's savings + loan repayments (which include interest paid)
+   *   + fines paid + other funds collected
+   *   - loans given - expenses.
+   *
+   * The total is taken from the same canonical Cash in Box formula that Home
+   * uses (getTotalFund), so Close Meeting and Home can never disagree. It also
+   * refreshes the account balances first. Insurance is physically in the box,
+   * so its balance is added (Home keeps it separate).
+   * Opening cash is then shown as that total minus today's net movement.
+   */
+  const lifetime = await getTotalFund(meeting.group_id);
+  const insuranceAccount = await getFinancialAccount(meeting.group_id, 'insurance_fund');
+  const expectedCash = moneyInBox(lifetime, insuranceAccount?.balance);
+
   const summary = await getMeetingTransactionSummary(meetingId);
-  const setup = await getVSLASetupRules(meeting.group_id);
-  const socialFundNotAllocatedToLoans =
-    Number(setup?.allow_social_fund_for_loans ?? 0) === 1
-      ? 0
-      : summary.socialFund;
-  const externalFundNotAllocatedToLoans =
-    Number(setup?.allow_external_fund_for_loans ?? 0) === 1
-      ? 0
-      : summary.externalFund;
-  const finesNotAllocatedToLoans =
-    Number(setup?.allow_fines_for_loans ?? 1) === 1
-      ? 0
-      : summary.fines;
-  // Cash reconciliation includes every fund physically collected, even when
-  // fines, Social Fund, or External Fund are kept separate from the Loan Fund.
-  const expectedCash = Math.max(
-    0,
-    Number(meeting.loan_fund_at_start || 0) +
-      Number(meeting.insurance_fund_at_start || 0) +
-      summary.loanFundCollections +
-      finesNotAllocatedToLoans +
-      socialFundNotAllocatedToLoans +
-      externalFundNotAllocatedToLoans -
-      summary.loanDisbursement +
-      summary.insuranceFund -
-      summary.miscellaneousExpense,
+  const manualExpenseRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM manual_fund_entries
+     WHERE meeting_id = ? AND group_id = ? AND is_deleted = 0
+       AND category = 'expenditure'`,
+    meetingId,
+    meeting.group_id,
   );
+  const todaysNetCash =
+    summary.savings +
+    summary.loanRepayment +
+    summary.fines +
+    summary.socialFund +
+    summary.externalFund +
+    summary.otherIncome +
+    summary.directLoanFundIncome +
+    summary.insuranceFund -
+    summary.loanDisbursement -
+    summary.miscellaneousExpense -
+    (Number(manualExpenseRow?.total) || 0);
+  const openingCash = Number((expectedCash - todaysNetCash).toFixed(2));
+
   const difference = Number((cashAtHand - expectedCash).toFixed(2));
-  return { expectedCash, cashAtHand, difference, balanced: Math.abs(difference) < 0.01 };
+  return {
+    expectedCash,
+    cashAtHand,
+    difference,
+    balanced: Math.abs(difference) < 0.01,
+    openingCash,
+    todaysNetCash: Number(todaysNetCash.toFixed(2)),
+  };
 }
 
 export async function closeMeeting(
@@ -10883,50 +14233,17 @@ export async function closeMeeting(
     meetingId,
   );
 
-  const todaySummary =
-    await getMeetingTransactionSummary(
-      meetingId,
-    );
-
-  const previousMeeting =
-    await db.getFirstAsync<{
-      id: number;
-      loan_fund: number | null;
-    }>(
-      `SELECT
-         gm.id,
-         mc.loan_fund
-       FROM group_meetings gm
-       LEFT JOIN meeting_closures mc
-         ON mc.meeting_id = gm.id
-       WHERE gm.group_id = ?
-         AND gm.status = 'closed'
-         AND gm.id != ?
-       ORDER BY gm.meeting_number DESC
-       LIMIT 1`,
-      meeting.group_id,
-      meetingId,
-    );
-
-  const previousLoanFund =
-    Number(previousMeeting?.loan_fund) || 0;
-
-  const closingLoanFund = Math.max(
-    0,
-    previousLoanFund +
-      todaySummary.loanFundCollections -
-      todaySummary.loanDisbursement,
-  );
-
   /*
-   * Savings and Insurance Fund remain lifetime account balances.
-   * Loan Fund is specifically calculated above from the previous
-   * concluded meeting plus this meeting's records.
+   * Use the canonical lifetime Loan Fund calculation used by the Home
+   * dashboard and loan-disbursement screen. Rebuilding a separate balance
+   * from the previous closure can drift when historical transactions are
+   * corrected or reversed.
    */
   const lifetimeSummary =
     await getFinancialSummary(
       meeting.group_id,
     );
+  const closingLoanFund = Number(lifetimeSummary.loanFund) || 0;
 
   const timestamp = now();
   const reconciliation = await getMeetingCashReconciliation(
@@ -10936,7 +14253,7 @@ export async function closeMeeting(
 
   if (!reconciliation.balanced) {
     throw new Error(
-      `Cash does not balance. Expected UGX ${reconciliation.expectedCash.toLocaleString()}, but cash in box is UGX ${reconciliation.cashAtHand.toLocaleString()}. Difference: UGX ${Math.abs(reconciliation.difference).toLocaleString()}.`,
+      `Cash does not balance. Expected ${cur()} ${reconciliation.expectedCash.toLocaleString()}, but cash in box is ${cur()} ${reconciliation.cashAtHand.toLocaleString()}. Difference: ${cur()} ${Math.abs(reconciliation.difference).toLocaleString()}.`,
     );
   }
 
@@ -10980,18 +14297,6 @@ export async function closeMeeting(
     timestamp,
     meetingId,
   );
-
-  // Closing the first digital meeting permanently locks existing-group onboarding.
-  if (Number(meeting.meeting_number) === 1) {
-    await db.runAsync(
-      `UPDATE groups
-       SET onboarding_locked = 1,
-           onboarding_locked_at = COALESCE(onboarding_locked_at, ?)
-       WHERE id = ?`,
-      timestamp,
-      meeting.group_id,
-    );
-  }
 
   await addMeetingAudit(
     db,
@@ -11384,30 +14689,28 @@ export type AppAccessProgress = {
 const APP_AUTH_MAX_FAILED_ATTEMPTS = 5;
 const APP_AUTH_LOCK_MINUTES = 15;
 
-function normalizeUgandanPhoneNumber(
+/**
+ * Returns the number in international form (+2547...), or null if it is
+ * not a valid East African / neighbouring-country number. `country` is the
+ * group's country, used to read local numbers such as 0712345678.
+ */
+function normalizeGroupPhoneNumber(
   phone: string | null | undefined,
+  country?: string | null,
 ): string | null {
-  const raw = normalizeText(phone);
-  if (!raw) return null;
+  const result = normalizePhone(normalizeText(phone), country);
+  return result ? result : null;
+}
 
-  const compact = raw.replace(/[\s()-]/g, '');
-
-  // Accept local Ugandan mobile format, e.g. 0772123456.
-  if (/^0[0-9]{9}$/.test(compact)) {
-    return `+256${compact.slice(1)}`;
-  }
-
-  // Accept international format, e.g. +256772123456.
-  if (/^\+256[0-9]{9}$/.test(compact)) {
-    return compact;
-  }
-
-  // Also accept the country code without a leading plus.
-  if (/^256[0-9]{9}$/.test(compact)) {
-    return `+${compact}`;
-  }
-
-  return null;
+async function getGroupCountryById(
+  db: SQLite.SQLiteDatabase,
+  groupId: number,
+): Promise<string> {
+  const row = await db.getFirstAsync<{ country: string | null }>(
+    'SELECT country FROM groups WHERE id = ? LIMIT 1',
+    groupId,
+  );
+  return normalizeText(row?.country ?? '');
 }
 
 function isMemberExecutive(member: {
@@ -11434,7 +14737,7 @@ function isMemberExecutive(member: {
 }
 
 /**
- * Assigns or replaces a member's personal four-character passcode.
+ * Assigns or replaces a member's personal 6–12 digit PIN.
  *
  * Members without phone numbers may still have a passcode credential,
  * but phone_eligible remains 0 and they cannot authorize app access.
@@ -11447,7 +14750,7 @@ export async function setMemberPasscode(
 ): Promise<{ memberId: number; phoneEligible: boolean }> {
   if (!isValidPasscode(passcode)) {
     throw new Error(
-      'Passcode must be exactly four permitted characters.',
+      'PIN must contain 6–12 digits.',
     );
   }
 
@@ -11470,11 +14773,16 @@ export async function setMemberPasscode(
   }
 
   const rawPhone = normalizeText(member.phone);
-  const normalizedPhone = normalizeUgandanPhoneNumber(rawPhone);
+  const memberGroupRow = await db.getFirstAsync<{ group_id: number }>(
+    'SELECT group_id FROM members WHERE id = ? LIMIT 1',
+    memberId,
+  );
+  const groupCountry = await getGroupCountryById(db, Number(memberGroupRow?.group_id ?? 0));
+  const normalizedPhone = normalizeGroupPhoneNumber(rawPhone, groupCountry);
 
   if (rawPhone && !normalizedPhone) {
     throw new Error(
-      'Enter a valid Ugandan phone number, such as 0772123456 or +256772123456.',
+      `Enter a valid phone number, such as ${phoneLocalExample(groupCountry)} or ${phoneExample(groupCountry)}.`,
     );
   }
 
@@ -11519,6 +14827,108 @@ export async function setMemberPasscode(
     memberId,
     phoneEligible: phoneEligible === 1,
   };
+}
+
+/**
+ * Activates every member that has no credential record yet (old data,
+ * restored backups, imports, members added before PINs existed).
+ * Activation does NOT require a PIN: the record is created with a NULL
+ * passcode_hash, so the member counts as activated "without PIN" until a
+ * PIN is set. Safe to call repeatedly. Optionally limited to one group.
+ */
+export async function activateMembersWithoutCredentials(
+  groupId?: number,
+): Promise<number> {
+  const db = await getDatabase();
+  const timestamp = now();
+  const result = await db.runAsync(
+    `INSERT INTO member_credentials (
+       member_id, salt, passcode_hash, phone_eligible,
+       failed_attempts, locked_until, created_at, updated_at
+     )
+     SELECT
+       m.id,
+       lower(hex(randomblob(16))),
+       NULL,
+       CASE WHEN TRIM(COALESCE(m.phone, '')) <> '' THEN 1 ELSE 0 END,
+       0, NULL, ?, ?
+     FROM members m
+     WHERE NOT EXISTS (
+       SELECT 1 FROM member_credentials c WHERE c.member_id = m.id
+     )
+     ${groupId ? 'AND m.group_id = ?' : ''}`,
+    ...(groupId ? [timestamp, timestamp, groupId] : [timestamp, timestamp]),
+  );
+  // Rows that exist but have an empty salt cannot hash a PIN later; repair.
+  await db.runAsync(
+    `UPDATE member_credentials
+     SET salt = lower(hex(randomblob(16))), updated_at = ?
+     WHERE salt IS NULL OR salt = ''`,
+    timestamp,
+  );
+  return Number(result.changes ?? 0);
+}
+
+export type HistoricalChairpersonPinResult =
+  | { success: true }
+  | {
+      success: false;
+      reason:
+        | 'not_chairperson'
+        | 'no_pin'
+        | 'invalid_passcode'
+        | 'incorrect_passcode'
+        | 'locked'
+        | 'member_not_found'
+        | 'member_inactive'
+        | 'wrong_group';
+    };
+
+/**
+ * STRICT RULE: confirming or editing historical records requires the
+ * active Chairperson (Chairperson, Chairman, or Chair role) AND that
+ * member's own correct 6–12 digit PIN. Other leadership positions are not substitutes.
+ */
+export async function verifyHistoricalChairpersonPin(
+  groupId: number,
+  memberId: number,
+  pin: string,
+): Promise<HistoricalChairpersonPinResult> {
+  const db = await getDatabase();
+  const m = await db.getFirstAsync<{
+    group_id: number;
+    status: string;
+    role: string | null;
+    is_super_user: number | null;
+    assigned_roles: string | null;
+    passcode_hash: string | null;
+  }>(
+    `SELECT m.group_id, m.status, m.role, m.is_super_user, m.assigned_roles,
+            c.passcode_hash
+     FROM members m
+     LEFT JOIN member_credentials c ON c.member_id = m.id
+     WHERE m.id = ? LIMIT 1`,
+    memberId,
+  );
+  if (!m) return { success: false, reason: 'member_not_found' };
+  if (Number(m.group_id) !== Number(groupId)) return { success: false, reason: 'wrong_group' };
+  if (m.status !== 'active') return { success: false, reason: 'member_inactive' };
+
+  const roles = [m.role ?? '', ...(m.assigned_roles ?? '').split(',')]
+    .map((r) => r.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '));
+  const isChairperson =
+    roles.includes('chairperson') || roles.includes('chairman') || roles.includes('chair');
+  if (!isChairperson) return { success: false, reason: 'not_chairperson' };
+
+  if (!m.passcode_hash) return { success: false, reason: 'no_pin' };
+
+  const v = await verifyMemberPasscode(memberId, groupId, pin, { requirePhone: false });
+  if (v.success === false) {
+    if (v.reason === 'not_activated') return { success: false, reason: 'no_pin' };
+    if (v.reason === 'phone_required') return { success: false, reason: 'incorrect_passcode' };
+    return { success: false, reason: v.reason };
+  }
+  return { success: true };
 }
 
 /**
@@ -11581,7 +14991,10 @@ export async function verifyMemberPasscode(
   }
 
   if (options.requirePhone !== false) {
-    const normalizedPhone = normalizeUgandanPhoneNumber(row.phone);
+    const normalizedPhone = normalizeGroupPhoneNumber(
+      row.phone,
+      await getGroupCountryById(db, Number(row.group_id)),
+    );
     if (!normalizedPhone || Number(row.phone_eligible ?? 0) !== 1) {
       return { success: false, reason: 'phone_required' };
     }
@@ -11666,7 +15079,7 @@ export async function createAppAccessSession(
     groupId,
   );
 
-  if (!group || group.status !== 'active') {
+  if (!group || !['active', 'registered'].includes(String(group.status).toLowerCase())) {
     throw new Error('Select a registered active group.');
   }
 
@@ -11743,7 +15156,7 @@ export async function authorizeMemberForAppAccess(
       Exclude<MemberPasscodeVerificationResult, { success: true }>['reason'],
       string
     > = {
-      invalid_passcode: 'Enter a valid four-character passcode.',
+      invalid_passcode: 'Enter a PIN containing 6–12 digits.',
       member_not_found: 'Member not found.',
       member_inactive: 'Only active members can authorize the app.',
       wrong_group: 'This member belongs to a different group.',
@@ -11793,6 +15206,38 @@ export async function authorizeMemberForAppAccess(
   );
 
   return getAppAccessProgress(sessionId);
+}
+
+/**
+ * Returns true only when this group has a currently open app-access session
+ * authorised by exactly two executives and one ordinary active member.
+ */
+export async function hasValidAppAccessAuthorization(
+  groupId: number,
+): Promise<boolean> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{
+    executive_count: number;
+    ordinary_count: number;
+    total_count: number;
+  }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND a.authorizer_role = 'executive' THEN 1 ELSE 0 END), 0) AS executive_count,
+       COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND a.authorizer_role = 'ordinary' THEN 1 ELSE 0 END), 0) AS ordinary_count,
+       COUNT(m.id) AS total_count
+     FROM app_access_sessions s
+     LEFT JOIN app_access_authorizers a ON a.session_id = s.id
+     LEFT JOIN members m ON m.id = a.member_id AND m.status = 'active'
+     WHERE s.group_id = ? AND s.status = 'open'
+     GROUP BY s.id
+     ORDER BY s.id DESC
+     LIMIT 1`,
+    groupId,
+  );
+
+  return Number(row?.executive_count ?? 0) === 2 &&
+    Number(row?.ordinary_count ?? 0) === 1 &&
+    Number(row?.total_count ?? 0) === 3;
 }
 
 export async function getAppAccessProgress(
@@ -11856,4 +15301,1088 @@ export async function closeAppAccessSession(
     now(),
     sessionId,
   );
+}
+
+
+/* ============================================================
+   HISTORICAL LEDGER MIGRATION — STEP 2 (DRAFTS ONLY)
+   These records are isolated from financial_transactions. Nothing
+   affects member/group balances until the later approval/posting stage.
+   ============================================================ */
+
+export type HistoricalMigrationEvidenceType = 'manual' | 'pdf' | 'image' | 'audio' | 'video';
+export type HistoricalMigrationStatus = 'pending_review' | 'processing' | 'needs_correction' | 'awaiting_verification' | 'approved' | 'rejected';
+export type HistoricalMigrationCategory = 'savings' | 'loan_issued' | 'loan_repayment' | 'previous_loan_balance' | 'insurance' | 'fine' | 'group_income' | 'group_expense' | 'other';
+
+export type HistoricalMigrationImport = {
+  id: number; group_id: number; evidence_type: HistoricalMigrationEvidenceType;
+  evidence_name: string; evidence_uri: string; source_reference: string; notes: string;
+  status: HistoricalMigrationStatus; created_by_member_id: number | null;
+  created_at: string; updated_at: string; draft_count?: number;
+};
+
+export type HistoricalMigrationDraft = {
+  id: number; import_id: number; group_id: number; member_id: number | null;
+  member_name: string; member_number: string; category: HistoricalMigrationCategory;
+  transaction_date: string; amount: number; is_opening_balance: number;
+  loan_issued_plus_interest: number | null; loan_issued_date: string | null;
+  loan_due_date: string | null; loan_balance_date: string | null;
+  description: string; source_reference: string; status: string;
+  validation_error?: string;
+  is_correction?: number; replaces_draft_id?: number | null; corrected_at?: string | null;
+  corrected_by_chairperson_id?: number | null; correction_reason?: string;
+  previous_value?: number | null; voided_at?: string | null; voided_by_chairperson_id?: number | null;
+  created_at: string; updated_at: string;
+};
+
+async function assertHistoricalMigrationOpen(groupId: number): Promise<void> {
+  const db = await getDatabase();
+  const closure = await db.getFirstAsync<{ id: number }>(
+    'SELECT id FROM historical_migration_closures WHERE group_id = ? LIMIT 1', groupId,
+  );
+  if (closure) {
+    throw new Error('Historical migration has been formally closed for this group. Existing approved records remain available, but new historical imports and changes are locked.');
+  }
+}
+
+export async function createHistoricalMigrationImport(input: {
+  group_id: number; evidence_type: HistoricalMigrationEvidenceType; evidence_name?: string;
+  evidence_uri?: string; source_reference?: string; notes?: string; created_by_member_id?: number | null;
+}): Promise<number> {
+  await assertHistoricalMigrationOpen(input.group_id);
+  const db = await getDatabase();
+  const group = await db.getFirstAsync<{ id: number }>('SELECT id FROM groups WHERE id = ? LIMIT 1', input.group_id);
+  if (!group) throw new Error('The selected group could not be found.');
+  const timestamp = now();
+  const result = await db.runAsync(
+    `INSERT INTO historical_migration_imports
+      (group_id, evidence_type, evidence_name, evidence_uri, source_reference, notes, status, created_by_member_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending_review', ?, ?, ?)`,
+    input.group_id, input.evidence_type, normalizeText(input.evidence_name || ''), normalizeText(input.evidence_uri || ''),
+    normalizeText(input.source_reference || ''), normalizeText(input.notes || ''), input.created_by_member_id ?? null, timestamp, timestamp,
+  );
+  return Number(result.lastInsertRowId);
+}
+
+export async function getHistoricalMigrationImports(groupId: number): Promise<HistoricalMigrationImport[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<HistoricalMigrationImport>(
+    `SELECT i.*, (SELECT COUNT(*) FROM historical_migration_drafts d WHERE d.import_id = i.id) AS draft_count
+     FROM historical_migration_imports i WHERE i.group_id = ? ORDER BY i.created_at DESC, i.id DESC`, groupId,
+  );
+}
+
+export async function updateHistoricalMigrationImportStatus(
+  groupId: number, importId: number, status: Exclude<HistoricalMigrationStatus, 'approved'>, notes?: string,
+): Promise<void> {
+  if (!['pending_review','processing','needs_correction','awaiting_verification','rejected'].includes(status)) throw new Error('Invalid import status.');
+  await assertHistoricalMigrationOpen(groupId);
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ id: number; status: string }>(
+    'SELECT id, status FROM historical_migration_imports WHERE id = ? AND group_id = ? LIMIT 1', importId, groupId,
+  );
+  if (!row) throw new Error('Historical import was not found.');
+  if (row.status === 'approved') throw new Error('Approved imports are locked.');
+  await db.runAsync(
+    `UPDATE historical_migration_imports SET status = ?, notes = CASE WHEN ? = '' THEN notes ELSE ? END, updated_at = ?
+     WHERE id = ? AND group_id = ?`,
+    status, normalizeText(notes || ''), normalizeText(notes || ''), now(), importId, groupId,
+  );
+}
+
+export async function createHistoricalMigrationDraft(input: {
+  import_id: number; group_id: number; member_id?: number | null; category: HistoricalMigrationCategory;
+  transaction_date: string; amount: number; is_opening_balance?: boolean; description?: string; source_reference?: string;
+  loan_issued_plus_interest?: number | null; loan_issued_date?: string | null;
+  loan_due_date?: string | null; loan_balance_date?: string | null;
+}): Promise<number> {
+  await assertHistoricalMigrationOpen(input.group_id);
+  const db = await getDatabase();
+  const imp = await db.getFirstAsync<{ id: number; status: string }>(
+    'SELECT id, status FROM historical_migration_imports WHERE id = ? AND group_id = ? LIMIT 1', input.import_id, input.group_id,
+  );
+  if (!imp) throw new Error('Select a valid evidence import first.');
+  if (!['pending_review','processing','needs_correction'].includes(imp.status)) throw new Error('This import is not open for draft editing.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.transaction_date)) throw new Error('Enter the original transaction date as YYYY-MM-DD.');
+  const date = new Date(`${input.transaction_date}T12:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== input.transaction_date) throw new Error('The original transaction date is invalid.');
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0) throw new Error('Amount must be zero or greater.');
+  if (input.category === 'previous_loan_balance') {
+    const issued = Number(input.loan_issued_plus_interest);
+    if (!Number.isFinite(issued) || issued <= 0) throw new Error('Enter a valid original loan amount including interest. The amount must be greater than zero.');
+    if (!validIsoDateOnly(input.loan_issued_date)) throw new Error('Enter a valid loan issue date as YYYY-MM-DD.');
+    if (!validIsoDateOnly(input.loan_due_date)) throw new Error('Enter a valid loan due date as YYYY-MM-DD.');
+    if (!validIsoDateOnly(input.loan_balance_date || input.transaction_date)) throw new Error('Enter a valid loan balance date as YYYY-MM-DD.');
+  }
+  if (input.member_id != null) {
+    const member = await db.getFirstAsync<{ id: number; full_name: string; member_number: string }>(
+      'SELECT id, full_name, member_number FROM members WHERE id = ? AND group_id = ? LIMIT 1', input.member_id, input.group_id,
+    );
+    if (!member) throw new Error('The selected member does not belong to this group.');
+    const result = await db.runAsync(
+      `INSERT INTO historical_migration_drafts (import_id, group_id, member_id, member_name, member_number, category, transaction_date, amount, loan_issued_plus_interest, loan_issued_date, loan_due_date, loan_balance_date, is_opening_balance, description, source_reference, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`,
+      input.import_id, input.group_id, member.id, member.full_name, member.member_number, input.category, input.transaction_date,
+      amount, input.category === 'previous_loan_balance' ? (input.loan_issued_plus_interest ?? null) : null,
+      input.category === 'previous_loan_balance' ? (input.loan_issued_date ?? null) : null,
+      input.category === 'previous_loan_balance' ? (input.loan_due_date ?? null) : null,
+      input.category === 'previous_loan_balance' ? (input.loan_balance_date ?? input.transaction_date) : null,
+      input.is_opening_balance ? 1 : 0, normalizeText(input.description || ''), normalizeText(input.source_reference || ''), now(), now(),
+    );
+    return Number(result.lastInsertRowId);
+  }
+  if (['savings','loan_issued','loan_repayment','previous_loan_balance','fine','insurance'].includes(input.category)) {
+    throw new Error('Choose the member for this transaction category.');
+  }
+  const result = await db.runAsync(
+    `INSERT INTO historical_migration_drafts (import_id, group_id, member_id, member_name, member_number, category, transaction_date, amount, is_opening_balance, description, source_reference, status, created_at, updated_at)
+     VALUES (?, ?, NULL, '', '', ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`,
+    input.import_id, input.group_id, input.category, input.transaction_date, amount, input.is_opening_balance ? 1 : 0,
+    normalizeText(input.description || ''), normalizeText(input.source_reference || ''), now(), now(),
+  );
+  return Number(result.lastInsertRowId);
+}
+
+export async function getHistoricalMigrationDrafts(importId: number, groupId: number): Promise<HistoricalMigrationDraft[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<HistoricalMigrationDraft>(
+    `SELECT * FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? ORDER BY transaction_date, id`, importId, groupId,
+  );
+}
+
+export async function updateHistoricalMigrationDraft(input: {
+  id: number; import_id: number; group_id: number; member_id?: number | null; category: HistoricalMigrationCategory;
+  transaction_date: string; amount: number; is_opening_balance?: boolean; description?: string; source_reference?: string;
+  loan_issued_plus_interest?: number | null; loan_issued_date?: string | null;
+  loan_due_date?: string | null; loan_balance_date?: string | null;
+}): Promise<void> {
+  await assertHistoricalMigrationOpen(input.group_id);
+  const db = await getDatabase();
+  const imp = await db.getFirstAsync<{ status: string }>(
+    'SELECT status FROM historical_migration_imports WHERE id = ? AND group_id = ? LIMIT 1', input.import_id, input.group_id,
+  );
+  if (!imp || !['pending_review','processing','needs_correction'].includes(imp.status)) throw new Error('This import is closed or awaiting verification.');
+  const date = new Date(`${input.transaction_date}T12:00:00.000Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.transaction_date) || !Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== input.transaction_date) throw new Error('Enter a valid original date as YYYY-MM-DD.');
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0) throw new Error('Amount must be zero or greater.');
+  if (input.category === 'previous_loan_balance') {
+    const issued = Number(input.loan_issued_plus_interest);
+    if (!Number.isFinite(issued) || issued <= 0) throw new Error('Enter a valid original loan amount including interest. The amount must be greater than zero.');
+    if (!validIsoDateOnly(input.loan_issued_date)) throw new Error('Enter a valid loan issue date as YYYY-MM-DD.');
+    if (!validIsoDateOnly(input.loan_due_date)) throw new Error('Enter a valid loan due date as YYYY-MM-DD.');
+    if (!validIsoDateOnly(input.loan_balance_date || input.transaction_date)) throw new Error('Enter a valid loan balance date as YYYY-MM-DD.');
+  }
+  let memberName = '', memberNumber = '';
+  if (input.member_id != null) {
+    const member = await db.getFirstAsync<{ full_name: string; member_number: string }>(
+      'SELECT full_name, member_number FROM members WHERE id = ? AND group_id = ? LIMIT 1', input.member_id, input.group_id,
+    );
+    if (!member) throw new Error('The selected member does not belong to this group.');
+    memberName = member.full_name; memberNumber = member.member_number;
+  } else if (['savings','loan_issued','loan_repayment','previous_loan_balance','fine','insurance'].includes(input.category)) {
+    throw new Error('Choose the member for this transaction category.');
+  }
+  const result = await db.runAsync(
+    `UPDATE historical_migration_drafts SET member_id = ?, member_name = ?, member_number = ?, category = ?, transaction_date = ?, amount = ?, loan_issued_plus_interest = ?, loan_issued_date = ?, loan_due_date = ?, loan_balance_date = ?, is_opening_balance = ?, description = ?, source_reference = ?, status = 'draft', validation_error = '', updated_at = ?
+     WHERE id = ? AND import_id = ? AND group_id = ? AND status != 'approved'`,
+    input.member_id ?? null, memberName, memberNumber, input.category, input.transaction_date, amount,
+    input.category === 'previous_loan_balance' ? (input.loan_issued_plus_interest ?? null) : null,
+    input.category === 'previous_loan_balance' ? (input.loan_issued_date ?? null) : null,
+    input.category === 'previous_loan_balance' ? (input.loan_due_date ?? null) : null,
+    input.category === 'previous_loan_balance' ? (input.loan_balance_date ?? input.transaction_date) : null,
+    input.is_opening_balance ? 1 : 0, normalizeText(input.description || ''), normalizeText(input.source_reference || ''), now(), input.id, input.import_id, input.group_id,
+  );
+  if (result.changes === 0) throw new Error('Draft was not updated. It may be locked or no longer exist.');
+}
+
+export async function deleteHistoricalMigrationDraft(id: number, importId: number, groupId: number): Promise<void> {
+  await assertHistoricalMigrationOpen(groupId);
+  const db = await getDatabase();
+  const imp = await db.getFirstAsync<{ status: string }>(
+    'SELECT status FROM historical_migration_imports WHERE id = ? AND group_id = ? LIMIT 1', importId, groupId,
+  );
+  if (!imp || !['pending_review','processing','needs_correction'].includes(imp.status)) throw new Error('This import is closed or awaiting verification.');
+  await db.runAsync("DELETE FROM historical_migration_drafts WHERE id = ? AND import_id = ? AND group_id = ? AND status != 'approved'", id, importId, groupId);
+}
+
+export async function setHistoricalMigrationDraftsAwaitingVerification(importId: number, groupId: number): Promise<void> {
+  await assertHistoricalMigrationOpen(groupId);
+  const db = await getDatabase();
+  const count = await db.getFirstAsync<{ count: number }>(
+    'SELECT COUNT(*) AS count FROM historical_migration_drafts WHERE import_id = ? AND group_id = ?', importId, groupId,
+  );
+  if (!Number(count?.count || 0)) throw new Error('Add at least one transaction draft before submitting for verification.');
+  await db.withTransactionAsync(async () => {
+    await db.runAsync("UPDATE historical_migration_drafts SET status = 'awaiting_verification', updated_at = ? WHERE import_id = ? AND group_id = ? AND status != 'approved'", now(), importId, groupId);
+    await db.runAsync("UPDATE historical_migration_imports SET status = 'awaiting_verification', updated_at = ? WHERE id = ? AND group_id = ? AND status != 'approved'", now(), importId, groupId);
+  });
+}
+
+/* ============================================================
+   HISTORICAL LEDGER MIGRATION — STEP 3
+   Member verification, validation and administrator approval.
+   Posting and approval audit are atomic and idempotent per draft.
+   ============================================================ */
+
+export async function returnHistoricalMigrationImportForCorrection(
+  groupId: number, importId: number, reviewerMemberId: number, reason = 'Returned by administrator for correction.',
+): Promise<void> {
+  await requireHistoricalChairperson(groupId, reviewerMemberId);
+  await assertHistoricalMigrationOpen(groupId);
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ status: string; notes: string }>(
+    'SELECT status, notes FROM historical_migration_imports WHERE id = ? AND group_id = ? LIMIT 1', importId, groupId,
+  );
+  if (!row) throw new Error('Historical import was not found.');
+  if (row.status !== 'awaiting_verification') throw new Error('Only an import awaiting verification can be returned for correction.');
+  const timestamp = now();
+  const auditNote = `${normalizeText(reason)} (${timestamp})`;
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE historical_migration_drafts SET status = 'needs_correction', updated_at = ? WHERE import_id = ? AND group_id = ? AND status = 'awaiting_verification'",
+      timestamp, importId, groupId,
+    );
+    await db.runAsync(
+      "UPDATE historical_migration_imports SET status = 'needs_correction', notes = ?, updated_at = ? WHERE id = ? AND group_id = ?",
+      [normalizeText(row.notes || ''), auditNote].filter(Boolean).join(' | '), timestamp, importId, groupId,
+    );
+  });
+}
+
+export type HistoricalMigrationApprovalResult = {
+  import_id: number;
+  approved_drafts: number;
+  posted_transactions: number;
+  saved_opening_balances: number;
+  saved_loan_snapshots: number;
+};
+
+export async function approveHistoricalMigrationImport(input: {
+  group_id: number;
+  import_id: number;
+  approver_member_id: number;
+  confirmed_member_numbers: Record<number, string>;
+  evidence_reviewed: boolean;
+  amounts_reviewed: boolean;
+  draft_ids?: number[];
+}): Promise<HistoricalMigrationApprovalResult> {
+  const { group_id: groupId, import_id: importId, approver_member_id: approverId } = input;
+  await requireHistoricalChairperson(groupId, approverId);
+  await assertHistoricalMigrationOpen(groupId);
+  if (input.evidence_reviewed !== true || input.amounts_reviewed !== true) {
+    throw new Error('Confirm that the original ledger evidence and every amount/date have been reviewed before approval.');
+  }
+
+  const db = await getDatabase();
+  const timestamp = now();
+  const result: HistoricalMigrationApprovalResult = {
+    import_id: importId, approved_drafts: 0, posted_transactions: 0,
+    saved_opening_balances: 0, saved_loan_snapshots: 0,
+  };
+
+  await db.withTransactionAsync(async () => {
+    const existingClosure = await db.getFirstAsync<{ id: number }>(
+      'SELECT id FROM historical_migration_closures WHERE group_id = ? LIMIT 1', groupId,
+    );
+    if (existingClosure) throw new Error('Historical migration has already been closed for this group.');
+    const imp = await db.getFirstAsync<{
+      id: number; group_id: number; status: string; evidence_name: string; source_reference: string;
+    }>(
+      'SELECT id, group_id, status, evidence_name, source_reference FROM historical_migration_imports WHERE id = ? AND group_id = ? LIMIT 1',
+      importId, groupId,
+    );
+    if (!imp) throw new Error('The selected historical import does not belong to this group.');
+    if (imp.status !== 'awaiting_verification') throw new Error('Only imports awaiting verification can be approved.');
+
+    const selectedDraftIds = Array.from(new Set((input.draft_ids ?? []).map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+    const draftFilter = selectedDraftIds.length
+      ? ` AND id IN (${selectedDraftIds.map(() => '?').join(',')})`
+      : '';
+    const drafts = await db.getAllAsync<HistoricalMigrationDraft>(
+      `SELECT * FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status <> 'rejected'${draftFilter} ORDER BY transaction_date ASC, id ASC`,
+      importId, groupId, ...selectedDraftIds,
+    );
+    if (!drafts.length) throw new Error('There are no transaction drafts to approve.');
+    if (selectedDraftIds.length && drafts.length !== selectedDraftIds.length) {
+      throw new Error('One or more selected HASH records do not belong to this import or are no longer available.');
+    }
+
+    const today = new Date();
+    const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const memberRequired = new Set(['savings','loan_issued','loan_repayment','previous_loan_balance','fine','insurance']);
+    const supported = new Set(['savings','loan_issued','loan_repayment','previous_loan_balance','fine','insurance','group_income','group_expense']);
+
+    // Validate the entire batch before the first financial write.
+    const verifiedMembers = new Map<number, { id: number; member_number: string; full_name: string }>();
+    for (const draft of drafts) {
+      if (draft.status !== 'awaiting_verification') throw new Error(`Draft #${draft.id} is not awaiting verification.`);
+      if (!supported.has(draft.category)) throw new Error(`Draft #${draft.id} uses category "${draft.category}". Select a supported financial category before approval.`);
+      if (!validIsoDateOnly(draft.transaction_date) || draft.transaction_date > todayIso) throw new Error(`Draft #${draft.id} has an invalid or future transaction date.`);
+      const amount = Number(draft.amount);
+      if (!Number.isFinite(amount) || amount < 0 || (draft.category !== 'previous_loan_balance' && amount <= 0)) {
+        throw new Error(`Draft #${draft.id} has an invalid amount.`);
+      }
+      if (draft.category === 'previous_loan_balance') {
+        const issued = Number(draft.loan_issued_plus_interest);
+        if (!Number.isFinite(issued) || issued < 0 ||
+            !validIsoDateOnly(draft.loan_issued_date) ||
+            !validIsoDateOnly(draft.loan_due_date) ||
+            !validIsoDateOnly(draft.loan_balance_date || draft.transaction_date)) {
+          throw new Error(`Draft #${draft.id} is missing a valid original loan amount or loan date.`);
+        }
+      }
+      if (draft.is_opening_balance === 1 && draft.category !== 'savings') {
+        throw new Error(`Draft #${draft.id}: the opening-balance flag is only valid for a savings opening balance. Previous loan balances use their own snapshot category.`);
+      }
+      const priorApproval = await db.getFirstAsync<{ id: number }>(
+        'SELECT id FROM historical_migration_approvals WHERE draft_id = ? LIMIT 1', draft.id,
+      );
+      if (priorApproval) throw new Error(`Draft #${draft.id} has already been approved and cannot be posted again.`);
+      if (memberRequired.has(draft.category)) {
+        if (!draft.member_id) throw new Error(`Draft #${draft.id} requires a member.`);
+        const member = await db.getFirstAsync<{ id: number; member_number: string; full_name: string }>(
+          'SELECT id, member_number, full_name FROM members WHERE id = ? AND group_id = ? LIMIT 1',
+          draft.member_id, groupId,
+        );
+        if (!member) throw new Error(`The member on draft #${draft.id} does not belong to this group.`);
+        const typedNumber = normalizeText(input.confirmed_member_numbers[draft.id] || '').toUpperCase();
+        if (!typedNumber || typedNumber !== normalizeText(member.member_number).toUpperCase()) {
+          throw new Error(`Verify the member number for ${member.full_name} on draft #${draft.id}. Enter the exact number shown in the member register.`);
+        }
+        if (draft.member_number && normalizeText(draft.member_number).toUpperCase() !== normalizeText(member.member_number).toUpperCase()) {
+          throw new Error(`Draft #${draft.id} has a member-number mismatch. Return to Step 2 and correct the member before approval.`);
+        }
+        verifiedMembers.set(draft.id, member);
+      } else if (draft.member_id != null) {
+        const member = await db.getFirstAsync<{ id: number; member_number: string; full_name: string }>(
+          'SELECT id, member_number, full_name FROM members WHERE id = ? AND group_id = ? LIMIT 1',
+          draft.member_id, groupId,
+        );
+        if (!member) throw new Error(`The optional member on draft #${draft.id} does not belong to this group.`);
+        verifiedMembers.set(draft.id, member);
+      }
+    }
+
+    await ensureFinancialAccountsForGroup(db, groupId);
+
+    for (const draft of drafts) {
+      const amount = Number(draft.amount);
+      const member = verifiedMembers.get(draft.id) || null;
+      const sourceReference = normalizeText(draft.source_reference || imp.source_reference || '')
+        || `HIST-MIG-${groupId}-${importId}-${draft.id}`;
+      const description = normalizeText(draft.description || '') || `Historical ${draft.category.replace(/_/g, ' ')}`;
+      const reason = `${description} — ${sourceReference}`;
+      const ledgerDate = `${draft.transaction_date}T12:00:00.000Z`;
+      let postingKind = 'financial_transaction';
+      let transactionId: number | null = null;
+      let loanBalanceId: number | null = null;
+
+      if (draft.category === 'savings' && draft.is_opening_balance === 1) {
+        postingKind = 'opening_savings_balance';
+        const existing = await db.getFirstAsync<{ opening_savings: number | null }>(
+          'SELECT opening_savings FROM member_opening_balances WHERE group_id = ? AND member_id = ? LIMIT 1',
+          groupId, member!.id,
+        );
+        if (existing && existing.opening_savings != null && Number(existing.opening_savings) !== 0) {
+          throw new Error(`Member ${member!.member_number} already has an opening savings balance. Reconcile it before approving this new opening balance.`);
+        }
+        if (existing) {
+          await db.runAsync(
+            'UPDATE member_opening_balances SET opening_savings = ?, saved_at = ? WHERE group_id = ? AND member_id = ?',
+            amount, timestamp, groupId, member!.id,
+          );
+        } else {
+          await db.runAsync(
+            `INSERT INTO member_opening_balances (member_id, group_id, opening_shares, share_value, opening_savings, opening_loan_balance, loan_due_date, saved_at)
+             VALUES (?, ?, NULL, NULL, ?, 0, NULL, ?)`,
+            member!.id, groupId, amount, timestamp,
+          );
+        }
+        result.saved_opening_balances += 1;
+      } else if (draft.category === 'previous_loan_balance') {
+        postingKind = 'loan_balance_snapshot';
+        const snapshotDate = draft.loan_balance_date || draft.transaction_date;
+        const duplicateDate = await db.getFirstAsync<{ id: number }>(
+          'SELECT id FROM historical_member_loan_balances WHERE group_id = ? AND member_id = ? AND transaction_date = ? AND is_deleted = 0 LIMIT 1',
+          groupId, member!.id, snapshotDate,
+        );
+        if (duplicateDate) throw new Error(`Member ${member!.member_number} already has a loan balance snapshot on ${snapshotDate}. Reconcile the existing snapshot first.`);
+        const inserted = await db.runAsync(
+          `INSERT INTO historical_member_loan_balances (group_id, member_id, balance, loan_issued_plus_interest, loan_issued_date, loan_due_date, book_entry_date, transaction_date, source_reference, source_notes, is_deleted, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+          groupId, member!.id, amount, draft.loan_issued_plus_interest ?? null,
+          draft.loan_issued_date ?? null, draft.loan_due_date ?? null, draft.transaction_date,
+          snapshotDate, `${sourceReference}-D${draft.id}`.slice(0, 120), reason, timestamp,
+        );
+        loanBalanceId = Number(inserted.lastInsertRowId);
+        result.saved_loan_snapshots += 1;
+      } else {
+        let accountType: FinancialAccountType;
+        let transactionType: string;
+        let signedAmount = amount;
+        switch (draft.category) {
+          case 'savings': accountType = 'savings'; transactionType = 'savings_contribution'; break;
+          case 'loan_issued': accountType = 'loan_fund'; transactionType = 'loan_issued'; signedAmount = -amount; break;
+          case 'loan_repayment': accountType = 'loan_repayment'; transactionType = 'loan_repayment'; break;
+          case 'insurance': accountType = 'insurance_fund'; transactionType = 'insurance_contribution'; break;
+          case 'fine': accountType = 'fines'; transactionType = 'fine_payment'; break;
+          case 'group_income': accountType = 'external_fund'; transactionType = 'external_fund'; break;
+          case 'group_expense': accountType = 'expenditure_fund'; transactionType = 'expenditure'; signedAmount = -amount; break;
+          default: throw new Error(`Unsupported financial category on draft #${draft.id}.`);
+        }
+        const inserted = await db.runAsync(
+          `INSERT INTO financial_transactions (group_id, account_type, amount, reason, member_id, meeting_id, collection_id, transaction_type, reversed_transaction_id, reversed, created_at)
+           VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?)`,
+          groupId, accountType, signedAmount, reason, member?.id ?? null, transactionType, ledgerDate,
+        );
+        transactionId = Number(inserted.lastInsertRowId);
+        if (draft.category === 'loan_repayment') {
+          // Re-run the chronological split migration when the next financial
+          // summary is requested, including this newly approved backdated row.
+          await db.runAsync('UPDATE groups SET loan_repayment_split_migrated_at = NULL WHERE id = ?', groupId);
+        }
+        await db.runAsync(
+          'UPDATE financial_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND account_type = ?',
+          signedAmount, timestamp, groupId, accountType,
+        );
+        if (draft.category === 'fine' || draft.category === 'insurance') {
+          await db.runAsync(
+            `INSERT INTO historical_extra_entries
+              (group_id, member_id, transaction_id, entry_type, amount, transaction_date, fine_reason, lender_name, interest_amount, due_date, source_reference, source_notes, is_deleted, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?, ?, 0, ?)`,
+            groupId, member?.id ?? null, transactionId, draft.category, amount, draft.transaction_date,
+            draft.category === 'fine' ? (description || 'other') : '', sourceReference, reason, timestamp,
+          );
+        }
+        if (member) {
+          // The member passbook records loan issued as a positive amount in the existing app convention.
+          const passbookAmount = draft.category === 'loan_issued' ? amount : signedAmount;
+          const passbookType = draft.category === 'fine'
+            ? 'fine'
+            : (draft.category === 'group_income' || draft.category === 'group_expense')
+              ? 'historical_group_transaction'
+              : transactionType;
+          await addPassbookEntry(db, groupId, member.id, null, transactionId, passbookType, passbookAmount, reason, ledgerDate);
+        }
+        result.posted_transactions += 1;
+      }
+
+      await db.runAsync(
+        `INSERT INTO historical_migration_approvals
+          (group_id, import_id, draft_id, approved_by_member_id, verified_member_id, confirmed_member_number,
+           posting_kind, posted_transaction_id, posted_loan_balance_id, source_reference, approved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        groupId, importId, draft.id, approverId, member?.id ?? null,
+        member ? normalizeText(input.confirmed_member_numbers[draft.id]).toUpperCase() : '',
+        postingKind, transactionId, loanBalanceId, sourceReference, timestamp,
+      );
+      await db.runAsync(
+        "UPDATE historical_migration_drafts SET status = 'approved', updated_at = ? WHERE id = ? AND import_id = ? AND group_id = ?",
+        timestamp, draft.id, importId, groupId,
+      );
+      result.approved_drafts += 1;
+    }
+
+    const remainingDrafts = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+      importId, groupId,
+    );
+    if (Number(remainingDrafts?.count ?? 0) === 0) {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'approved', updated_at = ? WHERE id = ? AND group_id = ?",
+        timestamp, importId, groupId,
+      );
+    }
+    await db.runAsync('UPDATE groups SET last_activity_at = ? WHERE id = ?', timestamp, groupId);
+  });
+
+  return result;
+}
+
+
+export type ConfirmAllHistoricalResult =
+  | {
+      success: true;
+      already_confirmed: boolean;
+      imports_approved: number;
+      approved_drafts: number;
+      posted_transactions: number;
+      saved_opening_balances: number;
+      saved_loan_snapshots: number;
+      superseded_skipped: number;
+      failed_records: Array<{ hash: number; reason: string }>;
+    }
+  | Extract<HistoricalChairpersonPinResult, { success: false }>;
+
+/**
+ * "CONFIRM ALL RECORDS": the ONLY path that moves reviewed historical
+ * drafts into the real ledger (financial accounts, member passbooks, loan
+ * snapshots) so they appear on the Home screen.
+ *
+ * Rule: the active Chairperson with the correct PIN only (checked here, inside the
+ * same call, so it cannot be bypassed from the screen).
+ *
+ * Every approved import remains in the ledger. New imports are additive:
+ * records from earlier imports are never superseded or rejected merely
+ * because a later import contains the same member/category. Each draft is
+ * posted once, guarded by its approval status and approval audit row.
+ */
+export async function confirmAllHistoricalRecords(input: {
+  group_id: number;
+  chairperson_member_id: number;
+  pin: string;
+}): Promise<ConfirmAllHistoricalResult> {
+  const { group_id: groupId, chairperson_member_id: chairpersonId } = input;
+
+  const auth = await verifyHistoricalChairpersonPin(groupId, chairpersonId, input.pin);
+  if (auth.success === false) return auth;
+
+  await assertHistoricalMigrationOpen(groupId);
+  const db = await getDatabase();
+
+  const imports = await db.getAllAsync<{ id: number }>(
+    "SELECT id FROM historical_migration_imports WHERE group_id = ? AND status NOT IN ('approved','rejected') ORDER BY id ASC",
+    groupId,
+  );
+  const totals = {
+    success: true as const,
+    already_confirmed: false,
+    imports_approved: 0,
+    approved_drafts: 0,
+    posted_transactions: 0,
+    saved_opening_balances: 0,
+    saved_loan_snapshots: 0,
+    superseded_skipped: 0,
+    failed_records: [] as Array<{ hash: number; reason: string }>,
+  };
+  if (!imports.length) return { ...totals, already_confirmed: true };
+
+  const importIds = imports.map((i) => Number(i.id));
+  const drafts = await db.getAllAsync<HistoricalMigrationDraft>(
+    `SELECT * FROM historical_migration_drafts
+     WHERE group_id = ? AND import_id IN (${importIds.map(() => '?').join(',')})
+       AND status NOT IN ('approved','rejected')
+     ORDER BY import_id ASC, id ASC`,
+    groupId, ...importIds,
+  );
+
+  // All pending drafts from every open import are eligible. Previously
+  // approved drafts are excluded by the query above, so confirming again is
+  // idempotent and cannot post an earlier record twice.
+  const toPost = drafts;
+  const timestamp = now();
+  totals.superseded_skipped = 0;
+
+  const memberNumbers = new Map<number, string>();
+  for (const m of await db.getAllAsync<{ id: number; member_number: string }>(
+    'SELECT id, member_number FROM members WHERE group_id = ?', groupId,
+  )) memberNumbers.set(Number(m.id), String(m.member_number));
+
+  for (const importId of importIds) {
+    const mine = toPost.filter((d) => Number(d.import_id) === importId);
+    if (!mine.length) {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'rejected', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+        timestamp, importId, groupId,
+      );
+      continue;
+    }
+
+    for (const draft of mine) {
+      try {
+        // The approval function expects the import to be awaiting verification.
+        await db.runAsync(
+          "UPDATE historical_migration_drafts SET status = 'awaiting_verification', validation_error = '', updated_at = ? WHERE id = ? AND import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+          now(), draft.id, importId, groupId,
+        );
+        await db.runAsync(
+          "UPDATE historical_migration_imports SET status = 'awaiting_verification', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+          now(), importId, groupId,
+        );
+
+        const confirmed: Record<number, string> = {};
+        if (draft.member_id != null) {
+          confirmed[Number(draft.id)] = memberNumbers.get(Number(draft.member_id)) ?? '';
+        }
+
+        const result = await approveHistoricalMigrationImport({
+          group_id: groupId,
+          import_id: importId,
+          approver_member_id: chairpersonId,
+          confirmed_member_numbers: confirmed,
+          evidence_reviewed: true,
+          amounts_reviewed: true,
+          draft_ids: [Number(draft.id)],
+        });
+        totals.approved_drafts += result.approved_drafts;
+        totals.posted_transactions += result.posted_transactions;
+        totals.saved_opening_balances += result.saved_opening_balances;
+        totals.saved_loan_snapshots += result.saved_loan_snapshots;
+      } catch (error: any) {
+        const reason = String(error?.message || error || 'This record could not be imported.');
+        totals.failed_records.push({ hash: Number(draft.id), reason });
+        await db.runAsync(
+          "UPDATE historical_migration_drafts SET status = 'needs_correction', validation_error = ?, updated_at = ? WHERE id = ? AND import_id = ? AND group_id = ? AND status <> 'approved'",
+          reason, now(), draft.id, importId, groupId,
+        );
+        await db.runAsync(
+          "UPDATE historical_migration_imports SET status = 'needs_correction', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+          now(), importId, groupId,
+        );
+      }
+    }
+
+    const remaining = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_drafts WHERE import_id = ? AND group_id = ? AND status NOT IN ('approved','rejected')",
+      importId, groupId,
+    );
+    if (Number(remaining?.count ?? 0) === 0) {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'approved', updated_at = ? WHERE id = ? AND group_id = ?",
+        now(), importId, groupId,
+      );
+      totals.imports_approved += 1;
+    } else {
+      await db.runAsync(
+        "UPDATE historical_migration_imports SET status = 'needs_correction', updated_at = ? WHERE id = ? AND group_id = ? AND status <> 'approved'",
+        now(), importId, groupId,
+      );
+    }
+  }
+
+  return totals;
+}
+
+/* ============================================================
+   HISTORICAL LEDGER MIGRATION — STEP 4
+   Read-only reconciliation report. This does not post, reverse,
+   edit or delete financial records.
+   ============================================================ */
+
+export type HistoricalMigrationReconciliation = {
+  imports: {
+    total: number;
+    approved: number;
+    rejected: number;
+    awaiting_verification: number;
+    pending_or_correction: number;
+  };
+  drafts: {
+    total: number;
+    approved: number;
+    unapproved: number;
+    approved_value: number;
+  };
+  categories: Array<{
+    category: string;
+    total_count: number;
+    approved_count: number;
+    approved_amount: number;
+    opening_savings_amount: number;
+  }>;
+  recent_approvals: Array<{
+    draft_id: number;
+    category: string;
+    transaction_date: string;
+    amount: number;
+    member_name: string;
+    member_number: string;
+    approver_name: string;
+    source_reference: string;
+    posting_kind: string;
+    approved_at: string;
+  }>;
+};
+
+export async function getHistoricalMigrationReconciliation(
+  groupId: number,
+): Promise<HistoricalMigrationReconciliation> {
+  const db = await getDatabase();
+  const importCounts = await db.getFirstAsync<{
+    total: number; approved: number; rejected: number;
+    awaiting_verification: number; pending_or_correction: number;
+  }>(
+    `SELECT COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) AS approved,
+      COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected,
+      COALESCE(SUM(CASE WHEN status = 'awaiting_verification' THEN 1 ELSE 0 END), 0) AS awaiting_verification,
+      COALESCE(SUM(CASE WHEN status IN ('pending_review','processing','needs_correction') THEN 1 ELSE 0 END), 0) AS pending_or_correction
+     FROM historical_migration_imports WHERE group_id = ?`,
+    groupId,
+  );
+  const draftCounts = await db.getFirstAsync<{
+    total: number; approved: number; unapproved: number; approved_value: number;
+  }>(
+    `SELECT COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) AS approved,
+      COALESCE(SUM(CASE WHEN status != 'approved' THEN 1 ELSE 0 END), 0) AS unapproved,
+      COALESCE(SUM(CASE WHEN status = 'approved' AND category NOT IN ('previous_loan_balance') THEN amount ELSE 0 END), 0) AS approved_value
+     FROM historical_migration_drafts WHERE group_id = ?`,
+    groupId,
+  );
+  const categoryRows = await db.getAllAsync<{
+    category: string; total_count: number; approved_count: number;
+    approved_amount: number; opening_savings_amount: number;
+  }>(
+    `SELECT category,
+      COUNT(*) AS total_count,
+      COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) AS approved_count,
+      COALESCE(SUM(CASE WHEN status = 'approved' AND category != 'previous_loan_balance' THEN amount ELSE 0 END), 0) AS approved_amount,
+      COALESCE(SUM(CASE WHEN status = 'approved' AND category = 'savings' AND is_opening_balance = 1 THEN amount ELSE 0 END), 0) AS opening_savings_amount
+     FROM historical_migration_drafts WHERE group_id = ? GROUP BY category ORDER BY category`,
+    groupId,
+  );
+  const recentApprovals = await db.getAllAsync<{
+    draft_id: number; category: string; transaction_date: string; amount: number;
+    member_name: string; member_number: string; approver_name: string;
+    source_reference: string; posting_kind: string; approved_at: string;
+  }>(
+    `SELECT d.id AS draft_id, d.category, d.transaction_date, d.amount,
+      COALESCE(m.full_name, d.member_name, 'Group transaction') AS member_name,
+      COALESCE(m.member_number, d.member_number, '') AS member_number,
+      approver.full_name AS approver_name, a.source_reference, a.posting_kind, a.approved_at
+     FROM historical_migration_approvals a
+     JOIN historical_migration_drafts d ON d.id = a.draft_id AND d.group_id = a.group_id
+     LEFT JOIN members m ON m.id = a.verified_member_id AND m.group_id = a.group_id
+     JOIN members approver ON approver.id = a.approved_by_member_id
+     WHERE a.group_id = ? ORDER BY a.approved_at DESC, a.id DESC LIMIT 100`,
+    groupId,
+  );
+  return {
+    imports: {
+      total: Number(importCounts?.total || 0),
+      approved: Number(importCounts?.approved || 0),
+      rejected: Number(importCounts?.rejected || 0),
+      awaiting_verification: Number(importCounts?.awaiting_verification || 0),
+      pending_or_correction: Number(importCounts?.pending_or_correction || 0),
+    },
+    drafts: {
+      total: Number(draftCounts?.total || 0),
+      approved: Number(draftCounts?.approved || 0),
+      unapproved: Number(draftCounts?.unapproved || 0),
+      approved_value: Number(draftCounts?.approved_value || 0),
+    },
+    categories: categoryRows.map((row) => ({
+      category: row.category,
+      total_count: Number(row.total_count || 0),
+      approved_count: Number(row.approved_count || 0),
+      approved_amount: Number(row.approved_amount || 0),
+      opening_savings_amount: Number(row.opening_savings_amount || 0),
+    })),
+    recent_approvals: recentApprovals.map((row) => ({
+      ...row,
+      draft_id: Number(row.draft_id),
+      amount: Number(row.amount || 0),
+    })),
+  };
+}
+
+export async function getHistoricalMigrationApprovalHistory(
+  groupId: number,
+  importId: number,
+): Promise<Array<{
+  draft_id: number; approved_by_member_id: number; approver_name: string;
+  verified_member_id: number | null; confirmed_member_number: string;
+  posting_kind: string; posted_transaction_id: number | null;
+  posted_loan_balance_id: number | null; source_reference: string; approved_at: string;
+}>> {
+  const db = await getDatabase();
+  return db.getAllAsync<{
+    draft_id: number; approved_by_member_id: number; approver_name: string;
+    verified_member_id: number | null; confirmed_member_number: string;
+    posting_kind: string; posted_transaction_id: number | null;
+    posted_loan_balance_id: number | null; source_reference: string; approved_at: string;
+  }>(
+    `SELECT a.draft_id, a.approved_by_member_id, approver.full_name AS approver_name,
+            a.verified_member_id, a.confirmed_member_number, a.posting_kind,
+            a.posted_transaction_id, a.posted_loan_balance_id, a.source_reference, a.approved_at
+     FROM historical_migration_approvals a
+     JOIN members approver ON approver.id = a.approved_by_member_id
+     WHERE a.group_id = ? AND a.import_id = ? ORDER BY a.id ASC`,
+    groupId, importId,
+  );
+}
+
+/* ============================================================
+   HISTORICAL LEDGER MIGRATION — STEP 5 (FINAL)
+   One-time, immutable group sign-off. This closes historical imports only;
+   it does not stop normal ongoing digital VSLA transactions.
+   ============================================================ */
+
+export type HistoricalMigrationClosure = {
+  id: number;
+  group_id: number;
+  signed_off_by_member_id: number;
+  signed_off_by_name: string;
+  signed_off_by_number: string;
+  signed_off_at: string;
+  closure_date: string;
+  active_member_count: number;
+  approved_import_count: number;
+  approved_draft_count: number;
+  rejected_import_count: number;
+  verified_group_cash: number;
+  verified_insurance_fund: number;
+  verified_fines_fund: number;
+  verified_outstanding_loans: number;
+  paper_ledgers_reviewed: number;
+  member_balances_reviewed: number;
+  group_funds_reconciled: number;
+  unresolved_items_resolved: number;
+  rejected_items_reviewed: number;
+  final_backup_completed: number;
+  closure_notes: string;
+};
+
+export type HistoricalMigrationClosureStatus = {
+  closed: boolean;
+  closure: HistoricalMigrationClosure | null;
+  active_member_count: number;
+  total_imports: number;
+  approved_imports: number;
+  rejected_imports: number;
+  unresolved_imports: number;
+  total_drafts: number;
+  approved_drafts: number;
+  unapproved_drafts: number;
+};
+
+export async function getHistoricalMigrationClosureStatus(
+  groupId: number,
+): Promise<HistoricalMigrationClosureStatus> {
+  const db = await getDatabase();
+  const [closure, members, imports, drafts] = await Promise.all([
+    db.getFirstAsync<HistoricalMigrationClosure>(
+      `SELECT c.*, m.full_name AS signed_off_by_name, m.member_number AS signed_off_by_number
+       FROM historical_migration_closures c
+       JOIN members m ON m.id = c.signed_off_by_member_id
+       WHERE c.group_id = ? LIMIT 1`, groupId,
+    ),
+    db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM members WHERE group_id = ? AND status = 'active'", groupId,
+    ),
+    db.getFirstAsync<{
+      total: number; approved: number; rejected: number; unresolved: number;
+    }>(
+      `SELECT COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END),0) AS approved,
+        COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END),0) AS rejected,
+        COALESCE(SUM(CASE WHEN status IN ('pending_review','processing','needs_correction','awaiting_verification') THEN 1 ELSE 0 END),0) AS unresolved
+       FROM historical_migration_imports WHERE group_id = ?`, groupId,
+    ),
+    db.getFirstAsync<{ total: number; approved: number; unapproved: number }>(
+      `SELECT COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN d.status = 'approved' THEN 1 ELSE 0 END),0) AS approved,
+        COALESCE(SUM(CASE WHEN d.status != 'approved' AND i.status != 'rejected' THEN 1 ELSE 0 END),0) AS unapproved
+       FROM historical_migration_drafts d
+       JOIN historical_migration_imports i ON i.id = d.import_id AND i.group_id = d.group_id
+       WHERE d.group_id = ?`, groupId,
+    ),
+  ]);
+  return {
+    closed: !!closure,
+    closure: closure ? {
+      ...closure,
+      active_member_count: Number(closure.active_member_count || 0),
+      approved_import_count: Number(closure.approved_import_count || 0),
+      approved_draft_count: Number(closure.approved_draft_count || 0),
+      rejected_import_count: Number(closure.rejected_import_count || 0),
+      verified_group_cash: Number(closure.verified_group_cash || 0),
+      verified_insurance_fund: Number(closure.verified_insurance_fund || 0),
+      verified_fines_fund: Number(closure.verified_fines_fund || 0),
+      verified_outstanding_loans: Number(closure.verified_outstanding_loans || 0),
+    } : null,
+    active_member_count: Number(members?.count || 0),
+    total_imports: Number(imports?.total || 0),
+    approved_imports: Number(imports?.approved || 0),
+    rejected_imports: Number(imports?.rejected || 0),
+    unresolved_imports: Number(imports?.unresolved || 0),
+    total_drafts: Number(drafts?.total || 0),
+    approved_drafts: Number(drafts?.approved || 0),
+    unapproved_drafts: Number(drafts?.unapproved || 0),
+  };
+}
+
+export async function closeHistoricalMigration(input: {
+  group_id: number;
+  signed_off_by_member_id: number;
+  verified_group_cash: number;
+  verified_insurance_fund: number;
+  verified_fines_fund: number;
+  verified_outstanding_loans: number;
+  paper_ledgers_reviewed: boolean;
+  member_balances_reviewed: boolean;
+  group_funds_reconciled: boolean;
+  unresolved_items_resolved: boolean;
+  rejected_items_reviewed: boolean;
+  final_backup_completed: boolean;
+  closure_notes: string;
+}): Promise<number> {
+  const groupId = Number(input.group_id);
+  const signerId = Number(input.signed_off_by_member_id);
+  await requireHistoricalChairperson(groupId, signerId);
+  const confirmations = [
+    input.paper_ledgers_reviewed,
+    input.member_balances_reviewed,
+    input.group_funds_reconciled,
+    input.unresolved_items_resolved,
+    input.rejected_items_reviewed,
+    input.final_backup_completed,
+  ];
+  if (confirmations.some((value) => value !== true)) {
+    throw new Error('Complete all six migration sign-off checks before closing the historical migration.');
+  }
+  const values = [
+    input.verified_group_cash,
+    input.verified_insurance_fund,
+    input.verified_fines_fund,
+    input.verified_outstanding_loans,
+  ].map(Number);
+  if (values.some((value) => !Number.isFinite(value) || value < 0)) {
+    throw new Error(`Enter valid non-negative ${cur()} figures for cash, insurance, fines and outstanding loans.`);
+  }
+  const notes = normalizeText(input.closure_notes || '');
+  if (notes.length < 12) throw new Error('Enter a sign-off note of at least 12 characters describing the final ledger comparison.');
+
+  const db = await getDatabase();
+  const timestamp = now();
+  const date = timestamp.slice(0, 10);
+  let closureId = 0;
+  await db.withTransactionAsync(async () => {
+    const alreadyClosed = await db.getFirstAsync<{ id: number }>(
+      'SELECT id FROM historical_migration_closures WHERE group_id = ? LIMIT 1', groupId,
+    );
+    if (alreadyClosed) throw new Error('Historical migration has already been closed. The sign-off is permanent.');
+    const unresolved = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM historical_migration_imports
+       WHERE group_id = ? AND status IN ('pending_review','processing','needs_correction','awaiting_verification')`, groupId,
+    );
+    const unapproved = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM historical_migration_drafts d
+       JOIN historical_migration_imports i ON i.id = d.import_id AND i.group_id = d.group_id
+       WHERE d.group_id = ? AND d.status != 'approved' AND i.status != 'rejected'`, groupId,
+    );
+    const approvedDrafts = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_drafts WHERE group_id = ? AND status = 'approved'", groupId,
+    );
+    const approvedImports = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_imports WHERE group_id = ? AND status = 'approved'", groupId,
+    );
+    const rejectedImports = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM historical_migration_imports WHERE group_id = ? AND status = 'rejected'", groupId,
+    );
+    const activeMembers = await db.getFirstAsync<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM members WHERE group_id = ? AND status = 'active'", groupId,
+    );
+    const unresolvedCount = Number(unresolved?.count || 0);
+    const unapprovedCount = Number(unapproved?.count || 0);
+    const approvedDraftCount = Number(approvedDrafts?.count || 0);
+    const activeMemberCount = Number(activeMembers?.count || 0);
+    if (unresolvedCount > 0) throw new Error(`Resolve all pending, processing, correction and awaiting-verification imports first. ${unresolvedCount} import(s) remain unresolved.`);
+    if (unapprovedCount > 0) throw new Error(`Approve or reject every remaining draft before closure. ${unapprovedCount} draft(s) remain unapproved.`);
+    if (approvedDraftCount === 0) throw new Error('No historical transaction drafts have been approved. Complete the ledger migration before signing it off.');
+    if (activeMemberCount === 0) throw new Error('This group has no active members to verify.');
+    const inserted = await db.runAsync(
+      `INSERT INTO historical_migration_closures (
+        group_id, signed_off_by_member_id, signed_off_at, closure_date,
+        active_member_count, approved_import_count, approved_draft_count, rejected_import_count,
+        verified_group_cash, verified_insurance_fund, verified_fines_fund, verified_outstanding_loans,
+        paper_ledgers_reviewed, member_balances_reviewed, group_funds_reconciled,
+        unresolved_items_resolved, rejected_items_reviewed, final_backup_completed, closure_notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1, 1, 1, 1, ?)`,
+      groupId, signerId, timestamp, date, activeMemberCount,
+      Number(approvedImports?.count || 0), approvedDraftCount, Number(rejectedImports?.count || 0),
+      values[0], values[1], values[2], values[3], notes,
+    );
+    closureId = Number(inserted.lastInsertRowId);
+  });
+  return closureId;
+}
+
+
+/** Shared SQLite handle for small service modules (e.g. SMS history). */
+export async function getAppDatabase(): Promise<SQLite.SQLiteDatabase> {
+  return getDatabase();
+}
+
+/** Read-only financial overview used by the Savings & Loans dashboard. */
+export async function getSavingsLoansOverview(groupId: number) {
+  const db = await getDatabase();
+  const members = await db.getAllAsync<any>(
+    `SELECT id, member_number, full_name, status FROM members
+     WHERE group_id = ? AND LOWER(COALESCE(status, 'active')) = 'active'
+     ORDER BY full_name COLLATE NOCASE`, groupId,
+  );
+  const savings = await db.getAllAsync<any>(
+    `SELECT t.id, t.member_id, t.amount, t.reason, t.created_at, t.meeting_id
+     FROM financial_transactions t
+     WHERE t.group_id = ? AND t.account_type = 'savings' AND t.transaction_type = 'savings_contribution'
+       AND t.reversed = 0 AND t.member_id IS NOT NULL
+     ORDER BY t.created_at DESC, t.id DESC`, groupId,
+  );
+  const loans = await db.getAllAsync<any>(
+    `SELECT lr.id, lr.member_id, lr.principal_amount, lr.total_interest, lr.total_due,
+            lr.issue_date, lr.due_date, lr.status, lr.reason,
+            COALESCE((SELECT SUM(s.principal_due + s.interest_due - s.principal_paid - s.interest_paid)
+              FROM loan_repayment_schedule s WHERE s.loan_id = lr.id AND s.is_voided = 0),
+              CASE WHEN lr.status = 'paid' THEN 0 ELSE lr.total_due END) AS outstanding,
+            COALESCE((SELECT SUM(s.principal_paid + s.interest_paid)
+              FROM loan_repayment_schedule s WHERE s.loan_id = lr.id AND s.is_voided = 0), 0) AS repaid
+     FROM loan_records lr WHERE lr.group_id = ? AND lr.status != 'cancelled'
+     ORDER BY lr.issue_date DESC, lr.id DESC`, groupId,
+  );
+  const loanTransactions = await db.getAllAsync<any>(
+    `SELECT id, member_id, amount, reason, transaction_type, created_at
+     FROM financial_transactions WHERE group_id = ? AND reversed = 0
+       AND transaction_type IN ('loan_issued','loan_repayment')
+     ORDER BY created_at DESC, id DESC`, groupId,
+  );
+  const loanInterest = await db.getAllAsync<any>(
+    `SELECT member_id, interest_amount AS amount, created_at AS charged_at, 'Monthly interest' AS source
+       FROM loan_interest_charges WHERE group_id = ?
+     UNION ALL
+     SELECT member_id, interest_amount AS amount, charge_date AS charged_at, 'Meeting interest' AS source
+       FROM meeting_loan_interest_charges WHERE group_id = ?
+     UNION ALL
+     SELECT member_id, interest_amount AS amount, charge_date AS charged_at, 'Loan contract interest' AS source
+       FROM loan_contract_interest_charges WHERE group_id = ?
+     ORDER BY charged_at DESC`, groupId, groupId, groupId,
+  );
+  const insurance = await db.getAllAsync<any>(
+    `SELECT id, member_id, amount, reason, transaction_type, created_at
+     FROM financial_transactions WHERE group_id = ? AND account_type = 'insurance_fund'
+       AND reversed = 0 ORDER BY created_at DESC, id DESC`, groupId,
+  );
+  const insuranceBalance = await db.getFirstAsync<any>(
+    `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'insurance_fund' LIMIT 1`, groupId,
+  );
+  const pots = await db.getAllAsync<any>(
+    `SELECT p.id, p.member_id, p.base_pot, p.topup_total, p.selected_at, p.payout_status,
+            p.paid_at, p.ticket_no, p.winner_status
+     FROM rotating_fund_pots p WHERE p.group_id = ?
+     ORDER BY p.selected_at DESC, p.id DESC`, groupId,
+  );
+  const topups = await db.getAllAsync<any>(
+    `SELECT t.id, t.pot_id, t.giver_member_id, t.amount, t.created_at,
+            t.refunded_amount, t.refunded_at, t.ticket_no, t.refund_ticket_no,
+            p.member_id AS winner_member_id, p.paid_at AS winner_paid_at, p.payout_status,
+            CASE WHEN COALESCE(t.refunded_amount, 0) >= t.amount - 0.0001
+                       AND t.refunded_at IS NOT NULL AND COALESCE(t.refund_ticket_no, '') <> ''
+                  THEN 'CLEARED' ELSE 'PENDING' END AS clearance_status
+     FROM rotating_fund_topups t JOIN rotating_fund_pots p ON p.id = t.pot_id
+     WHERE t.group_id = ? ORDER BY t.created_at DESC, t.id DESC`, groupId,
+  );
+  return {
+    members,
+    savings,
+    loans,
+    loanTransactions,
+    loanInterest,
+    insurance,
+    insuranceBalance: Number(insuranceBalance?.balance ?? 0),
+    pots,
+    topups,
+  };
 }
