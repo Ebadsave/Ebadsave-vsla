@@ -38,6 +38,7 @@ export const ACTIVE_GROUP_STORAGE_KEY = '@ebadsave/activeGroupId';
 type Dashboard = {
   savings: number;
   loanFund: number;
+  moneyInBox: number;
   loanRepayment: number;
   socialFund: number;
   fines: number;
@@ -62,6 +63,7 @@ type Dashboard = {
 const emptyDashboard: Dashboard = {
   savings: 0,
   loanFund: 0,
+  moneyInBox: 0,
   loanRepayment: 0,
   socialFund: 0,
   fines: 0,
@@ -425,7 +427,16 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       action: () => navigateWithGroup('FinancialTransactions'),
     },
     {
-      title: 'Loan Fund (Cash in Box)',
+      title: 'Money in Box',
+      // Same figure as the meeting messages.
+      value: dashboard.loanFundPending
+        ? PENDING_LABEL
+        : money(dashboard.currency, dashboard.moneyInBox),
+      icon: 'B',
+      action: () => navigateWithGroup('FinancialTransactions'),
+    },
+    {
+      title: 'Loan Fund',
       // PENDING until the first meeting confirms the box count.
       value: dashboard.loanFundPending
         ? PENDING_LABEL
