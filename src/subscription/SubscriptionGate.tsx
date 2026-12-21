@@ -248,7 +248,7 @@ function Panel({ visible, snap, onClose }: { visible: boolean; snap: SubSnapshot
 
           <Text style={styles.instructions}>{TEXT_PAY_INSTRUCTIONS(fee.fee)}</Text>
           <Text style={styles.small}>
-            Send the MoMo from THIS phone ({OWNER_NUMBER}), so the confirmation SMS arrives here. No internet is needed.
+            Pay to {OWNER_NUMBER} from THIS phone, so the confirmation SMS arrives here. No internet is needed.
           </Text>
 
           <View style={[styles.autoBox, { borderColor: autoOn ? '#16a34a' : '#b45309' }]}>
