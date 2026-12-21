@@ -74,7 +74,7 @@ export async function sendMeetingClosingSms(params: {
       database.getFirstAsync<{ total: number }>(
         `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
          WHERE meeting_id = ? AND group_id = ? AND member_id = ?
-           AND account_type = 'savings' AND transaction_type = 'savings_contribution' AND reversed = 0`,
+           AND account_type = 'savings' AND transaction_type IN ('savings_contribution', 'cycle_payout', 'cycle_retained') AND reversed = 0`,
         meetingId, groupId, member.id,
       ),
       database.getFirstAsync<{ total: number }>(
