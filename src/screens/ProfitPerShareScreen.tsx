@@ -80,8 +80,8 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           <Text style={styles.noticeTitle}>{summary.isShareOutDay ? 'Share-out day: profit is payable' : 'Estimate only: do not pay out yet'}</Text>
           <Text style={styles.noticeText}>
             {summary.isShareOutDay
-              ? 'Pay each member the profit shown below together with their savings, then close the cycle.'
-              : 'Profit is paid at the end of the cycle, on share-out day only. These figures change as interest, fines, income and expenses are recorded.'}
+              ? 'Members are now eligible for share-out. These allocations are not payments; record each actual payout separately to prevent duplicate or premature withdrawals.'
+              : 'Each member’s profit is allocated and visible, but remains locked. No profit withdrawal is allowed before the configured share-out day. Figures change as interest, fines and expenses are recorded.'}
           </Text>
         </View>
 
@@ -89,7 +89,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           <Text style={styles.cardTitle}>Group totals</Text>
           <Line label="Loan interest collected" value={money(c, summary.loanInterest)} />
           <Line label="+ Fines paid" value={money(c, summary.fines)} />
-          <Line label="+ Other income" value={money(c, summary.otherIncome)} />
+          <Line label="Other income (excluded from profit)" value={money(c, summary.otherIncome)} />
           <Line label="− Expenses" value={money(c, summary.expenses)} />
           <Line label="Total profit" value={money(c, summary.totalProfit)} strong danger={loss} />
           <Line label="Total shares" value={summary.totalShares.toLocaleString()} strong />
@@ -98,7 +98,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           {summary.totalShares === 0 ? <Text style={styles.lossText}>No member shares are recorded yet.</Text> : null}
         </View>
 
-        <Text style={styles.sectionTitle}>Members ({summary.members.length})</Text>
+        <Text style={styles.sectionTitle}>Member allocations ({summary.members.length})</Text>
         <View style={styles.table}>
           <View style={[styles.tr, styles.thRow]}>
             <Text style={[styles.th, styles.colName]}>Member</Text>
@@ -109,7 +109,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
             <View key={m.memberId} style={styles.tr}>
               <View style={styles.colName}>
                 <Text style={styles.name}>{m.memberName}</Text>
-                <Text style={styles.sub}>{m.memberNumber} · Savings + profit {money(c, m.savingsPlusProfit)}</Text>
+                <Text style={styles.sub}>{m.memberNumber} · Savings + allocated profit {money(c, m.savingsPlusProfit)}</Text>
               </View>
               <Text style={[styles.td, styles.colNum]}>{m.shares.toLocaleString()}{m.sharesEstimated ? '*' : ''}</Text>
               <Text style={[styles.td, styles.colNum, styles.profit]}>{money(c, m.profit)}</Text>

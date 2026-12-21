@@ -287,16 +287,16 @@ export default function MemberPassbookScreen({ navigation }: Props) {
               <Row label="Group total shares" value={sections.profitSummary.totalShares.toLocaleString()} />
               <Row label="Profit per share" value={money(sections.profitSummary.profitPerShare)} />
               <Row
-                label={sections.profitSummary.payable ? 'My profit (payable now)' : 'My profit (estimate)'}
+                label={sections.profitSummary.payable ? 'Allocated profit (eligible for share-out)' : 'Allocated profit (locked)'}
                 value={money(sections.profitSummary.profit)}
               />
-              <Row label="My total savings + profit" value={money(sections.profitSummary.savings + sections.profitSummary.profit)} />
+              <Row label="My share-out entitlement" value={money(sections.profitSummary.savings + sections.profitSummary.profit)} />
               <Text style={styles.updated}>
                 {sections.profitSummary.payable
-                  ? 'Profit is paid on share-out day.'
+                  ? 'Share-out date reached. This is an allocation, not proof of payment. Actual payout must be recorded separately.'
                   : sections.profitSummary.shareOutDate
-                    ? `Profit is paid only on share-out day (${dateLabel(sections.profitSummary.shareOutDate)}). This figure can still change.`
-                    : 'Profit is paid only on share-out day. This figure can still change.'}
+                    ? `Profit is allocated to you but locked until share-out day (${dateLabel(sections.profitSummary.shareOutDate)}). No early withdrawal is allowed.`
+                    : 'Profit is allocated to you but locked. The group must set a share-out date before payout eligibility begins.'}
               </Text>
             </>
           ) : (
