@@ -8992,6 +8992,24 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
   };
 }
 
+/** Stored PIN check values (salt + hash, never the PIN itself) of the active
+ * members who have set a PIN, keyed by member id. Read only: used by the remote
+ * passbook sync so those members can sign in with the same PIN. */
+export async function getMemberPasscodeVerifiers(
+  groupId: number,
+): Promise<Map<number, { salt: string; hash: string }>> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{ id: number; salt: string; passcode_hash: string }>(
+    `SELECT m.id, c.salt, c.passcode_hash
+     FROM members m
+     JOIN member_credentials c ON c.member_id = m.id
+     WHERE m.group_id = ? AND m.status = 'active'
+       AND COALESCE(c.passcode_hash, '') <> '' AND COALESCE(c.salt, '') <> ''`,
+    groupId,
+  );
+  return new Map(rows.map((r) => [Number(r.id), { salt: r.salt, hash: r.passcode_hash }]));
+}
+
 export type CloudActivationMember = {
   id: number;
   member_number: string;
