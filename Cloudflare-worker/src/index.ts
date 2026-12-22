@@ -1,4 +1,6 @@
 import {
+  APP_PIN_PREFIX,
+  createAppPinVerifier,
   createPinVerifier,
   normalizeMemberNumber,
   verifyPin,
@@ -873,63 +875,31 @@ async function syncPassbook(
   }
 
   const db = env.DB;
-  const missingMemberNumbers: string[] = [];
+  const compact = (value: string) => value.replace(/\s/g, '').toUpperCase();
 
-  for (const item of body.members) {
-    if (!isRecord(item) || typeof item.memberNumber !== 'string') {
-      return json({ error: 'invalid_member_record' }, 400);
-    }
+  // EVERY member is uploaded. A cloud login (auth_users row) exists only for
+  // members who have a PIN; the others have a passbook but no passcode.
+  const accountRows = await db.prepare(
+    `SELECT user_id AS userId,
+            member_number AS memberNumber,
+            role,
+            pin_salt AS pinSalt,
+            status
+     FROM auth_users
+     WHERE group_id = ?`,
+  )
+    .bind(claims.groupId)
+    .all<{ userId: string; memberNumber: string; role: string; pinSalt: string; status: string }>();
 
-    const normalized = normalizeMemberNumber(item.memberNumber);
-
-    const identity = await db.prepare(
-      `SELECT user_id
-       FROM auth_users
-       WHERE group_id = ?
-         AND UPPER(REPLACE(member_number, ' ', '')) = ?
-         AND status = 'active'
-       LIMIT 1`,
-    )
-      .bind(
-        claims.groupId,
-        normalized.replace(/\s/g, ''),
-      )
-      .first<{ user_id: string }>();
-
-    if (!identity) {
-      missingMemberNumbers.push(normalized);
-    }
-  }
-
-  // Members without a cloud account (for example members who have no PIN yet)
-  // are skipped, not rejected. They stay in the group's local records only and
-  // are reported back so the administrator can see who was left out.
-  const skippedKeys = new Set(
-    missingMemberNumbers.map((value) => value.replace(/\s/g, '')),
+  const accounts = new Map(
+    (accountRows.results ?? []).map((row) => [compact(row.memberNumber), row]),
   );
-
-  const membersToSync = body.members.filter(
-    (item) =>
-      isRecord(item)
-      && typeof item.memberNumber === 'string'
-      && !skippedKeys.has(
-        normalizeMemberNumber(item.memberNumber).replace(/\s/g, ''),
-      ),
-  );
-
-  if (membersToSync.length === 0) {
-    return json(
-      {
-        error: 'no_member_has_cloud_account',
-        missingMemberNumbers,
-      },
-      409,
-    );
-  }
+  const groupPrefix = `KYA${claims.groupId.replace(/^kya-/i, '')}`;
+  const withPasscodeMemberNumbers: string[] = [];
 
   let synced = 0;
 
-  for (const item of membersToSync) {
+  for (const item of body.members) {
     if (
       !isRecord(item)
       || typeof item.memberNumber !== 'string'
@@ -1046,6 +1016,51 @@ async function syncPassbook(
       await db.batch(statements.slice(i, i + 50));
     }
 
+    // Passcode: sent by the app only for members who have set a PIN.
+    const key = compact(memberNumber);
+    const account = accounts.get(key);
+    let canLogin = account?.status === 'active';
+    const appSalt = typeof item.passcodeSalt === 'string' ? item.passcodeSalt : '';
+    const appHash = typeof item.passcodeHash === 'string' ? item.passcodeHash : '';
+
+    if (/^[0-9a-f]{16,128}$/i.test(appSalt) && /^[0-9a-f]{64}$/i.test(appHash)) {
+      // The app makes a new salt every time a PIN is set, so an unchanged salt
+      // means an unchanged PIN (and any lockout is left in place).
+      const changed = account?.pinSalt !== `${APP_PIN_PREFIX}${appSalt}`;
+
+      if (account) {
+        // Administrator and disabled accounts are never altered by a sync.
+        if (changed && account.status === 'active' && account.role !== 'admin') {
+          const verifier = await createAppPinVerifier(appSalt, appHash, env.PIN_PEPPER);
+          await db.prepare(
+            `UPDATE auth_users
+             SET pin_hash = ?, pin_salt = ?, failed_attempts = 0,
+                 locked_until = NULL, updated_at = datetime('now')
+             WHERE user_id = ? AND group_id = ?`,
+          )
+            .bind(verifier.pinHash, verifier.pinSalt, account.userId, claims.groupId)
+            .run();
+        }
+      } else if (key.startsWith(groupPrefix)) {
+        const verifier = await createAppPinVerifier(appSalt, appHash, env.PIN_PEPPER);
+        // Sign-in needs a member number to be unique across all groups.
+        const inserted = await db.prepare(
+          `INSERT INTO auth_users
+           (user_id, group_id, member_number, role, pin_hash, pin_salt, status)
+           SELECT ?, ?, ?, 'member', ?, ?, 'active'
+           WHERE NOT EXISTS (
+             SELECT 1 FROM auth_users
+             WHERE UPPER(REPLACE(member_number, ' ', '')) = ?
+           )`,
+        )
+          .bind(crypto.randomUUID(), claims.groupId, key, verifier.pinHash, verifier.pinSalt, key)
+          .run();
+        canLogin = Number(inserted.meta?.changes ?? 0) === 1;
+      }
+    }
+
+    if (canLogin) withPasscodeMemberNumbers.push(memberNumber);
+
     synced++;
   }
 
@@ -1145,8 +1160,9 @@ async function syncPassbook(
   return json({
     ok: true,
     membersSynced: synced,
-    membersSkipped: missingMemberNumbers.length,
-    skippedMemberNumbers: missingMemberNumbers,
+    membersSkipped: 0,
+    skippedMemberNumbers: [],
+    withPasscodeMemberNumbers,
     groupSummarySynced: isRecord(body.groupSummary),
   });
 }

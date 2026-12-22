@@ -57,6 +57,47 @@ async function derivePinHash(pin: string, salt: Uint8Array, pepper: string): Pro
   return new Uint8Array(derived);
 }
 
+// ---------------------------------------------------------------------------
+// PINs set inside the app arrive by passbook sync. The app never stores the PIN
+// itself, only salt + SHA-256("salt:pin") in hex. That value is never stored in
+// D1 as it is: it is keyed with the server pepper first.
+// Stored as pin_salt = "local1:<app salt>", pin_hash = HMAC(pepper, ...).
+// ---------------------------------------------------------------------------
+export const APP_PIN_PREFIX = 'local1:';
+
+async function sealAppPinHash(appSalt: string, appHash: string, pepper: string): Promise<string> {
+  if (!pepper || pepper.length < 32) throw new Error('PIN_PEPPER must be configured with at least 32 characters.');
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw', encoder.encode(pepper), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const signature = await crypto.subtle.sign(
+    'HMAC', key, encoder.encode(`${APP_PIN_PREFIX}${appSalt}:${appHash.toLowerCase()}`),
+  );
+  return toBase64Url(new Uint8Array(signature));
+}
+
+export async function createAppPinVerifier(
+  appSalt: string,
+  appHash: string,
+  pepper: string,
+): Promise<{ pinHash: string; pinSalt: string }> {
+  return {
+    pinHash: await sealAppPinHash(appSalt, appHash, pepper),
+    pinSalt: `${APP_PIN_PREFIX}${appSalt}`,
+  };
+}
+
+async function verifyAppPin(pin: string, pinHash: string, appSalt: string, pepper: string): Promise<boolean> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${appSalt}:${pin}`));
+  const appHash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  const actual = await sealAppPinHash(appSalt, appHash, pepper);
+  if (actual.length !== pinHash.length) return false;
+  let difference = 0;
+  for (let i = 0; i < actual.length; i++) difference |= actual.charCodeAt(i) ^ pinHash.charCodeAt(i);
+  return difference === 0;
+}
+
 export async function createPinVerifier(
   pin: string,
   pepper: string,
@@ -83,6 +124,10 @@ export async function verifyPin(
   if (!/^\d{6,12}$/.test(pin)) return false;
 
   try {
+    if (pinSalt.startsWith(APP_PIN_PREFIX)) {
+      return await verifyAppPin(pin, pinHash, pinSalt.slice(APP_PIN_PREFIX.length), pepper);
+    }
+
     const salt = fromBase64Url(pinSalt);
     const expected = fromBase64Url(pinHash);
 
