@@ -1406,7 +1406,7 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
 
   const pdf = buildWatermarkedPdf(pages, generatedAt);
   const filename = `ebadsave-${type}-KYA-${group.groupNumber}-${today}.pdf`;
-  return new Response(pdf, {
+  return new Response(pdf as unknown as BodyInit, {
     status: 200,
     headers: {
       'content-type': 'application/pdf',
