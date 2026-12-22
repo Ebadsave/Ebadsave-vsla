@@ -8,6 +8,7 @@ import {
   getAllGroups,
   buildRemotePassbookSyncPayload,
   listMembersForCloudActivation,
+  getMemberPasscodeVerifiers,
   verifyMemberPasscode,
   type CloudActivationMember,
   type GroupRecord,
@@ -25,6 +26,8 @@ type SyncResponse = {
   membersSynced?: number;
   membersSkipped?: number;
   skippedMemberNumbers?: string[];
+  /** Missing when the deployed Worker is older than this app. */
+  withPasscodeMemberNumbers?: string[];
   error?: string;
   missingMemberNumbers?: string[];
 };
@@ -32,13 +35,12 @@ type SyncResponse = {
 type ActivationState = 'created' | 'exists';
 
 type MemberSyncState =
-  | { status: 'synced' }
+  | { status: 'synced'; passcode: boolean }
   | { status: 'not_uploaded'; reason: string };
 
 type BatchOutcome = { response: SyncResponse } | { error: unknown };
 
-const NO_PIN_REASON = 'No PIN set';
-const NO_ACCOUNT_REASON = 'No cloud account yet';
+const OLD_WORKER_REASON = 'The Cloudflare Worker has not been updated yet. Redeploy it, then synchronise again.';
 
 const normalizeNumber = (value: string) => value.replace(/\s/g, '').toUpperCase();
 
@@ -58,7 +60,7 @@ const describeFailure = (error: unknown): string => {
   if (error instanceof CloudflareApiError) {
     if (error.code === 'timeout') return 'Timed out (retried once) — tap Retry';
     if (error.code === 'network_error') return 'No connection (retried once) — tap Retry';
-    if (error.status === 409 && error.message === 'no_member_has_cloud_account') return NO_ACCOUNT_REASON;
+    if (error.status === 409 && error.message === 'no_member_has_cloud_account') return OLD_WORKER_REASON;
   }
   return error instanceof Error ? error.message : 'Upload failed';
 };
@@ -243,10 +245,10 @@ export default function CloudflarePassbookSyncScreen() {
   const withoutPin = members.filter((member) => !member.has_pin);
   const busy = syncing || activatingId !== null;
 
-  const syncedCount = withPin.filter(
+  const syncedCount = members.filter(
     (member) => syncResults[normalizeNumber(member.member_number)]?.status === 'synced',
   ).length;
-  const retryableCount = withPin.filter(
+  const retryableCount = members.filter(
     (member) => syncResults[normalizeNumber(member.member_number)]?.status === 'not_uploaded',
   ).length;
   /** After a partial sync only the members that are not uploaded yet are sent again. */
@@ -278,29 +280,29 @@ export default function CloudflarePassbookSyncScreen() {
         rosterNote = `Full member list NOT uploaded: ${describeRosterFailure(error)}`;
       }
 
-      // Members already uploaded earlier (retry mode) keep their tick and are never sent again.
+      // Read the PINs as they are now, so a PIN set since the last sync is uploaded.
+      const [currentMembers, verifiers] = await Promise.all([
+        listMembersForCloudActivation(selectedGroup.id),
+        getMemberPasscodeVerifiers(selectedGroup.id),
+      ]);
+      setMembers(currentMembers);
+      const verifierByNumber = new Map<string, { salt: string; hash: string }>();
+      for (const member of currentMembers) {
+        const verifier = verifiers.get(member.id);
+        if (verifier) verifierByNumber.set(normalizeNumber(member.member_number), verifier);
+      }
+
+      // EVERY member is uploaded, with or without a PIN. Retry mode sends only the failed ones.
       const results: Record<string, MemberSyncState> = retryOnly ? { ...syncResults } : {};
-      const hasPinByNumber = new Map<string, boolean>(
-        members.map((m) => [normalizeNumber(m.member_number), m.has_pin] as [string, boolean]),
-      );
       const queue: Array<Record<string, unknown>> = [];
       for (const snap of snapshot.members) {
         const key = normalizeNumber(String(snap.memberNumber));
-        if (hasPinByNumber.get(key) === false) {
-          results[key] = { status: 'not_uploaded', reason: NO_PIN_REASON };
-          continue;
-        }
         if (results[key]?.status === 'synced') continue;
-        queue.push(snap);
+        const verifier = verifierByNumber.get(key);
+        queue.push(verifier ? { ...snap, passcodeSalt: verifier.salt, passcodeHash: verifier.hash } : snap);
       }
       setSyncResults({ ...results });
-
-      if (queue.length === 0) {
-        const nothing = `No more passbooks to upload. Members without a PIN get a remote passbook only after they have a PIN.\n\n${rosterNote}`;
-        setStatus(nothing);
-        Alert.alert('Nothing to upload', nothing);
-        return;
-      }
+      let workerOutdated = false;
 
       const total = queue.length;
       const checkpoints: string[] = [];
@@ -333,11 +335,15 @@ export default function CloudflarePassbookSyncScreen() {
       const markBatch = (batch: Array<Record<string, unknown>>, outcome: BatchOutcome) => {
         if ('response' in outcome) {
           const skipped = new Set((outcome.response.skippedMemberNumbers ?? []).map(normalizeNumber));
+          const canLogin = outcome.response.withPasscodeMemberNumbers;
+          if (!canLogin) workerOutdated = true;
+          const withPasscode = new Set((canLogin ?? []).map(normalizeNumber));
           for (const snap of batch) {
             const key = normalizeNumber(String(snap.memberNumber));
             results[key] = skipped.has(key)
-              ? { status: 'not_uploaded', reason: NO_ACCOUNT_REASON }
-              : { status: 'synced' };
+              ? { status: 'not_uploaded', reason: OLD_WORKER_REASON }
+              // An older Worker only accepts members who already have a cloud login.
+              : { status: 'synced', passcode: canLogin ? withPasscode.has(key) : true };
           }
           return;
         }
@@ -386,18 +392,35 @@ export default function CloudflarePassbookSyncScreen() {
         setStatus(progressText());
       }
 
-      const uploadedNow = queue.filter((snap) => results[normalizeNumber(String(snap.memberNumber))]?.status === 'synced').length;
-      const failedNumbers = queue
-        .filter((snap) => results[normalizeNumber(String(snap.memberNumber))]?.status === 'not_uploaded')
-        .map((snap) => String(snap.memberNumber));
-      const noPinCount = withoutPin.length;
+      const allNumbers = snapshot.members.map((snap) => String(snap.memberNumber));
+      const resultOf = (number: string) => results[normalizeNumber(number)];
+      const uploaded = allNumbers.filter((number) => resultOf(number)?.status === 'synced');
+      const withPasscodeCount = uploaded.filter((number) => {
+        const result = resultOf(number);
+        return result?.status === 'synced' && result.passcode;
+      }).length;
+      const withoutPasscodeCount = uploaded.length - withPasscodeCount;
+      const failedNumbers = allNumbers.filter((number) => resultOf(number)?.status === 'not_uploaded');
+      // Has a PIN in the app but the cloud did not give a login (number outside this
+      // group, already used elsewhere, or the cloud account is disabled).
+      const pinNotAccepted = uploaded.filter((number) => {
+        const result = resultOf(number);
+        return result?.status === 'synced' && !result.passcode && verifierByNumber.has(normalizeNumber(number));
+      });
 
-      let message = `${uploadedNow} of ${total} member passbook${total === 1 ? '' : 's'} uploaded to Cloudflare. The local SQLite ledger was not changed.`;
+      let message = `${uploaded.length} of ${allNumbers.length} members uploaded. ${withPasscodeCount} with passcode, ${withoutPasscodeCount} without passcode`;
+      if (withoutPasscodeCount) message += ' - they cannot login until they set PIN';
       if (failedNumbers.length) {
         message += `\n\n${failedNumbers.length} not uploaded:\n${failedNumbers.join(', ')}\n\nTap “Retry not uploaded” to send only these again. Members already ticked are not sent again.`;
       }
-      if (noPinCount) {
-        message += `\n\n${noPinCount} member${noPinCount === 1 ? ' has' : 's have'} no PIN and gets no remote passbook until they get one.`;
+      if (pinNotAccepted.length) {
+        message += `\n\nPIN set but cloud login not created for: ${pinNotAccepted.join(', ')}.`;
+      }
+      if (workerOutdated || failedNumbers.some((number) => {
+        const result = resultOf(number);
+        return result?.status === 'not_uploaded' && result.reason === OLD_WORKER_REASON;
+      })) {
+        message += `\n\n${OLD_WORKER_REASON}`;
       }
       message += `\n\n${rosterNote}`;
       setStatus(message);
@@ -432,9 +455,9 @@ export default function CloudflarePassbookSyncScreen() {
 
       {selectedGroup ? (
         <View style={styles.card}>
-          <Text style={styles.label}>Step 1 — Cloud accounts for members with a PIN</Text>
+          <Text style={styles.label}>Step 1 — Cloud accounts (optional)</Text>
           <Text style={styles.help}>
-            Only members who have a PIN can have a cloud account. Enter the member’s own PIN (the same one set in Add Members); it is checked against the PIN stored in this app before the account is created under the member’s existing number. Members without a PIN get no cloud account and see nothing remotely until they have one; only their name, savings and loan balance are included in the group’s member list so the group totals can be checked.
+            Synchronisation uploads every member. Members with a PIN can sign in with the same PIN they use in this app. Creating an account here is optional: it lets one member sign in before the next synchronisation.
           </Text>
 
           {members.length === 0 ? <Text style={styles.note}>No active members found.</Text> : null}
@@ -485,7 +508,7 @@ export default function CloudflarePassbookSyncScreen() {
               <Text style={styles.small}>
                 {withoutPin.map((member) => member.member_number).join(', ')}
               </Text>
-              <Text style={styles.help}>No remote passbook yet. Set a PIN in Add Members (Edit), then return here.</Text>
+              <Text style={styles.help}>Their records are uploaded, but they cannot sign in until they set a PIN in Add Members (Edit) and you synchronise again.</Text>
             </View>
           ) : null}
         </View>
@@ -498,15 +521,13 @@ export default function CloudflarePassbookSyncScreen() {
           <View style={styles.resultList}>
             {members.map((member) => {
               const key = normalizeNumber(member.member_number);
-              const result: MemberSyncState | undefined = member.has_pin
-                ? syncResults[key]
-                : { status: 'not_uploaded', reason: NO_PIN_REASON };
+              const result: MemberSyncState | undefined = syncResults[key];
               // A member who has ever been uploaded keeps the green tick permanently.
-              const ticked = result?.status === 'synced' || (member.has_pin && everSynced[key] === true);
+              const ticked = result?.status === 'synced' || (!result && everSynced[key] === true);
               if (!result && !ticked) return null;
               return ticked ? (
                 <Text key={member.id} style={styles.resultOk}>
-                  ✓ {member.full_name} ({member.member_number})
+                  ✓ {member.full_name} ({member.member_number}){member.has_pin ? '' : ' — no passcode yet'}
                 </Text>
               ) : (
                 <Text key={member.id} style={styles.resultFail}>
@@ -526,7 +547,7 @@ export default function CloudflarePassbookSyncScreen() {
                 : syncedCount > 0 ? 'Synchronise again' : 'Synchronise passbooks'}
             </Text>}
       </TouchableOpacity>
-      <Text style={styles.warning}>Security: the Worker checks administrator permissions and each member's Cloudflare account. Members without a cloud account are skipped and can see their passbook remotely only after they have an account and the next synchronisation has run.</Text>
+      <Text style={styles.warning}>Security: the Worker checks administrator permissions and each member's Cloudflare account. All members are uploaded. PINs are never uploaded as readable numbers. Members without a PIN cannot sign in until they set one and the next synchronisation has run.</Text>
     </ScrollView>
   );
 }
