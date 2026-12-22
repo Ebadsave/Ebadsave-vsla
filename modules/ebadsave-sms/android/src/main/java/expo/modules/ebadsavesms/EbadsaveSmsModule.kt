@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.view.WindowManager
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
@@ -141,6 +143,22 @@ class EbadsaveSmsModule : Module() {
     /** Sends one SMS through the SIM with no screen and no internet. Returns sent / no_permission / failed. */
     AsyncFunction("sendSmsDirect") { phone: String, text: String ->
       BillingActions.sendSms(context(), phone, text)
+    }
+
+    AsyncFunction("listSims") { -> SimSms.listSims(context()) }
+
+    AsyncFunction("sendSmsOnSim") { phone: String, text: String, subId: Int, promise: Promise ->
+      SimSms.send(context(), subId, phone, text) { promise.resolve(it) }
+    }
+
+    /** Stops the screen sleeping while a list of SMS is being sent. */
+    Function("setKeepAwake") { on: Boolean ->
+      val activity = appContext.currentActivity
+      activity?.runOnUiThread {
+        if (on) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      }
+      "ok"
     }
 
     /** Older name kept so nothing that already calls it breaks. */
