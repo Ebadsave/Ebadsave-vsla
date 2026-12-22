@@ -27,7 +27,8 @@ import {
   getOpenMeeting,
   verifyMemberPasscode,
 } from '../database/database';
-import { getExecutivePost, sendMeetingClosingSms } from '../services/meetingSms';
+import { getExecutivePost } from '../services/meetingSms';
+import MeetingSmsModal from '../components/MeetingSmsModal';
 import { exportDatabaseBackup, runAutomaticCloudBackup } from '../database/backup';
 import { sendSupervisorSmsAfterMeeting } from '../services/supervisorSms';
 import { prepareClosingSummary, promptShareSummary } from '../services/MeetingBroadcast';
@@ -73,7 +74,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
   const [pin, setPin] = useState('');
   const [signing, setSigning] = useState(false);
   const [signed, setSigned] = useState(false);
-  const [smsProgress, setSmsProgress] = useState<{ done: number; total: number } | null>(null);
+  const [smsJob, setSmsJob] = useState<{ cashInBox: number; summary: Awaited<ReturnType<typeof prepareClosingSummary>> } | null>(null);
 
   const selectExecutive = useCallback((id: number, allMembers: any[]) => {
     const exec = allMembers.find((m) => Number(m.id) === Number(id));
@@ -260,38 +261,17 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
             await closeMeeting(meetingId, selectedExecutiveId, cashAmount, true, receipt);
             await approveMeetingSummary(meetingId, selectedExecutiveId).catch(() => undefined);
 
-            // 2. Everything slow runs in the background, one after another (the SMS sender allows
-            //    only one run at a time). None of it can block or fail the closed meeting.
+            // 2. Cloud backup runs in the background; it can never block or fail the closed meeting.
             void (async () => {
-              const lines: string[] = [];
-              try {
-                const sms = await sendMeetingClosingSms({
-                  groupId, meetingId, executiveMemberId: selectedExecutiveId, cashInBox: cashAmount,
-                });
-                lines.push(`Member SMS: sent ${sms.sent}, failed ${sms.failed}${sms.noPhone > 0 ? `, ${sms.noPhone} without valid phone` : ''}${sms.permissionDenied ? ' (SMS permission not allowed)' : ''}.`);
-              } catch (smsError) {
-                lines.push(`Member SMS could not be sent: ${smsError instanceof Error ? smsError.message : 'unknown error'}.`);
-              }
-              try {
-                const supervisorStatus = (await sendSupervisorSmsAfterMeeting({ groupId, meetingId })).trim();
-                if (supervisorStatus) lines.push(supervisorStatus);
-              } catch { /* retried later */ }
               try {
                 const cloud = await runAutomaticCloudBackup(true);
-                if (cloud.success && !cloud.skipped) lines.push('Cloud backup uploaded.');
-                else if (!cloud.success) lines.push(`Cloud backup failed (${cloud.error || cloud.message}); retry from Data Backup & Restore.`);
+                if (cloud.success && !cloud.skipped) toast('Cloud backup uploaded.');
+                else if (!cloud.success) toast(`Cloud backup failed (${cloud.error || cloud.message}); retry from Data Backup & Restore.`);
               } catch { /* retried later */ }
-              const report = lines.join(' ');
-              if (report) {
-                if (Platform.OS === 'android') ToastAndroid.show(report, ToastAndroid.LONG);
-                else console.log('[CloseMeeting] background report:', report);
-              }
             })();
 
-            setClosing(false);
-            navigation.navigate('Home');
-            if (closingSummary) void promptShareSummary(closingSummary);
-            else Alert.alert('Meeting Closed', 'The meeting has been closed. SMS and cloud backup continue in the background.');
+            // 3. Ask before sending member SMS. finishAfterSms() runs when that window closes.
+            setSmsJob({ cashInBox: cashAmount, summary: closingSummary });
           } catch (error) {
             Alert.alert('Unable to Close Meeting', error instanceof Error ? error.message : 'The meeting could not be closed.');
           } finally {
@@ -300,6 +280,23 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
         },
       },
     ]);
+  };
+
+  const toast = (text: string) => {
+    if (Platform.OS === 'android') ToastAndroid.show(text, ToastAndroid.LONG);
+    else console.log('[CloseMeeting]', text);
+  };
+
+  const finishAfterSms = (report: string) => {
+    const summary = smsJob?.summary;
+    setSmsJob(null);
+    toast(report);
+    // Supervisor SMS goes after the member SMS (only one SMS run at a time).
+    void sendSupervisorSmsAfterMeeting({ groupId, meetingId })
+      .then((status) => { if (status.trim()) toast(status.trim()); })
+      .catch(() => undefined); // retried later
+    navigation.navigate('Home');
+    if (summary) void promptShareSummary(summary);
   };
 
   const goNext = () => {
@@ -399,10 +396,10 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
 
         {step === 3 && <View style={styles.card}>
           <Text style={styles.sectionTitle}>Step 4 — Close Meeting</Text>
-          <Text style={styles.body}>The app will recheck cash, verify the backup, send each member their individual SMS from this phone's SIM (no internet needed), record the results, then close the meeting. If a check fails, the meeting stays open.</Text>
+          <Text style={styles.body}>The app will recheck cash, verify the backup, close the meeting, then ask you to send each member their SMS from this phone's SIM (no internet needed). If a check fails, the meeting stays open.</Text>
           <View style={styles.goodBox}><Text style={styles.resultTitle}>✓ Cash balanced</Text><Text style={styles.body}>✓ Backup verified</Text><Text style={styles.body}>✓ Signed by {executiveName}, {executivePost}</Text></View>
           <TouchableOpacity style={[styles.primaryButton, closing && styles.disabled]} onPress={handleCloseMeeting} disabled={closing}>
-            {closing ? (smsProgress ? <Text style={styles.primaryText}>Sending SMS {smsProgress.done}/{smsProgress.total}...</Text> : <ActivityIndicator color="#fff" />) : <Text style={styles.primaryText}>Close Meeting</Text>}
+            {closing ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Close Meeting</Text>}
           </TouchableOpacity>
         </View>}
 
@@ -411,6 +408,15 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
           {step < 3 && <TouchableOpacity style={[styles.primaryButton, styles.nextButton, ((step === 0 && !cashCheck?.balanced) || (step === 1 && !backupReceipt) || (step === 2 && !signed)) && styles.disabled]} onPress={goNext} disabled={(step === 0 && !cashCheck?.balanced) || (step === 1 && !backupReceipt) || (step === 2 && !signed)}><Text style={styles.primaryText}>Next</Text></TouchableOpacity>}
         </View>
       </ScrollView>
+      {smsJob && (
+        <MeetingSmsModal
+          groupId={groupId}
+          meetingId={meetingId}
+          executiveMemberId={selectedExecutiveId}
+          cashInBox={smsJob.cashInBox}
+          onFinish={finishAfterSms}
+        />
+      )}
     </SafeAreaView>
   );
 }
