@@ -49,6 +49,8 @@ export async function sendMeetingClosingSms(params: {
   executiveMemberId: number;
   /** Cash counted in the box at closing (already checked to equal the expected cash). */
   cashInBox: number;
+  /** Send to only the first N members with a phone (used for the 2-member test). */
+  limit?: number;
   onProgress?: (done: number, total: number) => void;
 }): Promise<SmsRunResult> {
   const { groupId, meetingId, executiveMemberId, cashInBox, onProgress } = params;
@@ -107,8 +109,15 @@ export async function sendMeetingClosingSms(params: {
     });
   }
 
-  const summary = await sendSmsList(items, onProgress);
-  return { ...summary, recipients: items.length, noPhone };
+  const batch = params.limit ? items.slice(0, params.limit) : items;
+  const summary = await sendSmsList(batch, onProgress);
+  return { ...summary, recipients: batch.length, noPhone };
+}
+
+/** How many members would get the meeting SMS. */
+export async function countSmsRecipients(groupId: number): Promise<number> {
+  const members = await getMembersByGroupId(groupId);
+  return members.filter((m) => isValidUgandaPhone(m.phone)).length;
 }
 
 /**
