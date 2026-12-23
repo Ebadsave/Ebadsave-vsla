@@ -55,6 +55,10 @@ object SimSms {
     return if (subId < 0) SmsManager.getDefault() else SmsManager.getSmsManagerForSubscriptionId(subId)
   }
 
+  /** How many SMS one message of this text is billed as. */
+  fun partCount(context: Context, subId: Int, text: String): Int =
+    try { managerFor(context, subId).divideMessage(text).size } catch (_: Throwable) { 1 }
+
   private fun failureName(code: Int): String = when (code) {
     SmsManager.RESULT_ERROR_NO_SERVICE -> "no_service"
     SmsManager.RESULT_ERROR_RADIO_OFF -> "radio_off"

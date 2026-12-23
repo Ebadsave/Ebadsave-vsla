@@ -145,6 +145,14 @@ class EbadsaveSmsModule : Module() {
       BillingActions.sendSms(context(), phone, text)
     }
 
+    AsyncFunction("listContacts") { -> PhoneContacts.list(context()) }
+
+    AsyncFunction("startBroadcast") { request: String -> Broadcast.start(context(), request) }
+
+    AsyncFunction("getBroadcast") { -> Broadcast.status(context()) }
+
+    AsyncFunction("stopBroadcast") { -> Broadcast.stop(context()) }
+
     AsyncFunction("listSims") { -> SimSms.listSims(context()) }
 
     AsyncFunction("sendSmsOnSim") { phone: String, text: String, subId: Int, promise: Promise ->
