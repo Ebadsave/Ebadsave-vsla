@@ -1,10 +1,11 @@
-import React, { useCallback, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  ActivityIndicator, Alert, SafeAreaView, ScrollView, StyleSheet,
+  SafeAreaView, ScrollView, StyleSheet,
   Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 
-import { sendGroupAnnouncement, type SmsRunResult } from '../services/meetingSms';
+import MeetingSmsModal from '../components/MeetingSmsModal';
+import { sendGroupAnnouncement } from '../services/meetingSms';
 import { getRecentSmsHistory, type SmsHistoryRow } from '../services/smsSender';
 
 type Props = {
@@ -26,39 +27,23 @@ const reason = (code: string | null) => ({
 export default function GroupAnnouncementScreen({ route, navigation }: Props) {
   const { groupId } = route.params;
   const [text, setText] = useState('');
-  const [sending, setSending] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [report, setReport] = useState<{ sent: number; failed: number; noPhone: number } | null>(null);
   const [failedRows, setFailedRows] = useState<SmsHistoryRow[]>([]);
   const [batch, setBatch] = useState<{ id: number; text: string } | null>(null);
+  // The batch whose send window is open. Test, send and retry share its id, so nobody gets it twice.
+  const [job, setJob] = useState<{ id: number; text: string } | null>(null);
+  const sending = job !== null;
 
-  const run = useCallback(async (message: string, batchId?: number) => {
-    try {
-      setSending(true);
-      setProgress({ done: 0, total: 0 });
-      const result: SmsRunResult = await sendGroupAnnouncement({
-        groupId,
-        text: message,
-        batchId,
-        onProgress: (done, total) => setProgress({ done, total }),
-      });
-      const history = await getRecentSmsHistory(500);
-      setFailedRows(history.filter((r) => r.status === 'failed' && r.id.startsWith(`announce-${result.batchId}-`)));
-      setBatch({ id: result.batchId as number, text: message });
-      setReport((prev) => ({
-        // On a retry, add the newly sent members to the earlier total.
-        sent: (batchId && prev ? prev.sent : 0) + result.sent,
-        failed: result.failed,
-        noPhone: result.noPhone,
-      }));
-      if (!batchId) setText('');
-    } catch (error) {
-      Alert.alert('Send SMS', error instanceof Error ? error.message : 'Could not send the SMS.');
-    } finally {
-      setSending(false);
-      setProgress(null);
-    }
-  }, [groupId]);
+  const sendBatch = async (current: { id: number; text: string }, limit: number | undefined, onProgress: (done: number, total: number) => void) => {
+    const result = await sendGroupAnnouncement({ groupId, text: current.text, batchId: current.id, limit, onProgress });
+    const history = await getRecentSmsHistory(500);
+    setFailedRows(history.filter((r) => r.status === 'failed' && r.id.startsWith(`announce-${current.id}-`)));
+    setBatch(current);
+    setReport({ sent: result.sent + result.skipped, failed: result.failed, noPhone: result.noPhone });
+    // Clear the box only after a full send with no failures.
+    if (!limit && result.failed === 0) setText('');
+    return result;
+  };
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -81,12 +66,10 @@ export default function GroupAnnouncementScreen({ route, navigation }: Props) {
           />
           <TouchableOpacity
             style={[styles.primaryButton, (sending || !text.trim()) && styles.disabled]}
-            onPress={() => void run(text)}
+            onPress={() => setJob({ id: Date.now(), text })}
             disabled={sending || !text.trim()}
           >
-            {sending
-              ? <View style={styles.row}><ActivityIndicator color="#fff" /><Text style={styles.primaryText}>  Sending {progress?.done ?? 0}/{progress?.total ?? 0}...</Text></View>
-              : <Text style={styles.primaryText}>SEND</Text>}
+            <Text style={styles.primaryText}>SEND</Text>
           </TouchableOpacity>
           <Text style={styles.note}>Your telecom charges your normal SMS rate. SMS credit is for tracking only and never blocks sending.</Text>
         </View>
@@ -100,7 +83,7 @@ export default function GroupAnnouncementScreen({ route, navigation }: Props) {
               <Text key={r.id} style={styles.failed}>✗ {r.member_name || r.phone} — {reason(r.error)}</Text>
             ))}
             {report.failed > 0 && batch && (
-              <TouchableOpacity style={[styles.secondaryButton, sending && styles.disabled]} onPress={() => void run(batch.text, batch.id)} disabled={sending}>
+              <TouchableOpacity style={[styles.secondaryButton, sending && styles.disabled]} onPress={() => setJob(batch)} disabled={sending}>
                 <Text style={styles.secondaryText}>Retry failed</Text>
               </TouchableOpacity>
             )}
@@ -111,6 +94,14 @@ export default function GroupAnnouncementScreen({ route, navigation }: Props) {
           <Text style={styles.secondaryText}>Back</Text>
         </TouchableOpacity>
       </ScrollView>
+      {job && (
+        <MeetingSmsModal
+          groupId={groupId}
+          heading="Announcement"
+          sendSms={(limit, onProgress) => sendBatch(job, limit, onProgress)}
+          onFinish={() => setJob(null)}
+        />
+      )}
     </SafeAreaView>
   );
 }
@@ -126,7 +117,6 @@ const styles = StyleSheet.create({
   report: { color: '#166534', fontSize: 20, fontWeight: '900', marginBottom: 8 },
   failed: { color: '#b91c1c', fontSize: 13, marginTop: 3 },
   note: { color: '#6b7280', fontSize: 12, marginTop: 10 },
-  row: { flexDirection: 'row', alignItems: 'center' },
   input: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, padding: 13, fontSize: 16, color: '#111827' },
   multiline: { minHeight: 120, textAlignVertical: 'top' },
   primaryButton: { backgroundColor: '#16a34a', borderRadius: 10, minHeight: 50, alignItems: 'center', justifyContent: 'center', marginTop: 14 },

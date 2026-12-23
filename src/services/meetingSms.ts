@@ -128,6 +128,8 @@ export async function countSmsRecipients(groupId: number): Promise<number> {
 export async function sendMeetingOpeningSms(params: {
   groupId: number;
   meetingId: number;
+  /** Send to only the first N members with a phone (used for the 2-member test). */
+  limit?: number;
   onProgress?: (done: number, total: number) => void;
 }): Promise<SmsRunResult> {
   const { groupId, meetingId, onProgress } = params;
@@ -165,8 +167,9 @@ export async function sendMeetingOpeningSms(params: {
       groupId, meetingId, memberId: member.id,
     });
   }
-  const summary = await sendSmsList(items, onProgress);
-  return { ...summary, recipients: items.length, noPhone };
+  const batch = params.limit ? items.slice(0, params.limit) : items;
+  const summary = await sendSmsList(batch, onProgress);
+  return { ...summary, recipients: batch.length, noPhone };
 }
 
 /** Group announcement to every active member with a phone number. */
@@ -175,6 +178,8 @@ export async function sendGroupAnnouncement(params: {
   text: string;
   /** Reuse a batch id to retry: members already sent are skipped, failed ones are tried again. */
   batchId?: number;
+  /** Send to only the first N members with a phone (used for the 2-member test). */
+  limit?: number;
   onProgress?: (done: number, total: number) => void;
 }): Promise<SmsRunResult> {
   const text = params.text.trim();
@@ -198,6 +203,7 @@ export async function sendGroupAnnouncement(params: {
   }
   if (items.length === 0) throw new Error('No active member has a valid phone number.');
 
-  const summary = await sendSmsList(items, params.onProgress);
-  return { ...summary, recipients: items.length, noPhone, batchId: batch };
+  const selected = params.limit ? items.slice(0, params.limit) : items;
+  const summary = await sendSmsList(selected, params.onProgress);
+  return { ...summary, recipients: selected.length, noPhone, batchId: batch };
 }
