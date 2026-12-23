@@ -2,20 +2,21 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { getSavedSim, listSims, saveSim, simLabel, type Sim } from '../../modules/ebadsave-sms/sim';
-import { countSmsRecipients, sendMeetingClosingSms, type SmsRunResult } from '../services/meetingSms';
+import { countSmsRecipients, type SmsRunResult } from '../services/meetingSms';
 
 type Props = {
   groupId: number;
-  meetingId: number;
-  executiveMemberId: number;
-  cashInBox: number;
+  /** Small line at the top, e.g. "Meeting opened". */
+  heading: string;
+  /** Sends the meeting SMS (opening or closing). `limit` is used for the test run. */
+  sendSms: (limit: number | undefined, onProgress: (done: number, total: number) => void) => Promise<SmsRunResult>;
   /** Called when the user leaves this window. The report is a one-line result. */
   onFinish: (report: string) => void;
 };
 
 const TEST_SIZE = 2;
 
-export default function MeetingSmsModal({ groupId, meetingId, executiveMemberId, cashInBox, onFinish }: Props) {
+export default function MeetingSmsModal({ groupId, heading, sendSms, onFinish }: Props) {
   const [total, setTotal] = useState<number | null>(null);
   const [sims, setSims] = useState<Sim[]>([]);
   const [sim, setSim] = useState<Sim | null>(null);
@@ -47,10 +48,7 @@ export default function MeetingSmsModal({ groupId, meetingId, executiveMemberId,
         await saveSim(chosen);
         setSim(chosen);
       }
-      const run = await sendMeetingClosingSms({
-        groupId, meetingId, executiveMemberId, cashInBox, limit,
-        onProgress: (done, count) => setProgress({ done, total: count }),
-      });
+      const run = await sendSms(limit, (done, count) => setProgress({ done, total: count }));
       setResult({ ...run, test: !!limit });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not send the SMS.');
@@ -81,7 +79,7 @@ export default function MeetingSmsModal({ groupId, meetingId, executiveMemberId,
     <Modal visible transparent animationType="fade" onRequestClose={() => undefined}>
       <View style={styles.shade}>
         <View style={styles.card}>
-          <Text style={styles.small}>Meeting closed</Text>
+          <Text style={styles.small}>{heading}</Text>
           {total === null ? <ActivityIndicator size="large" color="#16a34a" /> : progress ? (
             <>
               <ActivityIndicator size="large" color="#16a34a" />
