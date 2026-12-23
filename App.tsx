@@ -70,6 +70,7 @@ import SupportAccessLogScreen from './src/screens/SupportAccessLogScreen';
 import SupervisorLoginScreen from './src/screens/SupervisorLoginScreen';
 import SupervisorDashboardScreen from './src/screens/SupervisorDashboardScreen';
 import GroupAnnouncementScreen from './src/services/GroupAnnouncementScreen';
+import BroadcastScreen from './src/screens/BroadcastScreen';
 import { DATA_STORAGE_NOTICE } from './src/config/legal';
 import SubscriptionGate from './src/subscription/SubscriptionGate';
 
@@ -84,6 +85,7 @@ export type RootStackParamList = {
   RemoteRegistration: undefined;
   PendingRegistrations: undefined;
   GroupAnnouncement: { groupId: number };
+  Broadcast: undefined;
   ExistingGroupOnboarding: { groupId: number };
   HistoricalRecords: { groupId: number; executiveMemberId: number };
   HistoricalMigration: { groupId: number; executiveMemberId: number };
@@ -683,6 +685,7 @@ export default function App() {
         <Stack.Screen name="GroupManagement" component={GroupManagementScreen} />
         <Stack.Screen name="AddMembers" component={AddMembersScreen} />
         <Stack.Screen name="GroupAnnouncement" component={GroupAnnouncementScreen} />
+        <Stack.Screen name="Broadcast" component={BroadcastScreen} />
         <Stack.Screen name="NewMeeting" component={NewMeetingScreen} />
         <Stack.Screen name="CloseMeeting" component={CloseMeetingScreen} />
         <Stack.Screen name="MeetingRollCall" component={RollCallScreen} />

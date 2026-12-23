@@ -19,7 +19,9 @@
         "android.permission.READ_PHONE_STATE",
         "android.permission.RECEIVE_SMS",
         "android.permission.READ_SMS",
-        "android.permission.POST_NOTIFICATIONS"
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.READ_CONTACTS",
+        "android.permission.RECEIVE_BOOT_COMPLETED"
       ]
     },
     "plugins": [
