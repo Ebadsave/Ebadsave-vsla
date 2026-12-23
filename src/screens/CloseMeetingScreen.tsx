@@ -27,7 +27,7 @@ import {
   getOpenMeeting,
   verifyMemberPasscode,
 } from '../database/database';
-import { getExecutivePost } from '../services/meetingSms';
+import { getExecutivePost, sendMeetingClosingSms } from '../services/meetingSms';
 import MeetingSmsModal from '../components/MeetingSmsModal';
 import { exportDatabaseBackup, runAutomaticCloudBackup } from '../database/backup';
 import { sendSupervisorSmsAfterMeeting } from '../services/supervisorSms';
@@ -411,9 +411,10 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
       {smsJob && (
         <MeetingSmsModal
           groupId={groupId}
-          meetingId={meetingId}
-          executiveMemberId={selectedExecutiveId}
-          cashInBox={smsJob.cashInBox}
+          heading="Meeting closed"
+          sendSms={(limit, onProgress) => sendMeetingClosingSms({
+            groupId, meetingId, executiveMemberId: selectedExecutiveId, cashInBox: smsJob.cashInBox, limit, onProgress,
+          })}
           onFinish={finishAfterSms}
         />
       )}

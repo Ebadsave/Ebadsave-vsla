@@ -470,6 +470,15 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
 
+        <TouchableOpacity style={styles.menuButton} onPress={() => navigation.navigate('GroupAnnouncement', { groupId })} activeOpacity={0.85}>
+          <View style={styles.iconCircle}><Text style={styles.iconText}>✉</Text></View>
+          <View style={styles.menuTextArea}>
+            <Text style={styles.menuTitle}>Announcement SMS</Text>
+            <Text style={styles.menuDescription}>Write one message and send it to all members.</Text>
+          </View>
+          <Text style={styles.arrow}>›</Text>
+        </TouchableOpacity>
+
         <TouchableOpacity style={styles.menuButton} onPress={openMiscellaneousTransactions} activeOpacity={0.85}>
           <View style={styles.iconCircle}><Text style={styles.iconText}>…</Text></View>
           <View style={styles.menuTextArea}>

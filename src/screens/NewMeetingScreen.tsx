@@ -16,6 +16,7 @@ import *  as FileSystem from 'expo-file-system/legacy';
 import { RootStackParamList } from '../../App'; 
 import { offerOpeningSummary } from '../services/MeetingBroadcast';
 import { sendMeetingOpeningSms } from '../services/meetingSms';
+import MeetingSmsModal from '../components/MeetingSmsModal';
 import {
   getGroupById,
   getOpenMeeting,
@@ -74,6 +75,8 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
   const [previousMeeting, setPreviousMeeting] =
     useState<PreviousMeeting | null>(null);
   const [openMeeting, setOpenMeeting] = useState<any | null>(null);
+  // The new meeting whose opening SMS window is showing.
+  const [smsMeeting, setSmsMeeting] = useState<any | null>(null);
 
   const loadMeetingState = useCallback(async () => {
     try {
@@ -220,20 +223,30 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
       setCashInBox('');
       setCashCheck(null);
 
-      // Opening SMS to every member, silently from the SIM. Runs in the background and can never block the meeting.
-      void sendMeetingOpeningSms({ groupId, meetingId: Number(createdMeeting.id) })
-        .catch((smsError) => console.log('[SMS] opening SMS skipped', smsError));
-
-      // Opening summary (money kept in the box) - offered by Bluetooth. Never blocks the meeting.
-      await offerOpeningSummary(groupId, Number(createdMeeting.id));
-
-      await openRollCallForMeeting(createdMeeting);
+      // Ask before sending the opening SMS. continueAfterSms() runs when that window closes.
+      setSmsMeeting(createdMeeting);
     } catch (error) {
       Alert.alert(
         'Unable to Start Meeting',
         error instanceof Error ? error.message : 'The meeting could not be started.',
       );
       await loadMeetingState();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const continueAfterSms = async () => {
+    const meeting = smsMeeting;
+    setSmsMeeting(null);
+    if (!meeting) return;
+    try {
+      setStarting(true);
+      // Opening summary (money kept in the box) - offered by Bluetooth. Never blocks the meeting.
+      await offerOpeningSummary(groupId, Number(meeting.id));
+      await openRollCallForMeeting(meeting);
+    } catch (error) {
+      Alert.alert('Unable to Open Meeting', error instanceof Error ? error.message : 'Roll Call could not be opened.');
     } finally {
       setStarting(false);
     }
@@ -729,6 +742,14 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
           <Text style={styles.backButtonText}>Back</Text>
         </TouchableOpacity>
       </ScrollView>
+      {smsMeeting && (
+        <MeetingSmsModal
+          groupId={groupId}
+          heading="Meeting opened"
+          sendSms={(limit, onProgress) => sendMeetingOpeningSms({ groupId, meetingId: Number(smsMeeting.id), limit, onProgress })}
+          onFinish={() => void continueAfterSms()}
+        />
+      )}
     </SafeAreaView>
   );
 }
