@@ -10,18 +10,20 @@ import { getRecentSmsHistory, type SmsHistoryRow } from '../services/smsSender';
 
 type Props = {
   route: { params: { groupId: number } };
-  navigation: { goBack: () => void };
+  navigation: { goBack: () => void; navigate: (screen: 'Broadcast') => void };
 };
 
 const MAX_LENGTH = 300;
 
 const reason = (code: string | null) => ({
-  E_NO_SIGNAL: 'no signal',
+  E_NO_SERVICE: 'no network signal',
+  E_SIM_MISSING: 'chosen SIM not found, change SIM',
+  E_GENERIC: 'network refused it, check airtime and SIM',
+  E_UNCONFIRMED: 'no confirmation, it may still arrive',
   E_RADIO_OFF: 'phone radio is off',
   E_BAD_NUMBER: 'wrong number',
   E_NO_PERMISSION: 'SMS permission not allowed',
   E_NO_MODULE: 'SMS module missing in this build',
-  E_TIMEOUT: 'no confirmation',
 } as Record<string, string>)[code ?? ''] ?? 'could not send';
 
 export default function GroupAnnouncementScreen({ route, navigation }: Props) {
@@ -89,6 +91,10 @@ export default function GroupAnnouncementScreen({ route, navigation }: Props) {
             )}
           </View>
         )}
+
+        <TouchableOpacity style={styles.secondaryButton} onPress={() => navigation.navigate('Broadcast')} disabled={sending}>
+          <Text style={styles.secondaryText}>Broadcast / Advertise Ebadsave</Text>
+        </TouchableOpacity>
 
         <TouchableOpacity style={styles.secondaryButton} onPress={() => navigation.goBack()} disabled={sending}>
           <Text style={styles.secondaryText}>Back</Text>
