@@ -3,6 +3,8 @@ import {
   Alert, FlatList, Linking, SafeAreaView, ScrollView, StyleSheet,
   Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import * as Sharing from 'expo-sharing';
 
 import {
   allowSms, getBroadcast, loadContacts, startBroadcast, stopBroadcast,
@@ -13,7 +15,7 @@ import { normalizePhone } from '../utils/phone';
 import { smsLength } from '../utils/smsLength';
 
 const DEFAULT_AD =
-  'Happy New Year from Ebadsave! Keep your savings group records on your phone: savings, loans and profits, even offline. ebadsave.cloud Reply STOP to opt out';
+  'Happy New Year! Ebadsave keeps savings group records on your phone. https://ebadsave-vsla-cloudflare.info-ebadsave.workers.dev/join/ STOP=opt out';
 
 const clock = (time: number) => {
   const d = new Date(time);
@@ -38,6 +40,7 @@ export default function BroadcastScreen({ navigation }: { navigation: { goBack: 
   const [sim, setSim] = useState<Sim | null>(null);
   const [status, setStatus] = useState<BroadcastStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [video, setVideo] = useState<{ uri: string; name: string } | null>(null);
 
   const refresh = useCallback(async () => {
     const current = await getBroadcast();
@@ -144,12 +147,30 @@ export default function BroadcastScreen({ navigation }: { navigation: { goBack: 
     }
   };
 
+  const chooseVideo = async () => {
+    try {
+      const file = await DocumentPicker.getDocumentAsync({ type: 'video/*', copyToCacheDirectory: true });
+      if (!file.canceled) setVideo({ uri: file.assets[0].uri, name: file.assets[0].name });
+    } catch {
+      Alert.alert('Video', 'Could not open that video.');
+    }
+  };
+
+  const shareVideo = async () => {
+    if (!video) return;
+    try {
+      await Sharing.shareAsync(video.uri, { mimeType: 'video/mp4', dialogTitle: 'Send video ad' });
+    } catch {
+      Alert.alert('Video', 'Could not share the video. Choose it again.');
+    }
+  };
+
   const confirm = () => {
     Alert.alert(
       'Send advert',
       `You are sending to ${count} phone contacts, not group members. Use WhatsApp Broadcast instead?`,
       [
-        { text: 'Yes, WhatsApp', onPress: () => void openWhatsApp() },
+        { text: 'Yes, WhatsApp', onPress: () => void (video ? shareVideo() : openWhatsApp()) },
         { text: 'Continue with SMS', onPress: () => void sendSms() },
       ],
       { cancelable: true },
@@ -212,7 +233,11 @@ export default function BroadcastScreen({ navigation }: { navigation: { goBack: 
           {sims.length > 1 && sims.map((s) => button(
             `${sim?.subId === s.subId ? '● ' : '○ '}${simLabel(s)}`, () => setSim(s), true,
           ))}
-          {button(`Send to ${count} contacts`, confirm, false, busy || !text.trim() || count === 0)}
+          <Text style={styles.body}>Video ad (WhatsApp only, SMS cannot carry video)</Text>
+          {!!video && <Text style={styles.note}>{video.name}</Text>}
+          {button(video ? 'Change video' : 'Choose video', () => void chooseVideo(), true)}
+          {!!video && button('Send video on WhatsApp', () => void shareVideo(), true)}
+          {button(`Send SMS to ${count} contacts`, confirm, false, busy || !text.trim() || count === 0)}
           {button('Back to contacts', () => setStep('contacts'), true)}
         </ScrollView>
       </SafeAreaView>
