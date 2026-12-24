@@ -3,6 +3,10 @@ main = "src/index.ts"
 compatibility_date = "2026-10-28"
 account_id = "87e654c1fa87fd0c10c5d325a09be19d"
 
+# Public advert page: files in ./public are served as they are, at /join/
+[assets]
+directory = "./public"
+
 [[r2_buckets]]
 binding = "BACKUPS"
 bucket_name = "ebadsave-vsla"
