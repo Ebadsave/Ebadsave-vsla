@@ -4,8 +4,16 @@
   <uses-permission android:name="android.permission.SEND_SMS" />
   <uses-permission android:name="android.permission.READ_PHONE_STATE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.READ_CONTACTS" />
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
   <application>
+    <!-- Sends the queued advert in batches, also with the app closed. -->
+    <service
+      android:name="expo.modules.ebadsavesms.BroadcastJobService"
+      android:exported="false"
+      android:permission="android.permission.BIND_JOB_SERVICE" />
+
     <!-- Reads the MoMo payment SMS in the background, even when the app is closed.
          BROADCAST_SMS means only the Android system can deliver to this receiver. -->
     <receiver
