@@ -24,7 +24,8 @@ import { buildSupervisorSnapshot } from './supervisorSnapshot';
 
 const SMS_MAX_CHARS = 160;
 const ALERT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-const LINK_BASE = 'ebadsave.cloud/supervisor';
+// The real link holds a secret token and is too long for one SMS, so point to the one already sent.
+const VIEW_HINT = 'Details: open your supervisor link.';
 const SUPERVISOR_KINDS: SmsKind[] = ['supervisor_meeting', 'supervisor_alert'];
 const SYNC_PATH = '/v1/supervisor/admin/sms-log';
 
@@ -70,14 +71,14 @@ export function meetingSummaryText(p: {
   const dayMonth = day ? `${day[2]}-${day[1]}` : '';
   return fit(
     (name) =>
-      `EBADSAVE: Group ${name} Meeting ${dayMonth}: ${p.attended}/${p.total} attended. Saved ${amount(p.saved)}. Loans ${amount(p.loans)}. Repaid ${amount(p.repaid)}. View: ${LINK_BASE}/${p.groupCode}`,
+      `EBADSAVE: Group ${name} Meeting ${dayMonth}: ${p.attended}/${p.total} attended. Saved ${amount(p.saved)}. Loans ${amount(p.loans)}. Repaid ${amount(p.repaid)}. ${VIEW_HINT}`,
     smsClean(p.groupName, 40) || `KYA ${p.groupCode}`,
   );
 }
 
 export function overdueAlertText(p: { groupName: string; groupCode: string; count: number; total: number }): string | null {
   return fit(
-    (name) => `EBADSAVE: Group ${name}: ${p.count} loans overdue, ${amount(p.total)}. View: ${LINK_BASE}/${p.groupCode}`,
+    (name) => `EBADSAVE: Group ${name}: ${p.count} loans overdue, ${amount(p.total)}. ${VIEW_HINT}`,
     smsClean(p.groupName, 40) || `KYA ${p.groupCode}`,
   );
 }
