@@ -2869,6 +2869,9 @@ status TEXT NOT NULL DEFAULT 'active',
 
   await addColumnIfMissing(db, 'meeting_postponements', 'frozen_loans_json', "TEXT NOT NULL DEFAULT '[]'");
   await addColumnIfMissing(db, 'meeting_postponements', 'loans_unfrozen_at', 'TEXT');
+  // Loan Freeze Rule: period_end = last cancelled date, freeze_until = last frozen date.
+  await addColumnIfMissing(db, 'meeting_postponements', 'period_end', 'TEXT');
+  await addColumnIfMissing(db, 'meeting_postponements', 'freeze_until', 'TEXT');
   await addColumnIfMissing(db, 'meeting_closures', 'cash_at_hand', 'REAL');
   await addColumnIfMissing(db, 'meeting_closures', 'cash_expected', 'REAL');
   await addColumnIfMissing(db, 'meeting_closures', 'cash_balanced', 'INTEGER NOT NULL DEFAULT 0');
@@ -6367,6 +6370,61 @@ function daysBetweenDates(fromDate: string, toDate: string): number {
   return Math.floor((to - from) / 86400000);
 }
 
+type FrozenLoan = { memberId: number; loanId: number | null; originalDueDate: string; newDueDate: string };
+type LoanFreezeWindow = FrozenLoan & { frozenFrom: string; frozenTo: string };
+
+/** Every loan moved by a cancelled meeting or No Meeting period, oldest first. */
+async function getLoanFreezeWindows(db: SQLite.SQLiteDatabase, groupId: number): Promise<LoanFreezeWindow[]> {
+  const rows = await db.getAllAsync<{ original_meeting_date: string; rescheduled_meeting_date: string; freeze_until: string | null; frozen_loans_json: string | null }>(
+    `SELECT original_meeting_date, rescheduled_meeting_date, freeze_until, frozen_loans_json
+     FROM meeting_postponements WHERE group_id = ? ORDER BY date(original_meeting_date), id`,
+    groupId,
+  );
+  const windows: LoanFreezeWindow[] = [];
+  for (const row of rows) {
+    let items: FrozenLoan[] = [];
+    try { items = JSON.parse(row.frozen_loans_json || '[]'); } catch { items = []; }
+    for (const item of items) {
+      if (!item.newDueDate) continue;
+      windows.push({ ...item, frozenFrom: row.original_meeting_date, frozenTo: row.freeze_until || row.rescheduled_meeting_date });
+    }
+  }
+  return windows;
+}
+
+/** No interest for a date inside the freeze, or on the new due date itself. */
+function isDateFrozen(windows: LoanFreezeWindow[], date: string): boolean {
+  return windows.some((w) => (date >= w.frozenFrom && date <= w.frozenTo) || date === w.newDueDate);
+}
+
+function frozenDaysBetween(windows: LoanFreezeWindow[], fromDate: string, toDate: string): number {
+  return windows.reduce((total, w) => {
+    const start = w.frozenFrom > fromDate ? w.frozenFrom : fromDate;
+    const end = w.frozenTo < toDate ? w.frozenTo : toDate;
+    return total + Math.max(0, daysBetweenDates(start, end));
+  }, 0);
+}
+
+/** What to show a member whose loan was moved. Null when the current loan was never moved. */
+export async function getMemberLoanFreeze(
+  groupId: number,
+  memberId: number,
+): Promise<{ originalDueDate: string; frozenFrom: string; frozenTo: string; newDueDate: string } | null> {
+  const db = await getDatabase();
+  if ((await getMemberLoanBalance(groupId, memberId)).balance <= 0) return null;
+  const contract = await db.getFirstAsync<{ id: number }>(
+    `SELECT id FROM loan_records WHERE group_id = ? AND member_id = ? AND status IN ('active', 'frozen')
+     ORDER BY issue_date DESC, id DESC LIMIT 1`,
+    groupId, memberId,
+  );
+  const mine = (await getLoanFreezeWindows(db, groupId)).filter((w) =>
+    Number(w.memberId) === memberId && (contract ? Number(w.loanId) === Number(contract.id) : w.loanId === null));
+  if (!mine.length) return null;
+  const first = mine[0];
+  const last = mine[mine.length - 1];
+  return { originalDueDate: first.originalDueDate, frozenFrom: last.frozenFrom, frozenTo: last.frozenTo, newDueDate: last.newDueDate };
+}
+
 /**
  * Applies monthly interest at most once for each contract's scheduled interest
  * date. New contracts use the date selected on Loan Disbursement; old contracts
@@ -6401,6 +6459,7 @@ export async function applyMeetingDayLoanInterest(
   let chargedMembers = 0;
   let totalInterest = 0;
   let skippedLegacyByPeriod = legacyPeriod !== 'per month';
+  const freezeWindows = await getLoanFreezeWindows(db, groupId);
 
   for (const member of members) {
     // Newly-created monthly contracts are charged from the loan's saved terms,
@@ -6446,6 +6505,9 @@ export async function applyMeetingDayLoanInterest(
         );
         if (alreadyCharged) continue;
 
+        const frozen = freezeWindows.filter((w) => Number(w.loanId) === Number(loan.id));
+        if (isDateFrozen(frozen, meetingDate)) continue;
+
         let scheduledInterestDate: string | null = null;
         const explicitDateCount = await db.getFirstAsync<{ count: number }>(
           `SELECT COUNT(*) AS count FROM loan_interest_schedule_dates WHERE loan_id = ? AND is_voided = 0`, loan.id,
@@ -6453,7 +6515,7 @@ export async function applyMeetingDayLoanInterest(
         if (Number(explicitDateCount?.count ?? 0) > 0) {
           // Period 1 interest is included in the Day-1 disbursement amount.
           // Later saved dates are charged once, at the first open meeting on/after each date.
-          const nextSavedDate = await db.getFirstAsync<{ scheduled_date: string }>(
+          const savedDates = await db.getAllAsync<{ scheduled_date: string }>(
             `SELECT d.scheduled_date
              FROM loan_interest_schedule_dates d
              WHERE d.loan_id = ? AND d.is_voided = 0 AND d.period_number > 1
@@ -6462,9 +6524,11 @@ export async function applyMeetingDayLoanInterest(
                  SELECT 1 FROM loan_contract_interest_charges c
                  WHERE c.loan_id = d.loan_id AND c.scheduled_interest_date = d.scheduled_date AND c.is_voided = 0
                )
-             ORDER BY d.period_number ASC LIMIT 1`,
+             ORDER BY d.period_number ASC`,
             loan.id, dateOnly(loan.due_date) ?? loan.due_date,
           );
+          // Dates that fell inside a freeze are waived, not charged later.
+          const nextSavedDate = savedDates.find((row) => !isDateFrozen(frozen, dateOnly(row.scheduled_date) ?? ''));
           if (!nextSavedDate) continue;
           scheduledInterestDate = dateOnly(nextSavedDate.scheduled_date);
           if (!scheduledInterestDate || meetingDate < scheduledInterestDate) continue;
@@ -6482,7 +6546,9 @@ export async function applyMeetingDayLoanInterest(
             const monthsAfterAnchor = lastScheduledDate
               ? Math.max(0, monthOffsetBetweenDates(interestAnchorDate, lastScheduledDate) + 1)
               : 0;
-            scheduledInterestDate = addMonthsToDateOnly(interestAnchorDate, monthsAfterAnchor);
+            let months = monthsAfterAnchor;
+            scheduledInterestDate = addMonthsToDateOnly(interestAnchorDate, months);
+            while (isDateFrozen(frozen, scheduledInterestDate)) scheduledInterestDate = addMonthsToDateOnly(interestAnchorDate, ++months);
             if (meetingDate < scheduledInterestDate) continue;
             const alreadyForScheduledDate = await db.getFirstAsync<{ id: number }>(
               `SELECT id FROM loan_contract_interest_charges
@@ -6500,7 +6566,7 @@ export async function applyMeetingDayLoanInterest(
           );
           const referenceDate = dateOnly(priorCharge?.charge_date) ?? dateOnly(loan.issue_date);
           if (!referenceDate) continue;
-          const elapsedDays = daysBetweenDates(referenceDate, meetingDate);
+          const elapsedDays = daysBetweenDates(referenceDate, meetingDate) - frozenDaysBetween(frozen, referenceDate, meetingDate);
           if (elapsedDays < 27 || elapsedDays > 35) continue;
           }
         }
@@ -6616,19 +6682,10 @@ export async function applyMeetingDayLoanInterest(
     const referenceDate = referenceDates.length ? referenceDates[referenceDates.length - 1] : null;
     if (!referenceDate) continue;
 
-    // For legacy member-level loans, evaluate the monthly window against
-    // the cancelled meeting date, but record the charge on the actual meeting
-    // date. This avoids missing a legitimate monthly charge when a postponement
-    // pushes the meeting just beyond the normal 27–35 day window.
-    const postponedDueDate = await db.getFirstAsync<{ original_meeting_date: string }>(
-      `SELECT original_meeting_date FROM meeting_postponements
-       WHERE group_id = ? AND date(rescheduled_meeting_date) <= date(?)
-         AND date(original_meeting_date) > date(?)
-       ORDER BY id DESC LIMIT 1`,
-      groupId, meetingDate, referenceDate,
-    );
-    const interestWindowDate = dateOnly(postponedDueDate?.original_meeting_date) ?? meetingDate;
-    const days = daysBetweenDates(referenceDate, interestWindowDate);
+    // Days inside a freeze do not count towards the monthly window.
+    const frozen = freezeWindows.filter((w) => w.loanId === null && Number(w.memberId) === Number(member.id));
+    if (isDateFrozen(frozen, meetingDate)) continue;
+    const days = daysBetweenDates(referenceDate, meetingDate) - frozenDaysBetween(frozen, referenceDate, meetingDate);
     if (days < 27 || days > 35) continue;
 
     // The old 'fixed' method remains a one-time charge for legacy loans.
@@ -6696,7 +6753,7 @@ export async function applyMonthlyLoanInterest(
   const setup = await getVSLASetupRules(groupId);
 
   const contractLoan = await db.getFirstAsync<{ id: number }>(
-    `SELECT id FROM loan_records WHERE group_id = ? AND member_id = ? AND status = 'active' LIMIT 1`,
+    `SELECT id FROM loan_records WHERE group_id = ? AND member_id = ? AND status IN ('active', 'frozen') LIMIT 1`,
     groupId, memberId,
   );
   if (contractLoan) return 0;
@@ -11383,8 +11440,41 @@ export async function getMemberLoanDueDate(
     groupId,
     memberId,
   );
+  // Contract loan dates are moved in place when a meeting is postponed.
   if (contract?.due_date) return contract.due_date;
 
+  return applyMeetingPostponements(db, groupId, await getRecordedLoanDueDate(db, groupId, memberId));
+}
+
+/**
+ * Loans without a contract (old book, onboarding, statements) keep their recorded
+ * date untouched; postponements are applied only when the date is read.
+ */
+async function applyMeetingPostponements(
+  db: SQLite.SQLiteDatabase,
+  groupId: number,
+  recordedDate: string | null,
+): Promise<string | null> {
+  let dueDate = recordedDate ? dateOnly(recordedDate) : null;
+  if (!dueDate) return recordedDate;
+  const postponements = await db.getAllAsync<{ original_meeting_date: string; period_end: string | null; rescheduled_meeting_date: string }>(
+    `SELECT original_meeting_date, period_end, rescheduled_meeting_date FROM meeting_postponements
+     WHERE group_id = ? ORDER BY date(original_meeting_date) ASC`,
+    groupId,
+  );
+  for (const row of postponements) {
+    if (dueDate >= row.original_meeting_date && dueDate <= (row.period_end || row.original_meeting_date)) {
+      dueDate = row.rescheduled_meeting_date;
+    }
+  }
+  return dueDate;
+}
+
+async function getRecordedLoanDueDate(
+  db: SQLite.SQLiteDatabase,
+  groupId: number,
+  memberId: number,
+): Promise<string | null> {
   const outstanding = await getMemberLoanBalance(groupId, memberId);
   if (outstanding.balance > 0) {
     const historicalLoan = await db.getFirstAsync<{ loan_due_date: string | null }>(
@@ -13471,11 +13561,11 @@ export async function getOpenMeeting(
 }
 
 /**
- * Records a postponed group meeting. Every loan scheduled for repayment on the
- * cancelled meeting date is FROZEN (no new monthly interest is charged while it
- * is frozen) and its repayment date, remaining instalment dates and not-yet-
- * charged interest dates are extended to the SAME DAY NEXT MONTH. The loans are
- * released back to 'active' automatically when the rescheduled meeting opens.
+ * Records one cancelled meeting date, or a No Meeting period (periodEnd given).
+ * Loans due on that date / inside that period move to the next meeting date.
+ * One date: interest is frozen until the next meeting date. Period: frozen only
+ * during the period. The loan is due on the next meeting date, with no extra grace.
+ * The freeze is date based, so it ends by itself.
  */
 export async function postponeMeetingDate(
   groupId: number,
@@ -13484,6 +13574,7 @@ export async function postponeMeetingDate(
   rescheduledMeetingDate: string,
   reason: string,
   passcode: string,
+  periodEndDate?: string,
 ): Promise<{ postponementId: number; protectedLoanCount: number; daysPostponed: number; frozenLoanCount: number; newRepaymentDate: string }> {
   const db = await getDatabase();
   const originalDate = dateOnly(originalMeetingDate);
@@ -13496,7 +13587,13 @@ export async function postponeMeetingDate(
       !Number.isFinite(newParsed.getTime()) || newParsed.toISOString().slice(0, 10) !== newDate) {
     throw new Error('One or both meeting dates are not valid calendar dates.');
   }
-  if (newDate <= originalDate) throw new Error('The new meeting date must be after the original meeting date.');
+  const periodEnd = periodEndDate === undefined ? originalDate : dateOnly(periodEndDate);
+  if (!periodEnd || new Date(`${periodEnd}T00:00:00.000Z`).toISOString().slice(0, 10) !== periodEnd) {
+    throw new Error('Enter the end of the No Meeting period in YYYY-MM-DD format.');
+  }
+  if (periodEnd < originalDate) throw new Error('The No Meeting period cannot end before it starts.');
+  if (newDate <= periodEnd) throw new Error('The next meeting date must be after the cancelled date or period.');
+  const freezeUntil = periodEndDate === undefined ? newDate : periodEnd;
   if (!cleanReason) throw new Error('A reason for postponing the meeting is required.');
 
   const actor = await db.getFirstAsync<{ status: string; role: string | null; assigned_roles: string | null; is_super_user: number | null }>(
@@ -13512,12 +13609,12 @@ export async function postponeMeetingDate(
   if (openMeeting) throw new Error('Close the currently open meeting before postponing another meeting date.');
 
   const daysPostponed = daysBetweenDates(originalDate, newDate);
-  const newRepaymentDate = addMonthsToDateOnly(originalDate, 1);
   const existing = await db.getFirstAsync<{ id: number }>(
-    `SELECT id FROM meeting_postponements WHERE group_id = ? AND original_meeting_date = ? LIMIT 1`,
-    groupId, originalDate,
+    `SELECT id FROM meeting_postponements WHERE group_id = ?
+       AND original_meeting_date <= ? AND COALESCE(period_end, original_meeting_date) >= ? LIMIT 1`,
+    groupId, periodEnd, originalDate,
   );
-  if (existing) throw new Error('This meeting date has already been postponed.');
+  if (existing) throw new Error('A meeting in these dates has already been cancelled.');
 
   // The executive must SIGN with their own PIN. Nothing below runs (no freeze, no date change) unless it is correct.
   const signature = await verifyMemberPasscode(authorizedByMemberId, groupId, passcode);
@@ -13526,97 +13623,79 @@ export async function postponeMeetingDate(
 
   await db.execAsync('BEGIN TRANSACTION;');
   try {
-    const affectedLoans = await db.getAllAsync<{ id: number; status: string; due_date: string; member_id: number }>(
-      `SELECT id, status, due_date, member_id FROM loan_records
+    const affectedLoans = await db.getAllAsync<{ id: number; due_date: string; member_id: number }>(
+      `SELECT id, due_date, member_id FROM loan_records
        WHERE group_id = ? AND status IN ('active', 'frozen')
-         AND (date(due_date) = date(?) OR id IN (
+         AND (date(due_date) BETWEEN date(?) AND date(?) OR id IN (
            SELECT loan_id FROM loan_repayment_schedule
-           WHERE date(due_date) = date(?) AND is_voided = 0
+           WHERE date(due_date) BETWEEN date(?) AND date(?) AND is_voided = 0
+             AND (principal_paid + 0.000001 < principal_due OR interest_paid + 0.000001 < interest_due)
          ))`,
-      groupId, originalDate, originalDate,
+      groupId, originalDate, periodEnd, originalDate, periodEnd,
     );
-    const frozenByThisPostponement: Array<{ loanId: number; previousStatus: string; previousDueDate: string; newDueDate: string }> = [];
+    const frozenLoans: FrozenLoan[] = [];
     for (const loan of affectedLoans) {
       const loanId = Number(loan.id);
-      const previousDueDate = dateOnly(loan.due_date) ?? originalDate;
-      const newDueDate = previousDueDate >= originalDate ? addMonthsToDateOnly(previousDueDate, 1) : previousDueDate;
+      const dueDate = dateOnly(loan.due_date) ?? originalDate;
 
-      // Freeze the loan and move its repayment date to next month.
-      await db.runAsync(
-        `UPDATE loan_records SET status = 'frozen', due_date = ?, updated_at = ? WHERE id = ?`,
-        newDueDate, now(), loanId,
-      );
-
-      // Move every remaining instalment due on/after the cancelled date by one month.
       const instalments = await db.getAllAsync<{ id: number; due_date: string; status: string; principal_paid: number; interest_paid: number }>(
         `SELECT id, due_date, status, principal_paid, interest_paid FROM loan_repayment_schedule
-         WHERE loan_id = ? AND date(due_date) >= date(?) AND is_voided = 0`,
-        loanId, originalDate,
+         WHERE loan_id = ? AND date(due_date) BETWEEN date(?) AND date(?) AND is_voided = 0
+           AND (principal_paid + 0.000001 < principal_due OR interest_paid + 0.000001 < interest_due)
+         ORDER BY due_date`,
+        loanId, originalDate, periodEnd,
       );
       for (const item of instalments) {
-        const current = dateOnly(item.due_date);
-        if (!current) continue;
         const nextStatus = item.status === 'overdue'
           ? ((Number(item.principal_paid) + Number(item.interest_paid)) > 0 ? 'partial' : 'pending')
           : item.status;
         await db.runAsync(
           `UPDATE loan_repayment_schedule SET due_date = ?, status = ?, updated_at = ? WHERE id = ?`,
-          addMonthsToDateOnly(current, 1), nextStatus, now(), item.id,
+          newDate, nextStatus, now(), item.id,
         );
       }
 
-      // Move interest dates that have not been charged yet, so no interest is added for the missed month.
-      const interestDates = await db.getAllAsync<{ id: number; scheduled_date: string }>(
-        `SELECT d.id, d.scheduled_date FROM loan_interest_schedule_dates d
-         WHERE d.loan_id = ? AND date(d.scheduled_date) >= date(?) AND d.is_voided = 0
-           AND NOT EXISTS (
-             SELECT 1 FROM loan_contract_interest_charges c
-             WHERE c.loan_id = d.loan_id
-               AND c.scheduled_interest_date = d.scheduled_date
-               AND c.is_voided = 0
-           )
-         ORDER BY d.period_number DESC`,
-        loanId, originalDate,
-      );
-      for (const item of interestDates) {
-        const current = dateOnly(item.scheduled_date);
-        if (!current) continue;
-        await db.runAsync(
-          `UPDATE loan_interest_schedule_dates SET scheduled_date = ? WHERE id = ?`,
-          addMonthsToDateOnly(current, 1), item.id,
-        );
+      // The final date moves when it falls in the cancelled dates, or before the next meeting date.
+      const finalMoves = dueDate >= originalDate && dueDate < newDate;
+      if (finalMoves) {
+        await db.runAsync(`UPDATE loan_records SET due_date = ?, updated_at = ? WHERE id = ?`, newDate, now(), loanId);
       }
+      const originalDueDate = finalMoves ? dueDate : (dateOnly(instalments[0]?.due_date) ?? originalDate);
+      frozenLoans.push({ memberId: Number(loan.member_id), loanId, originalDueDate, newDueDate: newDate });
 
       await addLoanAudit(db, groupId, loanId, authorizedByMemberId, 'loan_frozen_meeting_postponed', {
-        originalMeetingDate: originalDate,
-        rescheduledMeetingDate: newDate,
-        previousDueDate,
-        newDueDate,
-        reason: cleanReason,
+        originalMeetingDate: originalDate, periodEnd, nextMeetingDate: newDate, previousDueDate: originalDueDate, reason: cleanReason,
       });
-      // Only loans that were running normally are released again automatically.
-      if (loan.status === 'active') {
-        frozenByThisPostponement.push({ loanId, previousStatus: 'active', previousDueDate, newDueDate });
-      }
     }
 
-    // Legacy member-level due dates for exactly the same original date also move to next month.
-    const legacyMembers = await db.getAllAsync<{ id: number }>(
-      `SELECT id FROM members
-       WHERE group_id = ? AND loan_due_date IS NOT NULL AND date(loan_due_date) = date(?)`,
-      groupId, originalDate,
+    // Old-book loans have no contract. Their recorded date is left as written and
+    // moves when read (applyMeetingPostponements) once this row is saved.
+    const contractMembers = await db.getAllAsync<{ member_id: number }>(
+      `SELECT DISTINCT member_id FROM loan_records WHERE group_id = ? AND status IN ('active', 'frozen')`,
+      groupId,
     );
-    for (const member of legacyMembers) {
-      await db.runAsync(`UPDATE members SET loan_due_date = ? WHERE id = ?`, newRepaymentDate, member.id);
+    const hasContract = new Set(contractMembers.map((row) => Number(row.member_id)));
+    const activeMembers = await db.getAllAsync<{ id: number }>(
+      `SELECT id FROM members WHERE group_id = ? AND LOWER(status) = 'active'`,
+      groupId,
+    );
+    for (const member of activeMembers) {
+      const memberId = Number(member.id);
+      if (hasContract.has(memberId)) continue;
+      const due = dateOnly(await getMemberLoanDueDate(groupId, memberId));
+      if (due && due >= originalDate && due <= periodEnd && (await getMemberLoanBalance(groupId, memberId)).balance > 0) {
+        frozenLoans.push({ memberId, loanId: null, originalDueDate: due, newDueDate: newDate });
+      }
     }
+    const protectedLoanCount = frozenLoans.length;
 
     const inserted = await db.runAsync(
       `INSERT INTO meeting_postponements (
         group_id, original_meeting_date, rescheduled_meeting_date, reason,
-        authorized_by_member_id, created_at, protected_loan_count, frozen_loans_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      groupId, originalDate, newDate, cleanReason, authorizedByMemberId, now(), affectedLoans.length,
-      JSON.stringify(frozenByThisPostponement),
+        authorized_by_member_id, created_at, protected_loan_count, frozen_loans_json, period_end, freeze_until
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      groupId, originalDate, newDate, cleanReason, authorizedByMemberId, now(), protectedLoanCount,
+      JSON.stringify(frozenLoans), periodEnd, freezeUntil,
     );
     const postponementId = Number(inserted.lastInsertRowId);
     await db.runAsync(
@@ -13627,35 +13706,14 @@ export async function postponeMeetingDate(
     await db.execAsync('COMMIT;');
     return {
       postponementId,
-      protectedLoanCount: affectedLoans.length,
+      protectedLoanCount,
       daysPostponed,
-      frozenLoanCount: affectedLoans.length,
-      newRepaymentDate,
+      frozenLoanCount: protectedLoanCount,
+      newRepaymentDate: newDate,
     };
   } catch (error) {
     await db.execAsync('ROLLBACK;');
     throw error;
-  }
-}
-
-/** Releases loans frozen by meeting postponements once their rescheduled meeting date has arrived. */
-async function releaseLoansFrozenByPostponement(db: SQLite.SQLiteDatabase, groupId: number): Promise<void> {
-  const today = formatLocalDate(new Date());
-  const pending = await db.getAllAsync<{ id: number; frozen_loans_json: string | null }>(
-    `SELECT id, frozen_loans_json FROM meeting_postponements
-     WHERE group_id = ? AND loans_unfrozen_at IS NULL AND date(rescheduled_meeting_date) <= date(?)`,
-    groupId, today,
-  );
-  for (const row of pending) {
-    let items: Array<{ loanId: number }> = [];
-    try { items = JSON.parse(row.frozen_loans_json || '[]'); } catch { items = []; }
-    for (const item of items) {
-      await db.runAsync(
-        `UPDATE loan_records SET status = 'active', updated_at = ? WHERE id = ? AND group_id = ? AND status = 'frozen'`,
-        now(), Number(item.loanId), groupId,
-      );
-    }
-    await db.runAsync(`UPDATE meeting_postponements SET loans_unfrozen_at = ? WHERE id = ?`, now(), row.id);
   }
 }
 
@@ -14325,16 +14383,14 @@ export async function startNewMeeting(
     );
   }
 
+  const today = formatLocalDate(new Date());
   const pendingPostponement = await db.getFirstAsync<{ rescheduled_meeting_date: string }>(
     `SELECT rescheduled_meeting_date FROM meeting_postponements
-     WHERE group_id = ? ORDER BY id DESC LIMIT 1`, groupId,
+     WHERE group_id = ? AND date(original_meeting_date) <= date(?) AND date(rescheduled_meeting_date) > date(?)
+     ORDER BY date(rescheduled_meeting_date) DESC LIMIT 1`, groupId, today, today,
   );
   if (pendingPostponement) {
-    const rescheduledDate = dateOnly(pendingPostponement.rescheduled_meeting_date);
-    const today = formatLocalDate(new Date());
-    if (rescheduledDate && today < rescheduledDate) {
-      throw new Error(`This meeting was postponed until ${rescheduledDate}. The group cannot open it before that date.`);
-    }
+    throw new Error(`There is no meeting until ${pendingPostponement.rescheduled_meeting_date}. The group cannot open one before that date.`);
   }
 
   const previousMeeting =
@@ -14417,9 +14473,6 @@ export async function startNewMeeting(
 
   const meetingId =
     result.lastInsertRowId;
-
-  /* Loans frozen by a postponement return to normal when the rescheduled meeting opens. */
-  await releaseLoansFrozenByPostponement(db, groupId);
 
   /* Every meeting opens with a roll call. */
   await initializeMeetingRollCall(
