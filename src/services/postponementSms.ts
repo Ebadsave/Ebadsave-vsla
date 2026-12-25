@@ -18,7 +18,8 @@ export type PostponementSmsParams = {
   postponementId: number;
   originalDate: string; // YYYY-MM-DD
   newDate: string; // YYYY-MM-DD
-  repaymentDate: string; // YYYY-MM-DD (same day next month)
+  repaymentDate: string; // YYYY-MM-DD (the next meeting date)
+  periodEnd?: string; // set for a No Meeting period
   reason: string;
 };
 
@@ -67,7 +68,7 @@ export function memberPostponementText(p: PostponementSmsParams, groupName: stri
   const reason = clean(p.reason, 60);
   return fit(
     (name, why) =>
-      `EBADSAVE ${name}: Meeting of ${dmy(p.originalDate)} is POSTPONED to ${dmy(p.newDate)}. Loans due ${dmy(p.originalDate)} are frozen, now due ${dmy(p.repaymentDate)}.${why ? ` Reason: ${why}` : ''}`,
+      `EBADSAVE ${name}: ${p.periodEnd ? `No meetings ${dmy(p.originalDate)}-${dmy(p.periodEnd)}` : `No meeting ${dmy(p.originalDate)}`}. Loans due then must be cleared on ${dmy(p.repaymentDate)}.${why ? ` Reason: ${why}` : ''}`,
     clean(groupName, 30) || 'Group',
     reason,
   );
@@ -77,7 +78,7 @@ export function supervisorPostponementText(p: PostponementSmsParams, groupName: 
   const reason = clean(p.reason, 60);
   return fit(
     (name, why) =>
-      `EBADSAVE: Group ${name} postponed meeting ${dmy(p.originalDate)} to ${dmy(p.newDate)}. Loans due that day frozen, repayment moved to ${dmy(p.repaymentDate)}.${why ? ` Reason: ${why}` : ''}`,
+      `EBADSAVE: Group ${name} has ${p.periodEnd ? `no meetings ${dmy(p.originalDate)}-${dmy(p.periodEnd)}` : `no meeting ${dmy(p.originalDate)}`}. Loans frozen, due ${dmy(p.repaymentDate)}.${why ? ` Reason: ${why}` : ''}`,
     clean(groupName, 30) || 'Group',
     reason,
   );
