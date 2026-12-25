@@ -18,6 +18,7 @@ import {
   recordLoanRepayment,
   getMemberLoanBalance,
   getMemberLoanDueDate,
+  getMemberLoanFreeze,
   getMemberLoanIssueDate,
   type GroupRecord,
   type MemberRecord,
@@ -54,6 +55,15 @@ export default function LoanRepaymentActionScreen() {
   const [loanIssueDate, setLoanIssueDate] = useState<string | null>(null);
   const [loanDueDate, setLoanDueDate] = useState<string | null>(null);
   const [loadingLoanDetails, setLoadingLoanDetails] = useState(false);
+  const [loanFreeze, setLoanFreeze] = useState<Awaited<ReturnType<typeof getMemberLoanFreeze>>>(null);
+  useEffect(() => {
+    let current = true;
+    setLoanFreeze(null);
+    const gid = selectedGroup?.id;
+    const mid = selectedMember?.id;
+    if (gid && mid) getMemberLoanFreeze(gid, mid).then((value) => { if (current) setLoanFreeze(value); }).catch(() => {});
+    return () => { current = false; };
+  }, [selectedGroup?.id, selectedMember?.id, loanDueDate, loanBalance]);
   const isLoanOverdue = loanBalance > 0 && Boolean(loanDueDate && loanDueDate < localDateString());
   const loanStatus = loanBalance <= 0 ? 'PAID' : isLoanOverdue ? 'OVERDUE' : 'ACTIVE';
 
@@ -404,6 +414,14 @@ export default function LoanRepaymentActionScreen() {
             <>
               <Text style={styles.statusCardText}>Outstanding balance: {cur()} {loanBalance.toLocaleString()}</Text>
               {loanIssueDate && <Text style={styles.statusCardText}>Loan issued: {displayDate(loanIssueDate)}</Text>}
+              {loanFreeze && (
+                <Text style={styles.statusCardText}>
+                  Original due date: {displayDate(loanFreeze.originalDueDate)}{'\n'}
+                  Frozen period: {displayDate(loanFreeze.frozenFrom)} to {displayDate(loanFreeze.frozenTo)}{'\n'}
+                  New due date: {displayDate(loanFreeze.newDueDate)}{'\n'}
+                  Must be cleared on {displayDate(loanFreeze.newDueDate)}
+                </Text>
+              )}
               {loanDueDate && (
                 <Text style={[styles.statusCardText, isLoanOverdue && styles.overdueText]}>
                   Final repayment due: {displayDate(loanDueDate)}

@@ -16,6 +16,7 @@ import {
   recordLoanRepayment,
   getMemberLoanBalance,
   getMemberLoanDueDate,
+  getMemberLoanFreeze,
   getMemberLoanIssueDate,
 } from '../database/database';
 
@@ -86,6 +87,15 @@ export default function LoanRepaymentScreen({
   const selectedMember = members.find(
     (member) => member.id === selectedMemberId,
   );
+  const [loanFreeze, setLoanFreeze] = useState<Awaited<ReturnType<typeof getMemberLoanFreeze>>>(null);
+  useEffect(() => {
+    let current = true;
+    setLoanFreeze(null);
+    const gid = groupId;
+    const mid = selectedMemberId;
+    if (gid && mid) getMemberLoanFreeze(gid, mid).then((value) => { if (current) setLoanFreeze(value); }).catch(() => {});
+    return () => { current = false; };
+  }, [groupId, selectedMemberId, loanDueDate, loanBalance]);
   const isLoanOverdue = loanBalance > 0 && Boolean(loanDueDate && loanDueDate < localDateString());
   const loanStatus = loadingBalance ? 'LOADING' : loanBalance <= 0 ? 'PAID' : isLoanOverdue ? 'OVERDUE' : 'ACTIVE';
 
@@ -455,6 +465,14 @@ export default function LoanRepaymentScreen({
             {loanIssueDate && (
               <Text style={styles.memberText}>
                 Loan issued: {displayDate(loanIssueDate)}
+              </Text>
+            )}
+            {loanFreeze && (
+              <Text style={styles.memberText}>
+                Original due date: {displayDate(loanFreeze.originalDueDate)}{'\n'}
+                Frozen period: {displayDate(loanFreeze.frozenFrom)} to {displayDate(loanFreeze.frozenTo)}{'\n'}
+                New due date: {displayDate(loanFreeze.newDueDate)}{'\n'}
+                Must be cleared on {displayDate(loanFreeze.newDueDate)}
               </Text>
             )}
             {loanDueDate && (

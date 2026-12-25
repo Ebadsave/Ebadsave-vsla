@@ -60,6 +60,8 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
   const [postponeOriginalDate, setPostponeOriginalDate] = useState(localToday);
   const [postponeNewDate, setPostponeNewDate] = useState('');
   const [postponeReason, setPostponeReason] = useState('');
+  const [noMeetingPeriod, setNoMeetingPeriod] = useState(false);
+  const [postponeEndDate, setPostponeEndDate] = useState('');
   const [postponing, setPostponing] = useState(false);
   const [postponePin, setPostponePin] = useState('');
   const [postponeProgress, setPostponeProgress] = useState('');
@@ -115,8 +117,12 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
       Alert.alert('Meeting Dates', 'Enter both dates using YYYY-MM-DD format.');
       return;
     }
+    if (noMeetingPeriod && !/^\d{4}-\d{2}-\d{2}$/.test(postponeEndDate)) {
+      Alert.alert('Check Dates', 'Enter the end of the period as YYYY-MM-DD.');
+      return;
+    }
     if (!postponeReason.trim()) {
-      Alert.alert('Reason Required', 'Enter why the meeting is being postponed.');
+      Alert.alert('Reason Required', 'Enter why there is no meeting.');
       return;
     }
     if (!postponePin.trim()) {
@@ -124,16 +130,16 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
       return;
     }
     Alert.alert(
-      'Confirm Meeting Postponement',
-      `Move the meeting from ${postponeOriginalDate} to ${postponeNewDate}? Loans scheduled for repayment on ${postponeOriginalDate} will be FROZEN (no new interest) and their repayment date will move to next month. All active members and the supervisor will be sent an SMS.`,
+      noMeetingPeriod ? 'Confirm No Meeting Period' : 'Confirm Cancelled Meeting',
+      `${noMeetingPeriod ? `No meetings from ${postponeOriginalDate} to ${postponeEndDate}` : `Cancel the meeting of ${postponeOriginalDate}`}. Next meeting: ${postponeNewDate}. Loans due ${noMeetingPeriod ? 'in this period' : 'that day'} must be cleared on ${postponeNewDate}. Their interest is frozen ${noMeetingPeriod ? 'during the period only' : 'until then'}. All active members and the supervisor will be sent an SMS.`,
       [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'Sign & Postpone', style: 'destructive', onPress: () => { void (async () => {
+        { text: 'Sign & Confirm', style: 'destructive', onPress: () => { void (async () => {
           try {
             setPostponing(true);
             setPostponeProgress('Signing...');
             // Throws (and changes nothing) when the PIN is wrong.
-            const result = await postponeMeetingDate(groupId, executiveMemberId, postponeOriginalDate, postponeNewDate, postponeReason, postponePin.trim());
+            const result = await postponeMeetingDate(groupId, executiveMemberId, postponeOriginalDate, postponeNewDate, postponeReason, postponePin.trim(), noMeetingPeriod ? postponeEndDate : undefined);
             setPostponePin('');
             const details: PostponementSmsParams = {
               groupId,
@@ -142,6 +148,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
               newDate: postponeNewDate,
               repaymentDate: result.newRepaymentDate,
               reason: postponeReason,
+              periodEnd: noMeetingPeriod ? postponeEndDate : undefined,
             };
             let smsText = '';
             let failed = 0;
@@ -153,12 +160,14 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
               smsText = '\n\nSMS could not be sent this time.';
               failed = 1;
             }
-            const message = `Signed. Meeting moved to ${postponeNewDate}. ${result.frozenLoanCount} loan(s) scheduled for the original date were frozen and their repayment date moved to ${result.newRepaymentDate}.${smsText}`;
+            const frozenPeriod = noMeetingPeriod ? `${postponeOriginalDate} to ${postponeEndDate}` : `${postponeOriginalDate} to ${postponeNewDate}`;
+            const message = `Signed. Next meeting: ${postponeNewDate}.\n\nLoans moved: ${result.frozenLoanCount}\nOriginal due: ${noMeetingPeriod ? `${postponeOriginalDate} to ${postponeEndDate}` : postponeOriginalDate}\nFrozen period: ${frozenPeriod}\nNew due date: ${result.newRepaymentDate}\nMust be cleared on ${result.newRepaymentDate}.${smsText}`;
             setPostponeReason('');
             setPostponeNewDate('');
+            setPostponeEndDate('');
             setPostponeOpen(false);
             if (failed > 0) {
-              Alert.alert('Meeting Postponed', message, [
+              Alert.alert('No Meeting Saved', message, [
                 { text: 'Close', style: 'cancel' },
                 { text: 'Retry failed SMS', onPress: () => { void (async () => {
                   try {
@@ -174,10 +183,10 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
                 })(); } },
               ]);
             } else {
-              Alert.alert('Meeting Postponed', message);
+              Alert.alert('No Meeting Saved', message);
             }
           } catch (error) {
-            Alert.alert('Unable to Postpone Meeting', error instanceof Error ? error.message : 'The meeting could not be postponed.');
+            Alert.alert('Unable to Save', error instanceof Error ? error.message : 'The change could not be saved.');
           } finally {
             setPostponing(false);
             setPostponeProgress('');
@@ -491,24 +500,33 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
         <TouchableOpacity style={styles.postponeMenuButton} onPress={() => setPostponeOpen((open) => !open)} activeOpacity={0.85}>
           <View style={styles.postponeIconCircle}><Text style={styles.postponeIconText}>!</Text></View>
           <View style={styles.menuTextArea}>
-            <Text style={styles.postponeMenuTitle}>Postpone a Meeting</Text>
-            <Text style={styles.postponeMenuDescription}>Holiday, disaster or emergency. The executive signs with their PIN; loans due that day are frozen and moved to next month, and members and supervisor get an SMS.</Text>
+            <Text style={styles.postponeMenuTitle}>Cancel Meeting / No Meeting</Text>
+            <Text style={styles.postponeMenuDescription}>Holiday, disaster or emergency. The executive signs with their PIN; loans due then move to the next meeting date, and members and supervisor get an SMS.</Text>
           </View>
           <Text style={styles.postponeArrow}>{postponeOpen ? '⌄' : '›'}</Text>
         </TouchableOpacity>
 
         {postponeOpen && (
           <View style={styles.postponeCard}>
-            <Text style={styles.postponeLabel}>Original meeting date (YYYY-MM-DD)</Text>
+            <TouchableOpacity onPress={() => setNoMeetingPeriod((value) => !value)} style={[styles.postponeInput, { justifyContent: 'center' }]}>
+              <Text>{noMeetingPeriod ? '☑' : '☐'} No Meeting for a whole period</Text>
+            </TouchableOpacity>
+            <Text style={styles.postponeLabel}>{noMeetingPeriod ? 'Period starts (YYYY-MM-DD)' : 'Cancelled meeting date (YYYY-MM-DD)'}</Text>
             <TextInput value={postponeOriginalDate} onChangeText={setPostponeOriginalDate} placeholder="2026-12-20" style={styles.postponeInput} autoCapitalize="none" />
-            <Text style={styles.postponeLabel}>New meeting date (YYYY-MM-DD)</Text>
+            {noMeetingPeriod && (
+              <>
+                <Text style={styles.postponeLabel}>Period ends (YYYY-MM-DD)</Text>
+                <TextInput value={postponeEndDate} onChangeText={setPostponeEndDate} placeholder="2027-01-05" style={styles.postponeInput} autoCapitalize="none" />
+              </>
+            )}
+            <Text style={styles.postponeLabel}>Next meeting date (YYYY-MM-DD)</Text>
             <TextInput value={postponeNewDate} onChangeText={setPostponeNewDate} placeholder="2026-12-27" style={styles.postponeInput} autoCapitalize="none" />
-            <Text style={styles.postponeLabel}>Reason for postponement</Text>
+            <Text style={styles.postponeLabel}>Reason</Text>
             <TextInput value={postponeReason} onChangeText={setPostponeReason} placeholder="Public holiday, disaster, emergency..." style={[styles.postponeInput, styles.postponeReasonInput]} multiline />
             <Text style={styles.postponeLabel}>Executive signature: enter your PIN</Text>
             <TextInput value={postponePin} onChangeText={setPostponePin} placeholder="Executive PIN" style={styles.postponeInput} secureTextEntry keyboardType="number-pad" maxLength={12} autoCapitalize="none" />
             <TouchableOpacity style={[styles.postponeButton, postponing && { opacity: 0.6 }]} onPress={handlePostponeMeeting} disabled={postponing}>
-              {postponing ? <View style={{ flexDirection: 'row', alignItems: 'center' }}><ActivityIndicator color="#ffffff" /><Text style={[styles.postponeButtonText, { marginLeft: 8 }]}>{postponeProgress || 'Working...'}</Text></View> : <Text style={styles.postponeButtonText}>Sign & Confirm Postponement</Text>}
+              {postponing ? <View style={{ flexDirection: 'row', alignItems: 'center' }}><ActivityIndicator color="#ffffff" /><Text style={[styles.postponeButtonText, { marginLeft: 8 }]}>{postponeProgress || 'Working...'}</Text></View> : <Text style={styles.postponeButtonText}>Sign & Confirm</Text>}
             </TouchableOpacity>
           </View>
         )}
