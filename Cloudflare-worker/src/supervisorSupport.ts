@@ -1291,6 +1291,11 @@ function pdfText(x: number, y: number, size: number, value: unknown): string {
   return `BT /F1 ${size} Tf 0 g 1 0 0 1 ${x} ${y} Tm (${pdfSafe(value)}) Tj ET\n`;
 }
 
+// Cut before escaping so a long name never runs into the next column.
+function pdfClip(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max - 2)}..` : value;
+}
+
 function buildWatermarkedPdf(pages: string[][], generatedAt: string): Uint8Array {
   const objects: string[] = [];
   const pageIds: number[] = [];
@@ -1319,6 +1324,58 @@ function buildWatermarkedPdf(pages: string[][], generatedAt: string): Uint8Array
   for (let i = 1; i < objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
   pdf += `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
   return new TextEncoder().encode(pdf);
+}
+
+/** One report listing EVERY registered group with its details (one block per group). */
+async function supportAdminGroupsExport(request: Request, env: SupervisorEnv): Promise<Response> {
+  if (!(await requireSupportAdmin(request, env))) return reply({ error: 'support_unauthorized', message: 'Sign in with the App Owner / Support PIN.' }, 401);
+  const rows = await env.DB.prepare(
+    `SELECT r.group_number AS groupNumber, r.group_name AS groupName, r.district, r.country, r.status,
+            r.registered_at AS registeredAt,
+            (SELECT p.member_name FROM group_admin_profiles p WHERE p.group_id = r.group_id ORDER BY p.created_at LIMIT 1) AS adminName,
+            s.registered_members AS registeredMembers, s.active_members AS activeMembers,
+            s.total_savings_ugx AS savings, s.outstanding_loans_ugx AS loans,
+            s.available_loan_fund_ugx AS loanFund, s.insurance_fund_ugx AS insurance,
+            s.fines_fund_ugx AS fines, s.updated_at AS lastSync
+     FROM production_group_registry r
+     LEFT JOIN passbook_group_summaries s ON s.group_id = r.group_id
+     ORDER BY r.group_number ASC`,
+  ).all<Record<string, string | number | null>>();
+  const groups = rows.results ?? [];
+  const now = new Date();
+  const generatedAt = `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Kampala', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(now)} EAT`;
+  const perPage = 7;
+  const pageCount = Math.max(1, Math.ceil(groups.length / perPage));
+  const pages: string[][] = [];
+  for (let page = 0; page < pageCount; page++) {
+    const content: string[] = [];
+    content.push(pdfText(42, 805, 16, 'EBADSAVE - ALL REGISTERED GROUPS'));
+    content.push(pdfText(42, 787, 9, `Groups listed: ${groups.length} | Page ${page + 1} of ${pageCount}`));
+    groups.slice(page * perPage, (page + 1) * perPage).forEach((g, index) => {
+      const top = 760 - index * 100;
+      content.push(pdfText(42, top, 11, `KYA ${g.groupNumber} - ${g.groupName}`));
+      content.push(pdfText(42, top - 16, 8, `District: ${g.district} | Country: ${g.country} | Status: ${g.status}`));
+      content.push(pdfText(42, top - 30, 8, `Admin: ${g.adminName ?? '-'} | Registered: ${String(g.registeredAt ?? '-').slice(0, 10)}`));
+      if (g.lastSync === null) {
+        content.push(pdfText(42, top - 44, 8, 'Not synchronised yet: no member or money totals in the cloud.'));
+      } else {
+        content.push(pdfText(42, top - 44, 8, `Members: ${g.registeredMembers} registered, ${g.activeMembers} active | Last sync (UTC): ${g.lastSync}`));
+        content.push(pdfText(42, top - 58, 8, `Savings: ${g.savings} | Loans: ${g.loans} | Loan fund: ${g.loanFund}`));
+        content.push(pdfText(42, top - 72, 8, `Insurance: ${g.insurance} | Fines: ${g.fines}`));
+      }
+      content.push('0.35 w 42 ' + (top - 82) + ' m 553 ' + (top - 82) + ' l S\n');
+    });
+    pages.push(content);
+  }
+  return new Response(buildWatermarkedPdf(pages, generatedAt) as unknown as BodyInit, {
+    status: 200,
+    headers: {
+      'content-type': 'application/pdf',
+      'content-disposition': 'attachment; filename="ebadsave-all-groups.pdf"',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    },
+  });
 }
 
 async function supportAdminExport(request: Request, env: SupervisorEnv): Promise<Response> {
@@ -1365,7 +1422,11 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
   const memberKey = (value: string) => String(value ?? '').replace(/\s/g, '').toUpperCase();
   const merged = new Map<string, { row: RawRow; synced: boolean }>();
   rosterRows.forEach((row) => merged.set(memberKey(row.memberNumber), { row, synced: false }));
-  (accountRows.results ?? []).forEach((row) => merged.set(memberKey(row.memberNumber), { row, synced: true }));
+  (accountRows.results ?? []).forEach((row) => {
+    const key = memberKey(row.memberNumber);
+    // An old cloud account of a member who is no longer active must not be listed.
+    if (rosterRows.length === 0 || merged.has(key)) merged.set(key, { row, synced: true });
+  });
   const rawMembers = Array.from(merged.entries())
     .map(([key, { row, synced }]) => {
       const due = row.dueDate ? String(row.dueDate).slice(0, 10) : '';
@@ -1374,6 +1435,7 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
         ? Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${due}T00:00:00Z`)) / 86400000)
         : 0;
       return {
+        memberNumber: key,
         name: row.name,
         savings: Number(row.savings) || 0,
         loan,
@@ -1386,7 +1448,8 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
     .sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base' }));
 
   // RAW must equal AGGREGATED: never export a RAW file that disagrees with Total Members.
-  const expectedMembers = Number(summary?.registeredMembers ?? 0);
+  // RAW lists active members only, so Total Members is the ACTIVE count.
+  const expectedMembers = Number(summary?.activeMembers ?? 0);
   if (type === 'raw' && expectedMembers > 0 && rawMembers.length !== expectedMembers) {
     return reply({
       error: 'raw_aggregated_mismatch',
@@ -1406,7 +1469,8 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
       content.push(pdfText(42, 805, 16, `EBADSAVE - RAW DATA - KYA ${group.groupNumber}`));
       content.push(pdfText(42, 787, 9, `${group.groupName} | ${group.district}, ${group.country}`));
       content.push(pdfText(42, 765, 9, 'Member-by-member analysis data'));
-      content.push(pdfText(42, 740, 8, 'Name'));
+      content.push(pdfText(42, 740, 8, 'Member No.'));
+      content.push(pdfText(100, 740, 8, 'Name'));
       content.push(pdfText(170, 740, 8, 'Savings'));
       content.push(pdfText(230, 740, 8, 'Loan'));
       content.push(pdfText(285, 740, 8, 'Due Date'));
@@ -1417,7 +1481,8 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
       const chunk = rawMembers.slice(page * rowsPerPage, (page + 1) * rowsPerPage);
       chunk.forEach((row, index) => {
         const y = 714 - index * 24;
-        content.push(pdfText(42, y, 7, row.name));
+        content.push(pdfText(42, y, 7, row.memberNumber));
+        content.push(pdfText(100, y, 7, pdfClip(row.name, 17)));
         content.push(pdfText(170, y, 7, row.savings));
         content.push(pdfText(230, y, 7, row.loan));
         content.push(pdfText(285, y, 7, row.dueDate));
@@ -1433,7 +1498,7 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
     content.push(pdfText(42, 805, 16, `EBADSAVE - AGGREGATED DATA - KYA ${group.groupNumber}`));
     content.push(pdfText(42, 787, 9, `${group.groupName} | ${group.district}, ${group.country}`));
     const metrics: Array<[string, unknown]> = [
-      ['Total Members', summary?.registeredMembers ?? rawMembers.length],
+      ['Total Members', summary?.activeMembers ?? rawMembers.length],
       ['Total Savings', summary?.totalSavingsUgx ?? 0],
       ['Total Loans', summary?.outstandingLoansUgx ?? rawMembers.reduce((sum, row) => sum + row.loan, 0)],
       ['Loans Overdue Count', overdueMembers.length],
@@ -1465,11 +1530,11 @@ async function supportAdminExport(request: Request, env: SupervisorEnv): Promise
 
 const SUPPORT_ADMIN_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ebadsave App Admin / Support</title><style>
 *{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;background:#f1f5f9;color:#0f172a}header{background:#166534;color:#fff;padding:18px}main{max-width:900px;margin:24px auto;padding:0 14px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin-bottom:14px}h1{font-size:20px;margin:0}h2{font-size:17px;margin:0 0 12px}input,select,button{font:inherit;padding:12px;border-radius:9px;border:1px solid #cbd5e1;width:100%;margin:6px 0}button{background:#16a34a;color:white;border:0;font-weight:700;cursor:pointer}button:disabled{opacity:.5}.group{border-top:1px solid #e2e8f0;padding:12px 0}.muted{color:#64748b;font-size:13px}.error{color:#b91c1c}.hidden{display:none}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:600px){.row{grid-template-columns:1fr}}
-</style></head><body><header><h1>EBADSAVE — App Admin / Support</h1></header><main><section id="login" class="card"><h2>Support PIN</h2><p class="muted">Restricted to the App Owner and authorised Ebadsave Support staff.</p><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="6" placeholder="Enter 6-digit Admin PIN"><button id="signIn">Sign in</button><p id="loginError" class="error"></p></section><section id="console" class="hidden"><div class="card"><h2>All registered groups</h2><p class="muted">Choose an export type for a group before downloading. Exports are watermarked and timestamped. Raw phone numbers appear only where the group has shared them with Ebadsave Cloud.</p><button id="refresh">Refresh groups</button><div id="groups"></div></div></section></main><script>
+</style></head><body><header><h1>EBADSAVE — App Admin / Support</h1></header><main><section id="login" class="card"><h2>Support PIN</h2><p class="muted">Restricted to the App Owner and authorised Ebadsave Support staff.</p><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="6" placeholder="Enter 6-digit Admin PIN"><button id="signIn">Sign in</button><p id="loginError" class="error"></p></section><section id="console" class="hidden"><div class="card"><h2>All registered groups</h2><p class="muted">Choose an export type for a group before downloading. Exports are watermarked and timestamped. Raw phone numbers appear only where the group has shared them with Ebadsave Cloud.</p><button id="allGroups">Download ALL groups with details (PDF)</button><button id="refresh">Refresh groups</button><div id="groups"></div></div></section></main><script>
 (function(){let token='';const $=id=>document.getElementById(id);async function api(path,options){const response=await fetch(path,Object.assign({headers:Object.assign({'content-type':'application/json','authorization':'Bearer '+token},options&&options.headers||{})},options||{}));if(!response.ok){let message='Request failed';try{message=(await response.json()).message||message}catch(e){}throw new Error(message)}return response}
 let idleTimer=0;function logout(){token='';$('console').classList.add('hidden');$('login').classList.remove('hidden');$('pin').value='';$('loginError').textContent='Session expired. Sign in again.';}function touch(){if(!token)return;clearTimeout(idleTimer);idleTimer=setTimeout(logout,10*60*1000)}['click','keydown','touchstart','scroll'].forEach(name=>document.addEventListener(name,touch,{passive:true}));$('signIn').onclick=async()=>{ $('loginError').textContent='';try{const r=await fetch('/v1/support/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pin:$('pin').value})});const data=await r.json();if(!r.ok)throw new Error(data.message||'Sign in failed');token=data.accessToken;$('login').classList.add('hidden');$('console').classList.remove('hidden');touch();loadGroups()}catch(e){$('loginError').textContent=e.message}};
 async function loadGroups(){const box=$('groups');box.textContent='Loading groups…';try{const r=await api('/v1/support/admin/groups');const data=await r.json();box.innerHTML='';(data.groups||[]).forEach(g=>{const item=document.createElement('div');item.className='group';const title=document.createElement('strong');title.textContent='KYA '+g.groupNumber+' — '+g.groupName;const detail=document.createElement('p');detail.className='muted';detail.textContent=[g.district,g.country,g.status,'Members: '+g.totalMembers].join(' · ');const row=document.createElement('div');row.className='row';const select=document.createElement('select');select.innerHTML='<option value="raw">A) RAW DATA — member rows</option><option value="aggregated">B) AGGREGATED DATA — group summary only</option>';const button=document.createElement('button');button.textContent='Download PDF';button.onclick=()=>download(g.groupId,select.value,button);row.append(select,button);item.append(title,detail,row);box.append(item)})}catch(e){box.textContent=e.message}}
-async function download(groupId,type,button){button.disabled=true;button.textContent='Preparing…';try{const r=await api('/v1/support/admin/export',{method:'POST',body:JSON.stringify({groupId,type})});const blob=await r.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='ebadsave-'+type+'-export.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}catch(e){alert(e.message)}finally{button.disabled=false;button.textContent='Download PDF'}}$('refresh').onclick=loadGroups;})();
+async function download(groupId,type,button){button.disabled=true;button.textContent='Preparing…';try{const r=await api('/v1/support/admin/export',{method:'POST',body:JSON.stringify({groupId,type})});const blob=await r.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='ebadsave-'+type+'-export.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}catch(e){alert(e.message)}finally{button.disabled=false;button.textContent='Download PDF'}}$('refresh').onclick=loadGroups;$('allGroups').onclick=async()=>{const b=$('allGroups');b.disabled=true;try{const r=await api('/v1/support/admin/groups-export');const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download='ebadsave-all-groups.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}catch(e){alert(e.message)}finally{b.disabled=false}};})();
 </script></body></html>`;
 
 /* --------------------------------------------------------- supervisor web page */
@@ -1637,6 +1702,7 @@ export async function handleSupervisorSupportPublic(
   if (path === '/v1/supervisor/advice' && request.method === 'POST') return supervisorAdvice(request, env);
   if (path === '/v1/support/admin/login' && request.method === 'POST') return supportAdminLogin(request, env);
   if (path === '/v1/support/admin/groups' && request.method === 'GET') return supportAdminGroups(request, env);
+  if (path === '/v1/support/admin/groups-export' && request.method === 'GET') return supportAdminGroupsExport(request, env);
   if (path === '/v1/support/admin/export' && request.method === 'POST') return supportAdminExport(request, env);
   if (path === '/v1/support/view' && request.method === 'POST') return supportView(request, env);
   if (path === '/v1/support/report' && request.method === 'POST') return supportReport(request, env);
