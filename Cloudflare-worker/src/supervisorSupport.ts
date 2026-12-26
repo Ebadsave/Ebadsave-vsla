@@ -158,6 +158,13 @@ async function ensureTables(env: SupervisorEnv): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_support_log_group ON support_access_log (group_id, created_at DESC)`,
     `CREATE TABLE IF NOT EXISTS support_admin_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))` ,
     `CREATE TABLE IF NOT EXISTS support_admin_login_attempts (ip_key TEXT PRIMARY KEY, failed_count INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0)`,
+    // Same as migration 0011, so an un-migrated D1 keeps working.
+    `CREATE TABLE IF NOT EXISTS group_member_roster (
+      group_id TEXT NOT NULL, member_number TEXT NOT NULL, member_name TEXT NOT NULL,
+      total_savings_ugx INTEGER NOT NULL DEFAULT 0, loan_balance_ugx INTEGER NOT NULL DEFAULT 0,
+      loan_due_date TEXT, batch_id TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (group_id, member_number))`,
   ];
   for (const sql of statements) await env.DB.prepare(sql).run();
   try { await env.DB.prepare(`ALTER TABLE support_admin_sessions ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0`).run(); } catch { /* column already exists */ }
@@ -958,6 +965,45 @@ async function adminSnapshot(request: Request, env: SupervisorEnv, claims: Admin
 }
 
 
+/* -------------------------------------------------------------- member roster */
+// The FULL active member list (with or without a PIN), used by the Support RAW export.
+// Each upload replaces the group's previous list. No PINs, phones or transactions.
+async function adminRoster(request: Request, env: SupervisorEnv, claims: AdminClaims): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || !Array.isArray(body.members) || body.members.length === 0 || body.members.length > 2000) {
+    return reply({ error: 'invalid_roster', message: 'Send between 1 and 2000 members.' }, 400);
+  }
+
+  const batchId = crypto.randomUUID();
+  const rows = new Map<string, ReturnType<AuthD1Database['prepare']>>();
+  const rejected: Array<{ memberNumber: string; reason: string }> = [];
+  for (const item of body.members as unknown[]) {
+    const m = (typeof item === 'object' && item !== null ? item : {}) as Record<string, unknown>;
+    const memberNumber = typeof m.memberNumber === 'string' ? m.memberNumber.replace(/\s/g, '').toUpperCase().slice(0, 30) : '';
+    const memberName = typeof m.memberName === 'string' ? m.memberName.trim().slice(0, 120) : '';
+    if (!memberNumber || !memberName || rows.has(memberNumber)) {
+      rejected.push({ memberNumber: memberNumber || '(blank)', reason: rows.has(memberNumber) ? 'duplicate' : 'missing number or name' });
+      continue;
+    }
+    const due = typeof m.loanDueDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(m.loanDueDate) ? m.loanDueDate.slice(0, 10) : null;
+    rows.set(memberNumber, env.DB.prepare(
+      `INSERT INTO group_member_roster
+       (group_id, member_number, member_name, total_savings_ugx, loan_balance_ugx, loan_due_date, batch_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(claims.groupId, memberNumber, memberName,
+      intOrNull(m.totalSavingsUgx) ?? 0, intOrNull(m.loanBalanceUgx) ?? 0, due, batchId));
+  }
+
+  // One batch is one transaction: the old list stays if any insert fails.
+  // The D1 binding has batch(); the shared auth type only declares prepare().
+  const db = env.DB as AuthD1Database & { batch(statements: unknown[]): Promise<unknown> };
+  await db.batch([
+    env.DB.prepare(`DELETE FROM group_member_roster WHERE group_id = ?`).bind(claims.groupId),
+    ...rows.values(),
+  ]);
+  return reply({ ok: true, rosterCount: rows.size, rejected });
+}
+
 /* ------------------------------------------------------------- supervisor SMS */
 // The SMS themselves are built and sent OFFLINE by the Chairman's phone (SIM), so the
 // app works with no internet. When the phone gets internet it uploads a record of what
@@ -1615,5 +1661,6 @@ export async function handleSupervisorAdmin(
   if (path === '/v1/supervisor/admin/action' && request.method === 'POST') return adminAction(request, env, claims);
   if (path === '/v1/supervisor/admin/snapshot' && request.method === 'POST') return adminSnapshot(request, env, claims);
   if (path === '/v1/supervisor/admin/sms-log' && request.method === 'POST') return adminSmsLog(request, env, claims);
+  if (path === '/v1/supervisor/admin/roster' && request.method === 'POST') return adminRoster(request, env, claims);
   return reply({ error: 'not_found' }, 404);
 }
