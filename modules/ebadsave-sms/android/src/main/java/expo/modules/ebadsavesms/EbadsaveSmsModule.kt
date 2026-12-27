@@ -53,6 +53,13 @@ class EbadsaveSmsModule : Module() {
         .put("members", store.getLong(BillingKeys.MEMBERS, 0L))
         .put("group", store.getString(BillingKeys.GROUP) ?: "")
         .put("usedCount", BillingEngine.usedTx(store).size)
+        .put("usedTx", org.json.JSONArray(BillingEngine.usedTx(store)))
+        .put("openExtra", store.getLong(BillingKeys.OPEN_EXTRA, 0L))
+      val extras = JSONObject()
+      for (id in BillingEngine.extraIds(store)) {
+        extras.put(id.toString(), GroupStore(store, id).getLong(BillingKeys.PAID_UNTIL, 0L))
+      }
+      state.put("extras", extras)
       val last = store.getString(BillingKeys.LAST_PAYMENT)
       if (last != null) {
         try { state.put("lastPayment", JSONObject(last)) } catch (_: Exception) {}
@@ -65,6 +72,22 @@ class EbadsaveSmsModule : Module() {
       val input = JSONObject(json)
       synchronized(BillingActions.LOCK) {
         val store = PrefsStore(context())
+        input.optJSONObject("restore")?.let { saved ->
+          val paid = mutableMapOf(0L to saved.optLong("paidUntil", 0L))
+          saved.optJSONArray("extras")?.let { list ->
+            for (i in 0 until list.length()) {
+              val extra = list.getJSONObject(i)
+              paid[extra.getLong("id")] = extra.optLong("paidUntil", 0L)
+            }
+          }
+          val used = saved.optJSONArray("usedTx")
+          BillingEngine.restore(
+            store,
+            saved.optLong("trialStart", 0L),
+            paid,
+            if (used == null) emptyList() else (0 until used.length()).map { used.getString(it) },
+          )
+        }
         store.putLong(BillingKeys.FEE, input.optLong("fee", 0L))
         store.putLong(BillingKeys.MEMBERS, input.optLong("members", 0L))
         store.putString(BillingKeys.GROUP, input.optString("group", ""))
@@ -72,6 +95,20 @@ class EbadsaveSmsModule : Module() {
         if (trialStart > 0L && store.getLong(BillingKeys.TRIAL_START, 0L) <= 0L) {
           store.putLong(BillingKeys.TRIAL_START, trialStart) // set once, never moved
         }
+        input.optJSONArray("extras")?.let { list ->
+          val ids = mutableListOf<Long>()
+          for (i in 0 until list.length()) {
+            val extra = list.getJSONObject(i)
+            val id = extra.getLong("id")
+            val group = GroupStore(store, id)
+            group.putLong(BillingKeys.FEE, extra.optLong("fee", 0L))
+            group.putLong(BillingKeys.MEMBERS, extra.optLong("members", 0L))
+            group.putString(BillingKeys.GROUP, extra.optString("name", ""))
+            ids.add(id)
+          }
+          store.putString(BillingKeys.EXTRA_IDS, ids.joinToString("|"))
+        }
+        if (input.has("openExtra")) store.putLong(BillingKeys.OPEN_EXTRA, input.optLong("openExtra", 0L))
         store.putLong(BillingKeys.LAST_SEEN, BillingEngine.effectiveNow(store, System.currentTimeMillis()))
       }
       "ok"
@@ -133,7 +170,9 @@ class EbadsaveSmsModule : Module() {
         if (BillingEngine.usedTx(store).contains(refId)) {
           JSONObject().put("ok", false).put("reason", "USED").toString()
         } else {
-          val until = BillingEngine.grantPeriod(store, System.currentTimeMillis(), days)
+          // An unlock code pays for the group that is open.
+          val account = GroupStore(store, store.getLong(BillingKeys.OPEN_EXTRA, 0L))
+          val until = BillingEngine.grantPeriod(account, System.currentTimeMillis(), days)
           BillingEngine.markUsed(store, refId)
           JSONObject().put("ok", true).put("paidUntil", until).toString()
         }

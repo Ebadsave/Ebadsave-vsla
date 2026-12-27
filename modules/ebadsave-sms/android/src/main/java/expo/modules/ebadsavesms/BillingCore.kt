@@ -37,6 +37,21 @@ object BillingKeys {
   const val LAST_SEEN = "lastSeen"
   const val USED_TX = "usedTx"
   const val LAST_PAYMENT = "lastPayment"
+  const val EXTRA_IDS = "extraIds"
+  const val OPEN_EXTRA = "openExtra"
+}
+
+/**
+ * The subscription of one extra group (id > 0). Its fee and paid date are kept apart;
+ * used Transaction IDs and the clock stay shared. It never has a free trial. Id 0 = first group.
+ */
+class GroupStore(private val base: KeyValueStore, private val id: Long) : KeyValueStore {
+  private val own = setOf(BillingKeys.FEE, BillingKeys.MEMBERS, BillingKeys.GROUP, BillingKeys.TRIAL_START, BillingKeys.PAID_UNTIL)
+  private fun k(key: String) = if (id > 0L && key in own) "$key:$id" else key
+  override fun getString(key: String): String? = base.getString(k(key))
+  override fun putString(key: String, value: String) = base.putString(k(key), value)
+  override fun getLong(key: String, default: Long): Long = base.getLong(k(key), default)
+  override fun putLong(key: String, value: Long) = base.putLong(k(key), value)
 }
 
 data class ParsedPayment(
@@ -238,6 +253,23 @@ object BillingEngine {
     return newEnd
   }
 
+  fun extraIds(store: KeyValueStore): List<Long> =
+    (store.getString(BillingKeys.EXTRA_IDS) ?: "").split("|").mapNotNull { it.toLongOrNull() }
+
+  /**
+   * Which group a payment belongs to: a group that is due and that the amount covers (the open
+   * group first, then the newest extra group, then the first group). Nothing due: the open group.
+   */
+  fun targetFor(store: KeyValueStore, amount: Long, now: Long): Long {
+    val open = store.getLong(BillingKeys.OPEN_EXTRA, 0L)
+    val order = (listOf(open) + extraIds(store).sortedDescending() + 0L).distinct()
+    return order.firstOrNull {
+      val group = GroupStore(store, it)
+      val fee = group.getLong(BillingKeys.FEE, 0L)
+      fee > 0L && amount >= fee && now >= currentEnd(group)
+    } ?: open
+  }
+
   /**
    * Checks one SMS against the rules and, if everything passes, unlocks.
    * maxAgeDays: 1 for the live receiver (the SMS must be from today), 3 for the
@@ -263,7 +295,8 @@ object BillingEngine {
       return BillingResult(Outcome.TOO_OLD, parsed.amount, parsed.txId)
     }
 
-    val fee = store.getLong(BillingKeys.FEE, 0L)
+    val account = GroupStore(store, targetFor(store, parsed.amount, now))
+    val fee = account.getLong(BillingKeys.FEE, 0L)
     if (fee <= 0L) return BillingResult(Outcome.NO_SNAPSHOT, parsed.amount, parsed.txId)
 
     if (parsed.amount < fee) {
@@ -273,15 +306,26 @@ object BillingEngine {
       return BillingResult(Outcome.DUPLICATE, parsed.amount, parsed.txId, required = fee)
     }
 
-    val newEnd = grantPeriod(store, now)
+    val newEnd = grantPeriod(account, now)
     rememberTx(store, parsed.txId)
-    val members = store.getLong(BillingKeys.MEMBERS, 0L).toInt()
-    val group = store.getString(BillingKeys.GROUP) ?: ""
+    val members = account.getLong(BillingKeys.MEMBERS, 0L).toInt()
+    val group = account.getString(BillingKeys.GROUP) ?: ""
     store.putString(
       BillingKeys.LAST_PAYMENT,
       "{\"amount\":${parsed.amount},\"txId\":\"${parsed.txId}\",\"at\":$now,\"until\":$newEnd}",
     )
     return BillingResult(Outcome.UNLOCKED, parsed.amount, parsed.txId, fee, newEnd, members, group)
+  }
+
+  /** Brings back what a restored backup says was paid. It can only move a paid date later and a trial start earlier. */
+  fun restore(store: KeyValueStore, trialStart: Long, paid: Map<Long, Long>, used: List<String>) {
+    val current = store.getLong(BillingKeys.TRIAL_START, 0L)
+    if (trialStart > 0L && (current <= 0L || trialStart < current)) store.putLong(BillingKeys.TRIAL_START, trialStart)
+    for ((id, until) in paid) {
+      val account = GroupStore(store, id)
+      if (until > account.getLong(BillingKeys.PAID_UNTIL, 0L)) account.putLong(BillingKeys.PAID_UNTIL, until)
+    }
+    for (id in used) rememberTx(store, id)
   }
 
   /** Marks a one-off manual unlock code as used (same reuse protection as a Transaction ID). */
