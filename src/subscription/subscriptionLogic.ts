@@ -2,8 +2,6 @@
 import {
   FEE_PER_MEMBER,
   GRACE_DAYS,
-  NEW_MEMBER_MIN_DAYS,
-  NEW_MEMBER_MIN_MEETINGS,
   OWNER_NUMBER,
   TRIAL_DAYS,
   TRIAL_WARNING_FROM_DAY,
@@ -19,6 +17,10 @@ export type BillingState = {
   members: number;
   group: string;
   lastPayment?: { amount: number; txId: string; at: number; until: number };
+  /** Id of the open group when it is NOT the first group on this phone, else 0. */
+  openExtra?: number;
+  /** Paid-until date of each extra group, keyed by group id. */
+  extras?: Record<string, number>;
 };
 
 export type SubStatus = 'no_group' | 'trial' | 'trial_ending' | 'active' | 'grace' | 'locked';
@@ -82,14 +84,16 @@ export function computeStatus(state: BillingState, nowMs: number): StatusInfo {
   return base;
 }
 
-export type MemberRow = {
-  id: number;
-  name: string;
-  /** null when the registration date could not be read: treated as an old member. */
-  createdAtMs: number | null;
-  /** Meetings the member attended or saved in. */
-  meetings: number;
-};
+/** Status of the group that is open. An extra group has its own paid month and no free period. */
+export function openGroupStatus(state: BillingState, nowMs: number): StatusInfo {
+  const id = state.openExtra || 0;
+  if (!id) return computeStatus(state, nowMs);
+  const paidUntil = state.extras?.[String(id)] ?? 0;
+  if (paidUntil > 0) return computeStatus({ ...state, trialStart: 0, paidUntil }, nowMs);
+  return { ...computeStatus({ ...state, trialStart: 0, paidUntil: 0 }, nowMs), status: 'locked', locked: true };
+}
+
+export type MemberRow = { id: number; name: string };
 
 export type NotCounted = { name: string; reason: string };
 
@@ -100,40 +104,9 @@ export type FeeBreakdown = {
   fee: number;
 };
 
-/**
- * Fee = counted members x 500. Everyone in the register counts, EXCEPT a new member until
- * 25 days after registration AND 4 meetings attended/saved. If nobody passes the meetings
- * test but some members are 25+ days old, those members are charged anyway, so skipping
- * the roll call can never make the fee zero.
- */
-export function classifyMembers(rows: MemberRow[], nowMs: number): FeeBreakdown {
-  const ageOf = (row: MemberRow) =>
-    row.createdAtMs == null ? Number.POSITIVE_INFINITY : (nowMs - row.createdAtMs) / DAY_MS;
-  const oldEnough = (row: MemberRow) => ageOf(row) >= NEW_MEMBER_MIN_DAYS;
-  const qualified = (row: MemberRow) => oldEnough(row) && row.meetings >= NEW_MEMBER_MIN_MEETINGS;
-
-  const full = rows.filter(qualified);
-  const aged = rows.filter(oldEnough);
-  // Nobody passes the meetings test: charge the 25+ day members so the fee is never zero by skipping roll call.
-  const chargeable = full.length > 0 ? full : aged;
-
-  const notCounted: NotCounted[] = rows
-    .filter((row) => !chargeable.includes(row))
-    .map((row) =>
-      oldEnough(row)
-        ? { name: row.name, reason: `${row.meetings} of ${NEW_MEMBER_MIN_MEETINGS} meetings attended` }
-        : {
-            name: row.name,
-            reason: `joined ${Math.max(0, Math.floor(ageOf(row)))} days ago (counted after ${NEW_MEMBER_MIN_DAYS} days and ${NEW_MEMBER_MIN_MEETINGS} meetings)`,
-          },
-    );
-
-  return {
-    totalActive: rows.length,
-    counted: chargeable.length,
-    notCounted,
-    fee: chargeable.length * FEE_PER_MEMBER,
-  };
+/** Fee = every registered (not removed) member x 500, whatever their meeting attendance or join date. */
+export function classifyMembers(rows: MemberRow[]): FeeBreakdown {
+  return { totalActive: rows.length, counted: rows.length, notCounted: [], fee: rows.length * FEE_PER_MEMBER };
 }
 
 export function formatUGX(n: number): string {

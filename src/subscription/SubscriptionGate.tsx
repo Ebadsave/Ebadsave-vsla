@@ -49,7 +49,8 @@ function bannerFor(snap: SubSnapshot | null): { text: string; color: string } | 
   if (!snap || !snap.hasGroup) return null;
   const { status, trialRemaining, paidCycle } = snap.info;
   if (status === 'locked') {
-    return { text: paidCycle ? TEXT_OVERDUE : TEXT_TRIAL_FINISHED, color: '#b91c1c' };
+    const extraNew = !paidCycle && !!snap.state.openExtra;
+    return { text: extraNew ? 'Please subscribe for this group.' : paidCycle ? TEXT_OVERDUE : TEXT_TRIAL_FINISHED, color: '#b91c1c' };
   }
   if (status === 'grace') return { text: TEXT_DAYS_FINISHED, color: '#b45309' };
   if (status === 'trial_ending') return { text: TEXT_TRIAL_ENDING(trialRemaining), color: '#b45309' };
@@ -60,8 +61,11 @@ function headline(snap: SubSnapshot): string {
   const { status, paidCycle, trialRemaining, trialDay, daysLeft, endMs, graceEndMs } = snap.info;
   switch (status) {
     case 'locked':
+      if (!paidCycle && snap.state.openExtra) {
+        return 'This is an extra group on this phone, so it has no free period. You can add members. Pay to record meetings and money.';
+      }
       return paidCycle
-        ? `${TEXT_OVERDUE} You can still SEE everything, but you cannot save, lend, add members or edit.`
+        ? `${TEXT_OVERDUE} You can still SEE everything and add members, but you cannot save, lend or edit.`
         : TEXT_TRIAL_FINISHED;
     case 'grace':
       return `${TEXT_DAYS_FINISHED} The app still works fully until ${formatDate(graceEndMs)}, then it becomes read-only.`;
@@ -102,8 +106,9 @@ export default function SubscriptionGate({ children }: { children: React.ReactNo
         return;
       }
       if (status === 'locked') {
-        if (autoOpened.current !== 'locked') {
-          autoOpened.current = 'locked';
+        const key = `locked:${snap.state.openExtra || 0}`;
+        if (autoOpened.current !== key) {
+          autoOpened.current = key;
           setOpen(true);
         }
       } else if (status === 'grace' || status === 'trial_ending') {
@@ -120,7 +125,7 @@ export default function SubscriptionGate({ children }: { children: React.ReactNo
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, lastPaymentAt]);
+  }, [status, lastPaymentAt, snap?.state.openExtra]);
 
   // Auto-unlock only works if SMS permission is already granted BEFORE the payment SMS arrives.
   useEffect(() => {
@@ -305,7 +310,7 @@ function Panel({ visible, snap, onClose }: { visible: boolean; snap: SubSnapshot
           ) : null}
 
           <Pressable style={styles.closeButton} onPress={onClose}>
-            <Text style={styles.closeText}>{locked ? 'View records (read-only)' : 'Close'}</Text>
+            <Text style={styles.closeText}>{locked ? 'View records / Add members' : 'Close'}</Text>
           </Pressable>
         </ScrollView>
       </SafeAreaView>

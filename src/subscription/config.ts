@@ -7,10 +7,6 @@ export const PERIOD_DAYS = 30; // one payment opens the app for 30 days
 export const GRACE_DAYS = 8; // after the paid month ends the app still works fully for 8 days
 export const TRIAL_WARNING_FROM_DAY = 23; // daily warning from day 23 (7 days remaining)
 
-// A new member is charged only after BOTH: 25 days in the app AND 4 meetings attended/saved.
-export const NEW_MEMBER_MIN_DAYS = 25;
-export const NEW_MEMBER_MIN_MEETINGS = 4;
-
 // The manual SMS scan accepts a payment SMS received in the last 3 days, so a phone that was
 // OFF or an app that was killed when the SMS came can still verify. The automatic background
 // path only accepts an SMS that arrives today.

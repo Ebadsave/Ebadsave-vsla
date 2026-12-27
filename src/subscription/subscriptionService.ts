@@ -23,10 +23,11 @@ import {
   PERIOD_DAYS,
   UNLOCK_SECRET,
 } from './config';
+import { readBillingRecord, saveBillingRecord, type BillingRecord } from './billingRecord';
 import { invalidateLockCache } from './lockState';
 import {
   classifyMembers,
-  computeStatus,
+  openGroupStatus,
   dayKey,
   DAY_MS,
   TEXT_COMMITTEE_SMS,
@@ -53,6 +54,15 @@ const ACK_PAYMENT_KEY = '@ebadsave/sub-ack-payment-at';
 const LOCK_SMS_KEY_PREFIX = '@ebadsave/sub-lock-sms:';
 const REQUEST_CODE_KEY = '@ebadsave/sub-request-code';
 const EMPTY_STATE: BillingState = { trialStart: 0, paidUntil: 0, lastSeen: 0, fee: 0, members: 0, group: '' };
+let openGroupId = 0;
+
+/** Called by the Home screen whenever a group is opened; each extra group has its own subscription. */
+export function setOpenGroup(groupId: number): Promise<unknown> {
+  openGroupId = groupId;
+  // Switch the lock before the screen loads anything, then recount.
+  return (refreshing ?? Promise.resolve()).then(() => refreshSubscription());
+}
+
 const EMPTY_FEE: FeeBreakdown = { totalActive: 0, counted: 0, notCounted: [], fee: 0 };
 
 let current: SubSnapshot | null = null;
@@ -133,45 +143,29 @@ export function openPhoneSettings(): void {
 
 // ---- Fee from the member register -----------------------------------------------------------
 
-async function loadMemberRows(): Promise<{ rows: MemberRow[]; groupName: string; earliestGroupMs: number; hasGroup: boolean }> {
-  const db = await getAppDatabase();
-  const groups = await db.getAllAsync<{ id: number; group_name: string; created_at: string }>(
-    `SELECT id, group_name, created_at FROM groups WHERE LOWER(COALESCE(status, 'active')) = 'active' ORDER BY id`,
-  );
-  if (groups.length === 0) return { rows: [], groupName: '', earliestGroupMs: 0, hasGroup: false };
+type GroupRow = { id: number; group_name: string; created_at: string; status: string | null };
+type GroupBill = { id: number; name: string; createdMs: number; rows: MemberRow[] };
 
-  const members = await db.getAllAsync<{ id: number; full_name: string; created_at: string }>(
-    `SELECT m.id, m.full_name, m.created_at
-       FROM members m JOIN groups g ON g.id = m.group_id
-      WHERE LOWER(COALESCE(g.status, 'active')) = 'active'
-        AND LOWER(COALESCE(m.status, 'active')) = 'active'`,
+/**
+ * One bill per group. The first group ever registered on this phone (even if later deleted)
+ * is the "first" group; every later one is an extra group. Deleted groups are not billed;
+ * dormant ones still are.
+ */
+async function loadGroupBills(): Promise<{ firstId: number; bills: GroupBill[] }> {
+  const db = await getAppDatabase();
+  const groups = await db.getAllAsync<GroupRow>(`SELECT id, group_name, created_at, status FROM groups ORDER BY id`);
+  const members = await db.getAllAsync<{ id: number; group_id: number; full_name: string }>(
+    `SELECT id, group_id, full_name FROM members WHERE LOWER(COALESCE(status, 'active')) = 'active'`,
   );
-  const meetingRows = await db.getAllAsync<{ member_id: number; n: number }>(
-    `SELECT member_id, COUNT(DISTINCT meeting_id) AS n FROM (
-        SELECT member_id, meeting_id FROM meeting_attendance WHERE attendance_status IN ('present', 'late')
-        UNION
-        SELECT member_id, meeting_id FROM financial_transactions
-         WHERE account_type = 'savings' AND transaction_type = 'savings_contribution'
-           AND reversed = 0 AND member_id IS NOT NULL AND meeting_id IS NOT NULL
-     ) GROUP BY member_id`,
-  );
-  const meetings = new Map(meetingRows.map((r) => [Number(r.member_id), Number(r.n)] as [number, number]));
-  const rows: MemberRow[] = members.map((m) => {
-    const t = Date.parse(m.created_at);
-    return {
-      id: Number(m.id),
-      name: m.full_name,
-      createdAtMs: Number.isFinite(t) ? t : null,
-      meetings: meetings.get(Number(m.id)) ?? 0,
-    };
-  });
-  const times = groups.map((g) => Date.parse(g.created_at)).filter((t) => Number.isFinite(t));
-  return {
-    rows,
-    groupName: groups.map((g) => g.group_name).join(', '),
-    earliestGroupMs: times.length ? Math.min(...times) : 0,
-    hasGroup: true,
-  };
+  const bills = groups
+    .filter((g) => (g.status ?? 'active').toLowerCase() !== 'deleted')
+    .map((g) => ({
+      id: Number(g.id),
+      name: g.group_name,
+      createdMs: Date.parse(g.created_at),
+      rows: members.filter((m) => m.group_id === g.id).map((m) => ({ id: Number(m.id), name: m.full_name })),
+    }));
+  return { firstId: groups.length ? Number(groups[0].id) : 0, bills };
 }
 
 // ---- Refresh: count members, hand the fee to the native receiver, work out the status -------
@@ -180,44 +174,87 @@ async function doRefresh(): Promise<SubSnapshot> {
   const now = Date.now();
   touchBillingClock();
 
-  let rows: MemberRow[] = [];
-  let groupName = '';
-  let earliestGroupMs = 0;
-  let hasGroup = false;
+  let firstId = 0;
+  let bills: GroupBill[] = [];
   try {
-    ({ rows, groupName, earliestGroupMs, hasGroup } = await loadMemberRows());
+    ({ firstId, bills } = await loadGroupBills());
   } catch (error) {
     console.warn('Subscription: could not read the member register:', error);
   }
 
-  const fee = hasGroup ? classifyMembers(rows, now) : EMPTY_FEE;
+  const hasGroup = bills.length > 0;
+  const first = bills.find((b) => b.id === firstId);
+  // Just after a restart no screen has opened a group yet: use the one the phone remembers.
+  const openId = openGroupId || readBillingState()?.openExtra || 0;
+  const open = bills.find((b) => b.id === openId);
+  const openExtra = open && open.id !== firstId ? open.id : 0;
+  const firstFee = classifyMembers(first?.rows ?? []);
+  const fee = openExtra ? classifyMembers(open!.rows) : firstFee;
+  const groupName = (openExtra ? open! : first ?? bills[0])?.name ?? '';
 
   if (hasGroup && isBillingNativeAvailable()) {
-    // The 30 free days start when the group exists: the later of "first run of this version"
-    // and "group registered". Set once on the phone and never moved.
+    // The 30 free days (first group only) start when that group exists: the later of "first run
+    // of this version" and "group registered". Set once on the phone and never moved.
     let installedAt = Number(await AsyncStorage.getItem(INSTALLED_AT_KEY));
     if (!Number.isFinite(installedAt) || installedAt <= 0) {
       installedAt = now;
       await AsyncStorage.setItem(INSTALLED_AT_KEY, String(now)).catch(() => undefined);
     }
+    const createdMs = first && Number.isFinite(first.createdMs) ? first.createdMs : 0;
+    // What a restored backup says was already paid (survives a reinstall).
+    let record: BillingRecord | null = null;
+    try {
+      record = await readBillingRecord(await getAppDatabase());
+    } catch (error) {
+      console.warn('Subscription: could not read the billing record:', error);
+    }
     writeBillingSnapshot({
-      fee: fee.fee,
-      members: fee.counted,
-      group: groupName,
-      trialStart: Math.min(now, Math.max(installedAt, earliestGroupMs)),
+      ...(record
+        ? {
+            restore: {
+              trialStart: record.trialStart,
+              paidUntil: record.paid[String(firstId)] ?? 0,
+              extras: bills
+                .filter((b) => b.id !== firstId)
+                .map((b) => ({ id: b.id, paidUntil: record!.paid[String(b.id)] ?? 0 })),
+              usedTx: record.usedTx,
+            },
+          }
+        : {}),
+      fee: firstFee.fee,
+      members: firstFee.counted,
+      group: first?.name ?? '',
+      trialStart: first ? Math.min(now, Math.max(installedAt, createdMs)) : 0,
+      // openGroupId 0 = not known yet (app just started): keep what the phone already has.
+      ...(openGroupId ? { openExtra } : {}),
+      extras: bills
+        .filter((b) => b.id !== firstId)
+        .map((b) => ({ id: b.id, name: b.name, members: b.rows.length, fee: classifyMembers(b.rows).fee })),
     });
   }
 
   let nativeState = readBillingState();
   let state: BillingState = nativeState ? { ...EMPTY_STATE, ...nativeState } : EMPTY_STATE;
-  let info = computeStatus(state, now);
+  let info = openGroupStatus(state, now);
 
-  // Nobody is chargeable yet (all members are new): nothing to pay, so never lock the app.
-  if (hasGroup && fee.fee === 0 && info.locked && isBillingNativeAvailable()) {
+  // The first group has no members: nothing to pay, so never lock it. Extra groups get no free time.
+  if (hasGroup && !state.openExtra && firstFee.fee === 0 && info.locked && isBillingNativeAvailable()) {
     grantDays(PERIOD_DAYS, `FREE-${dayKey(now)}`);
     nativeState = readBillingState();
     state = nativeState ? { ...EMPTY_STATE, ...nativeState } : state;
-    info = computeStatus(state, now);
+    info = openGroupStatus(state, now);
+  }
+
+  if (hasGroup && nativeState) {
+    try {
+      await saveBillingRecord(await getAppDatabase(), {
+        trialStart: state.trialStart,
+        paid: { ...state.extras, [String(firstId)]: state.paidUntil },
+        usedTx: nativeState.usedTx ?? [],
+      });
+    } catch (error) {
+      console.warn('Subscription: could not save the billing record:', error);
+    }
   }
 
   const snapshot: SubSnapshot = {
@@ -232,7 +269,7 @@ async function doRefresh(): Promise<SubSnapshot> {
   };
   emit(snapshot);
 
-  if (info.locked) void sendLockSmsOnce(info.endMs);
+  if (info.locked && !state.openExtra && firstId) void sendLockSmsOnce(info.endMs, firstId);
   return snapshot;
 }
 
@@ -247,7 +284,7 @@ export function refreshSubscription(): Promise<SubSnapshot> {
 
 // ---- Locked: tell the Treasurer + committee once ---------------------------------------------
 
-async function sendLockSmsOnce(periodEnd: number): Promise<void> {
+async function sendLockSmsOnce(periodEnd: number, groupId: number): Promise<void> {
   try {
     const key = `${LOCK_SMS_KEY_PREFIX}${periodEnd}`;
     if (await AsyncStorage.getItem(key)) return;
@@ -261,6 +298,7 @@ async function sendLockSmsOnce(periodEnd: number): Promise<void> {
         WHERE LOWER(COALESCE(g.status, 'active')) = 'active'
           AND LOWER(COALESCE(m.status, 'active')) = 'active'
           AND m.phone IS NOT NULL AND TRIM(m.phone) <> ''
+          AND g.id = ?
           AND (
             LOWER(COALESCE(m.role, '')) LIKE '%treasurer%' OR LOWER(COALESCE(m.assigned_roles, '')) LIKE '%treasurer%'
             OR LOWER(COALESCE(m.role, '')) LIKE '%secretary%' OR LOWER(COALESCE(m.assigned_roles, '')) LIKE '%secretary%'
@@ -268,6 +306,7 @@ async function sendLockSmsOnce(periodEnd: number): Promise<void> {
             OR LOWER(COALESCE(m.role, '')) LIKE '%committee%' OR LOWER(COALESCE(m.assigned_roles, '')) LIKE '%committee%'
             OR m.id IN (SELECT member_id FROM loan_committee_members WHERE status = 'active')
           )`,
+      groupId,
     );
     const owner = normalizePhone(OWNER_NUMBER, 'Uganda');
     const numbers = new Set<string>();
