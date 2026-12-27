@@ -1,3 +1,4 @@
+import { genderCode } from '../utils/demographics';
 import { normalizePhone, isValidPhone, phoneExample, phoneLocalExample, supportedPhoneCountriesText } from '../utils/phone';
 import React, { useCallback, useState } from 'react';
 import {
@@ -409,12 +410,21 @@ export default function AddMembersScreen({ navigation, route }: Props) {
               placeholder="Enter member name"
             />
 
-            <Field
-              label="Gender"
-              value={gender}
-              onChangeText={setGender}
-              placeholder="Male or Female"
-            />
+            <Text style={{ fontWeight: '700', marginBottom: 6 }}>Gender</Text>
+            <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
+              {(['Male', 'Female'] as const).map((item) => {
+                const selected = genderCode(gender) === item[0];
+                return (
+                  <TouchableOpacity
+                    key={item}
+                    onPress={() => setGender(item)}
+                    style={{ flex: 1, padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#176633', backgroundColor: selected ? '#176633' : '#fff', alignItems: 'center' }}
+                  >
+                    <Text style={{ color: selected ? '#fff' : '#176633', fontWeight: '700' }}>{item}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
 
             <Field
               label="Age"
