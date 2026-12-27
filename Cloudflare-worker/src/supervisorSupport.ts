@@ -190,6 +190,12 @@ async function ensureTables(env: SupervisorEnv): Promise<void> {
   } catch {
     // Column already exists.
   }
+  // Same as migration 0013.
+  try {
+    await env.DB.prepare(`ALTER TABLE group_member_roster ADD COLUMN youth TEXT`).run();
+  } catch {
+    // Column already exists.
+  }
   tablesReady = true;
 }
 
@@ -996,11 +1002,12 @@ async function adminRoster(request: Request, env: SupervisorEnv, claims: AdminCl
     const due = typeof m.loanDueDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(m.loanDueDate) ? m.loanDueDate.slice(0, 10) : null;
     rows.set(memberNumber, env.DB.prepare(
       `INSERT INTO group_member_roster
-       (group_id, member_number, member_name, total_savings_ugx, loan_balance_ugx, loan_due_date, batch_id, gender)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (group_id, member_number, member_name, total_savings_ugx, loan_balance_ugx, loan_due_date, batch_id, gender, youth)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(claims.groupId, memberNumber, memberName,
       intOrNull(m.totalSavingsUgx) ?? 0, intOrNull(m.loanBalanceUgx) ?? 0, due, batchId,
-      m.gender === 'F' || m.gender === 'M' ? m.gender : null));
+      m.gender === 'F' || m.gender === 'M' ? m.gender : null,
+      m.youth === 'Y' || m.youth === 'N' ? m.youth : null));
   }
 
   // One batch is one transaction: the old list stays if any insert fails.
