@@ -8963,8 +8963,8 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
     `SELECT group_number, group_name, currency FROM groups WHERE id = ? LIMIT 1`, groupId,
   );
   if (!group) throw new Error('Group was not found.');
-  const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string }>(
-    `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
+  const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string; gender: string }>(
+    `SELECT id, member_number, full_name, status, gender FROM members WHERE group_id = ? ORDER BY id`, groupId,
   );
   const financial = await getFinancialSummary(groupId);
   // Profit per share travels to each member's passbook as one summary row
@@ -8989,6 +8989,8 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
     memberSnapshots.push({
       memberNumber: member.member_number,
       memberName: member.full_name,
+      // Only the Support member list uses this (women % in the anonymous report).
+      gender: member.gender === 'Female' ? 'F' : member.gender === 'Male' ? 'M' : null,
       totalSavingsUgx: Math.max(0, Math.round(savings)),
       loanBalanceUgx: Math.max(0, Math.round(loan.balance || 0)),
       loanDueDate: dueDate,
