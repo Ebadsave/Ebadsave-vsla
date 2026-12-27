@@ -27,6 +27,9 @@ export type NativeBillingState = {
   members: number;
   group: string;
   usedCount: number;
+  usedTx: string[];
+  openExtra: number;
+  extras: Record<string, number>;
   lastPayment?: { amount: number; txId: string; at: number; until: number };
 };
 
@@ -68,6 +71,9 @@ export function writeBillingSnapshot(snapshot: {
   members: number;
   group: string;
   trialStart?: number;
+  openExtra?: number;
+  extras?: { id: number; name: string; members: number; fee: number }[];
+  restore?: { trialStart: number; paidUntil: number; extras: { id: number; paidUntil: number }[]; usedTx: string[] };
 }): void {
   try {
     native?.setBillingSnapshot(JSON.stringify(snapshot));
