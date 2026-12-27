@@ -33,6 +33,8 @@ type HomeScreenProps = {
 
 // Keep one explicit selection so the group name on screen and all data queries
 // always use the same group, including after navigating away and returning.
+import { setOpenGroup } from '../subscription/subscriptionService';
+
 export const ACTIVE_GROUP_STORAGE_KEY = '@ebadsave/activeGroupId';
 
 type Dashboard = {
@@ -157,6 +159,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
         return;
       }
 
+      await setOpenGroup(group.id);
       setActiveGroup(group);
       setDashboard(emptyDashboard);
       setExecutiveMemberId(null);
