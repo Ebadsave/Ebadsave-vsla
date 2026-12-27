@@ -75,6 +75,7 @@ type RosterResponse = {
 const toRoster = (members: Array<Record<string, unknown>>) => members.map((m) => ({
   memberNumber: String(m.memberNumber),
   memberName: String(m.memberName),
+  gender: m.gender ?? null,
   totalSavingsUgx: Math.max(0, Math.round(Number(m.totalSavingsUgx) || 0)),
   loanBalanceUgx: Math.max(0, Math.round(Number(m.loanBalanceUgx) || 0)),
   loanDueDate: typeof m.loanDueDate === 'string' ? m.loanDueDate.slice(0, 10) : null,
