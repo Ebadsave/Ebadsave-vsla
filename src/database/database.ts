@@ -6,7 +6,8 @@ import { CLOUDFLARE_ENDPOINTS } from '../config/cloudflare';
 import * as SQLite from 'expo-sqlite';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
-import { guardDatabase } from '../subscription/readOnlyGuard';
+import { guardDatabase, unguarded } from '../subscription/readOnlyGuard';
+import { exportBillingRows, importBillingRows } from '../subscription/billingRecord';
 function generateLocalId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
@@ -202,12 +203,16 @@ export async function getOccupiedExecutivePosts(
   return occupied;
 }
 
+// Members added since the app started: their post and PIN can be saved even while read-only.
+const justAddedMembers = new Set<number>();
+
 export async function updateMemberRoles(
   memberId: number,
   isSuperUser: boolean,
   assignedRoles: string[],
 ): Promise<void> {
-  const db = await getDatabase();
+  let db = await getDatabase();
+  if (justAddedMembers.has(memberId)) db = unguarded(db);
 
   const cleanRoles = Array.from(
     new Set(
@@ -882,6 +887,7 @@ async function ensureFinancialAccountsForGroup(
   db: SQLite.SQLiteDatabase,
   groupId: number,
 ): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   const timestamp = now();
 
   for (const accountType of FINANCIAL_ACCOUNT_TYPES) {
@@ -926,6 +932,7 @@ async function createDefaultVSLASetupRules(
   db: SQLite.SQLiteDatabase,
   groupId: number,
 ): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   const timestamp = now();
 
   await db.runAsync(
@@ -993,6 +1000,7 @@ async function createDefaultVSLASetupRules(
 async function refreshGroupDormancy(
   db: SQLite.SQLiteDatabase,
 ): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   const cutoff = new Date();
 
   cutoff.setDate(
@@ -1015,6 +1023,7 @@ async function refreshGroupDormancy(
 async function applyDueNextOfKinChanges(
   db: SQLite.SQLiteDatabase,
 ): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   const pending =
     await db.getAllAsync<{
       id: number;
@@ -1106,6 +1115,7 @@ async function applyDueNextOfKinChanges(
 async function applyDueNextOfKinBenefits(
   db: SQLite.SQLiteDatabase,
 ): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   const pending =
     await db.getAllAsync<{
       id: number;
@@ -5158,6 +5168,7 @@ export async function createDatabaseBackup(): Promise<string> {
   for (const table of BACKUP_TABLES) {
     tables[table] = await db.getAllAsync(`SELECT * FROM ${table}`);
   }
+  tables.app_billing_record = await exportBillingRows(db);
   return JSON.stringify({ version: 1, created_at: now(), tables } satisfies EbadsaveBackup);
 }
 
@@ -5304,6 +5315,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
     tables[table] = [];
   }
 
+  tables.app_billing_record = await exportBillingRows(db);
   const payload = {
     version: 1 as const,
     created_at: now(),
@@ -5472,6 +5484,7 @@ export async function restoreGroupDatabaseBackup(
         );
       }
     }
+    await importBillingRows(db, parsed.tables.app_billing_record);
     await db.execAsync('COMMIT;');
   } catch (error) {
     await db.execAsync('ROLLBACK;');
@@ -5514,6 +5527,7 @@ export async function restoreDatabaseBackup(backup: string): Promise<void> {
         );
       }
     }
+    await importBillingRows(db, parsed.tables.app_billing_record);
     await db.execAsync('COMMIT;');
     await ensureFinancialAccountsForAllGroups(db);
     for (const group of await db.getAllAsync<{ id: number }>('SELECT id FROM groups')) {
@@ -5870,7 +5884,7 @@ export async function undoDeleteGroup(
 export async function recordGroupActivity(
   groupId: number,
 ): Promise<void> {
-  const db = await getDatabase();
+  const db = unguarded(await getDatabase()); // only a timestamp
 
   await db.runAsync(
     `UPDATE groups
@@ -7607,6 +7621,7 @@ export async function registerMember(
   );
 
   await recordGroupActivity(groupId);
+  justAddedMembers.add(Number(memberId));
 
   return memberId;
 }
@@ -10461,7 +10476,7 @@ export async function getLoanPolicySettings(groupId: number): Promise<LoanPolicy
   const existing = await db.getFirstAsync<LoanPolicySettings>('SELECT * FROM loan_policy_settings WHERE group_id = ? LIMIT 1', groupId);
   if (existing) return existing;
   const timestamp = now();
-  await db.runAsync('INSERT OR IGNORE INTO loan_policy_settings (group_id, updated_at) VALUES (?, ?)', groupId, timestamp);
+  await unguarded(db).runAsync('INSERT OR IGNORE INTO loan_policy_settings (group_id, updated_at) VALUES (?, ?)', groupId, timestamp);
   return (await db.getFirstAsync<LoanPolicySettings>('SELECT * FROM loan_policy_settings WHERE group_id = ? LIMIT 1', groupId))!;
 }
 
@@ -11055,6 +11070,7 @@ export async function isLoanDisbursementFrozen(groupId: number, memberId?: numbe
  * for amounts not represented by a schedule.
  */
 async function migrateHistoricalLoanRepaymentSplits(db: SQLite.SQLiteDatabase): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   const groups = await db.getAllAsync<{ id: number }>(
     `SELECT id FROM groups WHERE loan_repayment_split_migrated_at IS NULL ORDER BY id`,
   );
@@ -13000,6 +13016,7 @@ async function recalculateFinancialAccountsForGroup(
   db: SQLite.SQLiteDatabase,
   groupId: number,
 ): Promise<void> {
+  db = unguarded(db); // housekeeping: also runs while read-only
   await ensureFinancialAccountsForGroup(db, groupId);
 
   // Older app versions left reversal rows active (reversed = 0). The original
@@ -15426,7 +15443,8 @@ export async function setMemberPasscode(
     );
   }
 
-  const db = await getDatabase();
+  let db = await getDatabase();
+  if (justAddedMembers.has(memberId)) db = unguarded(db);
   const member = await db.getFirstAsync<{
     id: number;
     phone: string | null;
