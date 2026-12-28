@@ -14780,6 +14780,17 @@ export async function getMeetingCashReconciliation(
   };
 }
 
+/** Closed meetings saved after `since` (ISO time): those not yet in the remote passbooks. */
+export async function countClosedMeetingsSince(groupId: number, since: string): Promise<number> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM group_meetings
+     WHERE group_id = ? AND status = 'closed' AND COALESCE(closed_at, '') > ?`,
+    groupId, since,
+  );
+  return Number(row?.count ?? 0);
+}
+
 export async function closeMeeting(
   meetingId: number,
   executiveMemberId: number,
