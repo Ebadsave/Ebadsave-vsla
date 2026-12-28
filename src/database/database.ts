@@ -4427,7 +4427,9 @@ export async function getMemberShareOutBasis(
 
 /* ============================================================
    PROFIT PER SHARE
-   Total Profit = Loan Interest + Fines - Expenses
+   Total Profit = Loan Interest + Fines + Social Fund + Other Income - Expenses
+   Loan losses and interest/fines recovered from members' money apply only
+   from share-out day; running loans are not losses.
    Profit Per Share = Total Profit / Total Shares
    Member Profit = Member Shares x Profit Per Share
    Allocations are visible before share-out day but remain locked.
@@ -4590,7 +4592,20 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
        AND ft.transaction_type = 'income' AND ft.reversed = 0 AND ft.id > ${afterTx}`,
     groupId,
   );
-  const otherIncome = (manual.other_income || 0) + (Number(directIncomeRow?.total) || 0);
+  // Confirmed old-book "Other money received" is posted to the external fund.
+  const oldBookIncomeRow = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.reversed = 0 AND ft.id > ${afterTx}
+       AND ft.id IN (
+         SELECT a.posted_transaction_id FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id
+         WHERE d.category = 'group_income' AND a.posted_transaction_id IS NOT NULL
+       )`,
+    groupId,
+  );
+  const otherIncome = (manual.other_income || 0) + (Number(directIncomeRow?.total) || 0)
+    + (Number(oldBookIncomeRow?.total) || 0);
 
   // 4) Expenses, exactly as Total Fund counts them (expenditure_fund is a
   // negative balance, manual expenditure entries are positive).
@@ -4650,16 +4665,15 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
   const totalShares = shares.reduce((a, b) => a + b, 0);
 
   // The group's distributable profit follows the approved VSLA formula:
-  // collected loan interest + fines actually paid + social fund - recorded expenses.
-  // Other income is retained in the summary for transparency but is not
-  // included in member profit allocation.
+  // collected loan interest + fines actually paid + social fund + other income
+  // - recorded expenses.
   // What is left in the social fund is shared out as profit.
   const socialRow = await db.getFirstAsync<{ balance: number }>(
     `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'social_fund' LIMIT 1`,
     groupId,
   );
   const socialFund = Math.max(0, Number(socialRow?.balance) || 0);
-  const cashProfit = loanInterest + Number(finesRow?.total || 0) + socialFund - expenses;
+  const cashProfit = loanInterest + Number(finesRow?.total || 0) + socialFund + otherIncome - expenses;
   const methodology = rules?.share_out_methodology === 'equal' || rules?.share_out_methodology === 'hybrid'
     ? rules.share_out_methodology : 'by_shares';
   let interest: number[] = [];
@@ -4686,14 +4700,20 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     return byShares.map((v, i) => v + byInterest[i]);
   };
 
-  // Savings + profit cancels each member's loan (interest first), then fines.
+  const today = new Date();
+  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const shareOutDate = rules?.share_out_date ? String(rules.share_out_date) : null;
+  const isShareOutDay = !!shareOutDate && todayIso >= shareOutDate;
+
+  // From share-out day only:
+  // savings + profit cancels each member's loan (interest first), then fines.
   // What is recovered as interest or fines is income; principal that cannot be
   // recovered is a loss. Both change the profit, so repeat until it settles.
   let totalProfit = cashProfit;
   let profits = allocate(Math.max(0, totalProfit));
   let recovered = 0;
   let loanLoss = 0;
-  for (let round = 0; round < 100; round += 1) {
+  for (let round = 0; isShareOutDay && round < 100; round += 1) {
     recovered = 0;
     loanLoss = 0;
     active.forEach((m, i) => {
@@ -4713,10 +4733,6 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
   const payableProfit = totalProfit > 0 ? totalProfit : 0;
   const profitPerShare = totalShares > 0 ? payableProfit / totalShares : 0;
 
-  const today = new Date();
-  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-  const shareOutDate = rules?.share_out_date ? String(rules.share_out_date) : null;
-
   const summary: ProfitPerShareSummary = {
     groupId,
     methodology,
@@ -4729,7 +4745,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     currency: group.currency || 'UGX',
     shareValue: Number(rules?.share_value ?? 0),
     shareOutDate,
-    isShareOutDay: !!shareOutDate && todayIso >= shareOutDate,
+    isShareOutDay,
     loanInterest: Math.round(loanInterest),
     fines: Math.round(Number(finesRow?.total || 0)),
     socialFund: Math.round(socialFund),
@@ -4770,7 +4786,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     const d = debts.get(m.memberId)!;
     m.loanDue = d.loan;
     m.finesDue = d.fines;
-    m.writtenOff = Math.max(0, d.loan + d.fines - m.savingsPlusProfit);
+    m.writtenOff = isShareOutDay ? Math.max(0, d.loan + d.fines - m.savingsPlusProfit) : 0;
   }
 
   const locked = await db.getAllAsync<{
@@ -9025,6 +9041,8 @@ export async function buildRemotePassbookSyncPayload(groupId: number): Promise<{
               pps: Math.round(profitSummary.profitPerShare * 100) / 100,
               p: row.profit, sv: row.savings,
               pay: profitSummary.isShareOutDay ? 1 : 0, d: profitSummary.shareOutDate,
+              ln: Math.round(row.paidAt ? row.loanDeducted : row.loanDue),
+              fn: Math.round(row.paidAt ? row.finesDeducted : row.finesDue),
             }),
             transactionDate: new Date().toISOString(),
           }];
