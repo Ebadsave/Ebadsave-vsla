@@ -898,6 +898,15 @@ async function syncPassbook(
   const withPasscodeMemberNumbers: string[] = [];
 
   let synced = 0;
+  // Members are written together in a few D1 batches (one round trip each).
+  // A member's statements are never split, so each member stays all-or-nothing.
+  let pending: D1PreparedStatement[] = [];
+  const flush = async () => {
+    if (!pending.length) return;
+    const statements = pending;
+    pending = [];
+    await db.batch(statements);
+  };
 
   for (const item of body.members) {
     if (
@@ -948,6 +957,7 @@ async function syncPassbook(
           && typeof tx.description !== 'string'
         )
       ) {
+        await flush();
         return json(
           { error: 'invalid_transaction_record', memberNumber },
           400,
@@ -955,7 +965,7 @@ async function syncPassbook(
       }
     }
 
-    await db.prepare(
+    const accountUpsert = db.prepare(
       `INSERT INTO passbook_accounts
        (group_id, member_number, member_name, total_savings_ugx,
         loan_balance_ugx, loan_due_date, updated_at)
@@ -975,14 +985,14 @@ async function syncPassbook(
         item.totalSavingsUgx,
         item.loanBalanceUgx,
         item.loanDueDate ?? null,
-      )
-      .run();
+      );
 
     // Replace this member's transactions in D1 batches. A batch is one round
     // trip to the database (instead of one per transaction), which is what
     // keeps large passbooks from timing out. The delete goes in the first
     // batch, so re-sending a member after a failure is always safe.
     const statements = [
+      accountUpsert,
       db.prepare(
         `DELETE FROM passbook_transactions
          WHERE group_id = ?
@@ -1012,9 +1022,8 @@ async function syncPassbook(
       );
     }
 
-    for (let i = 0; i < statements.length; i += 50) {
-      await db.batch(statements.slice(i, i + 50));
-    }
+    if (pending.length + statements.length > 400) await flush();
+    pending.push(...statements);
 
     // Passcode: sent by the app only for members who have set a PIN.
     const key = compact(memberNumber);
@@ -1063,6 +1072,7 @@ async function syncPassbook(
 
     synced++;
   }
+  await flush();
 
   if (isRecord(body.groupSummary)) {
     const summary = body.groupSummary;
