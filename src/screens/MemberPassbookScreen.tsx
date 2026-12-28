@@ -79,6 +79,7 @@ function isProfitSummary(item: RemotePassbookTransaction) {
 type ProfitSummary = {
   shares: number; totalShares: number; profitPerShare: number;
   profit: number; savings: number; payable: boolean; shareOutDate: string | null;
+  loanDue: number; finesDue: number;
 };
 function parseProfitSummary(item: RemotePassbookTransaction | undefined): ProfitSummary | null {
   if (!item) return null;
@@ -89,6 +90,7 @@ function parseProfitSummary(item: RemotePassbookTransaction | undefined): Profit
       shares: num(raw.sh), totalShares: num(raw.ts), profitPerShare: num(raw.pps),
       profit: num(raw.p), savings: num(raw.sv), payable: raw.pay === 1,
       shareOutDate: typeof raw.d === 'string' ? raw.d : null,
+      loanDue: num(raw.ln), finesDue: num(raw.fn),
     };
   } catch {
     return null;
@@ -290,7 +292,13 @@ export default function MemberPassbookScreen({ navigation }: Props) {
                 label={sections.profitSummary.payable ? 'Allocated profit (eligible for share-out)' : 'Allocated profit (locked)'}
                 value={money(sections.profitSummary.profit)}
               />
-              <Row label="My share-out entitlement" value={money(sections.profitSummary.savings + sections.profitSummary.profit)} />
+              <Row label="My savings + profit" value={money(sections.profitSummary.savings + sections.profitSummary.profit)} />
+              <Row label="Less unpaid loan" value={money(sections.profitSummary.loanDue)} />
+              <Row label="Less unpaid fines" value={money(sections.profitSummary.finesDue)} />
+              <Row
+                label="I should take"
+                value={money(Math.max(0, sections.profitSummary.savings + sections.profitSummary.profit - sections.profitSummary.loanDue - sections.profitSummary.finesDue))}
+              />
               <Text style={styles.updated}>
                 {sections.profitSummary.payable
                   ? 'Share-out date reached. This is an allocation, not proof of payment. Actual payout must be recorded separately.'

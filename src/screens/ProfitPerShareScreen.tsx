@@ -90,8 +90,14 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           <Line label="Loan interest collected" value={money(c, summary.loanInterest)} />
           <Line label="+ Fines paid" value={money(c, summary.fines)} />
           <Line label="+ Social fund" value={money(c, summary.socialFund)} />
-          <Line label="Other income (excluded from profit)" value={money(c, summary.otherIncome)} />
+          <Line label="+ Other income" value={money(c, summary.otherIncome)} />
           <Line label="− Expenses" value={money(c, summary.expenses)} />
+          {!summary.allocationLocked && summary.recoveredAtShareOut > 0 ? (
+            <Line label="+ Interest and fines recovered at share-out" value={money(c, summary.recoveredAtShareOut)} />
+          ) : null}
+          {!summary.allocationLocked && summary.loanLoss > 0 ? (
+            <Line label="− Unpaid loans written off" value={money(c, summary.loanLoss)} />
+          ) : null}
           <Line label="Total profit" value={money(c, summary.totalProfit)} strong danger={loss} />
           <Line label="Total shares" value={summary.totalShares.toLocaleString()} strong />
           <Line label="Profit per share" value={moneyWithTwoDecimals(c, summary.profitPerShare)} strong />
@@ -111,6 +117,11 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
               <View style={styles.colName}>
                 <Text style={styles.name}>{m.memberName}</Text>
                 <Text style={styles.sub}>{m.memberNumber} · Savings + allocated profit {money(c, m.savingsPlusProfit)}</Text>
+                <Text style={styles.sub}>
+                  {m.paidAt
+                    ? `Paid ${money(c, m.netPaid)}`
+                    : `Less loan and fines ${money(c, m.loanDue + m.finesDue)} · Takes ${money(c, Math.max(0, m.savingsPlusProfit - m.loanDue - m.finesDue))}`}
+                </Text>
               </View>
               <Text style={[styles.td, styles.colNum]}>{m.shares.toLocaleString()}{m.sharesEstimated ? '*' : ''}</Text>
               <Text style={[styles.td, styles.colNum, styles.profit]}>{money(c, m.profit)}</Text>
@@ -118,7 +129,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           ))}
           {summary.members.length === 0 ? <Text style={styles.empty}>No active members.</Text> : null}
         </View>
-        <Text style={styles.footnote}>* Shares estimated from savings entered in the app (savings ÷ share value). Member profits add up exactly to the total profit. Includes interest and fines taken at share-out, less loan losses of {Math.round(summary.loanLoss).toLocaleString()}. Allocation method: {summary.methodology === 'equal' ? 'equal to everyone' : summary.methodology === 'hybrid' ? 'half by shares, half by loan interest paid' : 'by shares'}.</Text>
+        <Text style={styles.footnote}>* Shares estimated from savings entered in the app (savings ÷ share value). Member profits add up exactly to the total profit. Running loans are not counted as losses before share-out day. Allocation method: {summary.methodology === 'equal' ? 'equal to everyone' : summary.methodology === 'hybrid' ? 'half by shares, half by loan interest paid' : 'by shares'}.</Text>
 
         <TouchableOpacity style={styles.button} onPress={() => void load()}><Text style={styles.buttonText}>Recalculate</Text></TouchableOpacity>
         <TouchableOpacity style={styles.back} onPress={() => navigation.goBack()}><Text style={styles.backText}>Back</Text></TouchableOpacity>
