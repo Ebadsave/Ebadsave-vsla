@@ -14,6 +14,7 @@ import {
   type GroupRecord,
 } from '../database/database';
 import { cloudflareRequest, CloudflareApiError } from '../services/cloudflareApi';
+import { recordSyncSuccess } from '../services/passbookSync';
 import {
   CLOUDFLARE_ENDPOINTS,
   CLOUDFLARE_STORAGE_KEYS,
@@ -138,6 +139,8 @@ export default function CloudflarePassbookSyncScreen() {
   const [syncResults, setSyncResults] = useState<Record<string, MemberSyncState>>({});
   const [everSynced, setEverSynced] = useState<Record<string, true>>({});
   const everSyncedRef = useRef<Record<string, true>>({});
+  /** When the first upload of this round started; retries do not move it forward. */
+  const roundStartedRef = useRef('');
 
   const rememberSynced = useCallback(async (groupId: number | string, numbers: string[]) => {
     if (!numbers.length) return;
@@ -260,6 +263,7 @@ export default function CloudflarePassbookSyncScreen() {
   const runSync = async () => {
     if (!selectedGroup || syncing || activatingId !== null) return;
     setSyncing(true);
+    if (!retryOnly || !roundStartedRef.current) roundStartedRef.current = new Date().toISOString();
     setStatus('Checking administrator session and preparing a read-only snapshot…');
     try {
       await requireAdminSessionFor(selectedGroup);
@@ -425,8 +429,12 @@ export default function CloudflarePassbookSyncScreen() {
         message += `\n\n${OLD_WORKER_REASON}`;
       }
       message += `\n\n${rosterNote}`;
+      if (!failedNumbers.length) {
+        await recordSyncSuccess(selectedGroup.id, roundStartedRef.current, uploaded.length);
+        message = `${uploaded.length} passbooks updated.\n\n${message}`;
+      }
       setStatus(message);
-      Alert.alert(failedNumbers.length ? 'Synchronisation partly complete' : 'Synchronisation complete', message);
+      Alert.alert(failedNumbers.length ? 'Synchronisation partly complete' : 'Sync Success!', message);
     } catch (error) {
       let message = error instanceof Error ? error.message : 'Synchronisation failed.';
       if (error instanceof CloudflareApiError && error.status === 403) {
@@ -573,9 +581,9 @@ const styles = StyleSheet.create({
   done: { color: '#166534', fontWeight: '700', marginTop: 4 },
   status: { color: '#334155', lineHeight: 21 },
   note: { color: '#64748b' },
-  button: { backgroundColor: '#16a34a', borderRadius: 10, padding: 16, alignItems: 'center' },
+  button: { backgroundColor: '#b91c1c', borderRadius: 14, padding: 24, alignItems: 'center' },
   disabled: { opacity: 0.5 },
-  buttonText: { color: '#fff', fontWeight: '800', fontSize: 16 },
+  buttonText: { color: '#fff', fontWeight: '900', fontSize: 22 },
   resultList: { borderTopWidth: 1, borderTopColor: '#e5e7eb', paddingTop: 8, gap: 6 },
   resultOk: { color: '#166534', fontWeight: '700' },
   resultFail: { color: '#b45309', lineHeight: 19 },

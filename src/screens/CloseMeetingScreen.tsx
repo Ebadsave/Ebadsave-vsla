@@ -29,6 +29,8 @@ import {
 } from '../database/database';
 import { getExecutivePost, sendMeetingClosingSms } from '../services/meetingSms';
 import MeetingSmsModal from '../components/MeetingSmsModal';
+import SyncAfterMeetingModal from '../components/SyncAfterMeetingModal';
+import { notifySyncChanged } from '../services/passbookSync';
 import { exportDatabaseBackup, runAutomaticCloudBackup } from '../database/backup';
 import { sendSupervisorSmsAfterMeeting } from '../services/supervisorSms';
 import { prepareClosingSummary, promptShareSummary } from '../services/MeetingBroadcast';
@@ -86,6 +88,8 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
     setSigned(false);
     setPin('');
   }, []);
+
+  const [syncPrompt, setSyncPrompt] = useState<{ summary: Awaited<ReturnType<typeof prepareClosingSummary>> | null } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -260,6 +264,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
             // 1. Close FIRST: only fast local database work happens before the screen is released.
             await closeMeeting(meetingId, selectedExecutiveId, cashAmount, true, receipt);
             await approveMeetingSummary(meetingId, selectedExecutiveId).catch(() => undefined);
+            notifySyncChanged();
 
             // 2. Cloud backup runs in the background; it can never block or fail the closed meeting.
             void (async () => {
@@ -295,6 +300,12 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
     void sendSupervisorSmsAfterMeeting({ groupId, meetingId })
       .then((status) => { if (status.trim()) toast(status.trim()); })
       .catch(() => undefined); // retried later
+    setSyncPrompt({ summary: summary ?? null });
+  };
+
+  const finishAfterSync = () => {
+    const summary = syncPrompt?.summary;
+    setSyncPrompt(null);
     navigation.navigate('Home');
     if (summary) void promptShareSummary(summary);
   };
@@ -418,6 +429,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
           onFinish={finishAfterSms}
         />
       )}
+      {syncPrompt ? <SyncAfterMeetingModal groupId={groupId} onDone={finishAfterSync} /> : null}
     </SafeAreaView>
   );
 }

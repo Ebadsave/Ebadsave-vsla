@@ -21,6 +21,15 @@ function money(amount: number) {
   return `${cur()} ${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }
 
+/** The server stores the sync time in UTC without a zone mark; show it in phone time. */
+function lastSyncLabel(value: string | null | undefined) {
+  if (!value) return 'Not available';
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(value) ? value : `${value.replace(' ', 'T')}Z`);
+  if (Number.isNaN(date.getTime())) return value;
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${two(date.getDate())}-${two(date.getMonth() + 1)}-${date.getFullYear()} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
 /** All dates in the passbook are shown as DD-MM-YYYY (day, month, year). */
 function dateLabel(value: string | null | undefined) {
   if (!value) return 'Not recorded';
@@ -272,6 +281,9 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           {group ? <Text style={styles.memberMeta}>{group.groupName}</Text> : null}
         </View>
 
+        <Text style={{ color: '#0f172a', fontSize: 14, fontWeight: '900', textAlign: 'center', paddingVertical: 8 }}>
+          Last updated: {lastSyncLabel(data.updatedAt)}
+        </Text>
         <Text style={[styles.sectionTitle, compact && styles.sectionTitleCompact]}>My financial summary</Text>
         <View style={[styles.amountCard, compact && styles.compactCard]}>
           <Text style={styles.cardLabel}>My Total Savings</Text>
@@ -375,7 +387,6 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           </View>
         )}
 
-        <Text style={styles.updated}>Last updated: {dateLabel(data.updatedAt)}</Text>
         <Text style={styles.footerNote}>
           {DATA_STORAGE_NOTICE} Contact support:{' '}
           <Text style={styles.phoneLink} onPress={contactSupport} accessibilityRole="link">{SUPPORT_PHONE_DISPLAY}</Text>
