@@ -56,6 +56,8 @@ import HistoricalMigrationReviewScreen from './src/screens/HistoricalMigrationRe
 import ManualFundEntriesScreen from './src/screens/ManualFundEntriesScreen';
 import ShareOutCalculationScreen from './src/screens/ShareOutCalculationScreen';
 import ProfitPerShareScreen from './src/screens/ProfitPerShareScreen';
+import SyncStatusBar from './src/components/SyncStatusBar';
+import { startAutoSync } from './src/services/passbookSync';
 import RotatingFundScreen from './src/screens/RotatingFundScreen';
 import MemberPassbookLoginScreen from './src/screens/MemberPassbookLoginScreen';
 import MemberPassbookScreen from './src/screens/MemberPassbookScreen';
@@ -458,6 +460,9 @@ export default function App() {
     return () => task.cancel();
   }, []);
 
+  const [routeName, setRouteName] = useState<string | undefined>(undefined);
+  useEffect(() => startAutoSync(), []);
+
   useEffect(() => {
     let mounted = true;
 
@@ -617,10 +622,16 @@ export default function App() {
 
   return (
     <SubscriptionGate>
+    <View style={{ flex: 1 }}>
+    <View style={{ flex: 1 }}>
     <NavigationContainer
       ref={navigationRef}
       initialState={initialNavigationState}
-      onStateChange={persistNavigationState}
+      onReady={() => setRouteName(navigationRef.getCurrentRoute()?.name)}
+      onStateChange={(state) => {
+        persistNavigationState(state);
+        setRouteName(navigationRef.getCurrentRoute()?.name);
+      }}
     >
       <Stack.Navigator
         id="RootStack"
@@ -707,6 +718,9 @@ export default function App() {
         />
       </Stack.Navigator>
     </NavigationContainer>
+    </View>
+    <SyncStatusBar routeName={routeName} />
+    </View>
     </SubscriptionGate>
   );
 }
