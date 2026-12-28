@@ -655,10 +655,46 @@ export type TotalFundBreakdown = {
  * Total Fund = Cash in Box + outstanding loans (principal + interest).
  * Insurance is deliberately excluded.
  */
-export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown> {
+/* Heavy totals are remembered until something is written to the database, so
+   moving between screens does not add up every member's loan again. */
+const resultCache = new Map<string, { db: unknown; version: string; value: unknown }>();
+
+async function dataVersion(db: SQLite.SQLiteDatabase): Promise<string> {
+  const row = await db.getFirstAsync<{ n: number; v: number }>(
+    'SELECT total_changes() AS n, (SELECT data_version FROM pragma_data_version) AS v',
+  );
+  return `${row?.n}:${row?.v}`;
+}
+
+async function cachedUntilWrite<T>(
+  key: string,
+  prepare: (db: SQLite.SQLiteDatabase) => Promise<void>,
+  compute: () => Promise<T>,
+): Promise<T> {
   const db = await getDatabase();
+  // getDatabase() hands out a new guard wrapper each time; compare the real handle.
+  const handle = await databaseReadyPromise;
+  const hit = resultCache.get(key);
+  if (hit && hit.db === handle && hit.version === await dataVersion(db)) return hit.value as T;
+  await prepare(db);
+  const before = await dataVersion(db);
+  const value = await compute();
+  // Do not remember a result if data changed while it was being worked out.
+  if (before === await dataVersion(db)) resultCache.set(key, { db: handle, version: before, value });
+  return value;
+}
+
+async function prepareTotals(db: SQLite.SQLiteDatabase, groupId: number): Promise<void> {
   await migrateHistoricalLoanRepaymentSplits(db);
   await recalculateFinancialAccountsForGroup(db, groupId);
+}
+
+export async function getTotalFund(groupId: number): Promise<TotalFundBreakdown> {
+  return cachedUntilWrite(`fund:${groupId}`, (db) => prepareTotals(db, groupId), () => computeTotalFund(groupId));
+}
+
+async function computeTotalFund(groupId: number): Promise<TotalFundBreakdown> {
+  const db = await getDatabase();
 
   const [boxRow, manualRows, accountRows, issuedRow, directIncomeRow, paidFinesRow, members] =
     await Promise.all([
@@ -4482,8 +4518,11 @@ export type ProfitPerShareSummary = {
   cycleNumber: number;
   /** Loan interest and fines taken from members' money at this share-out. */
   recoveredAtShareOut: number;
-  /** Loan principal that cannot be recovered; it reduces everyone's profit. */
+  /** Loans and interest that cannot be recovered; they reduce everyone's profit. */
   loanLoss: number;
+  fundBalance: number;
+  totalSavings: number;
+  externalBorrowed: number;
   /** True when losses are bigger than profit, so the share-out cannot run. */
   lossExceedsProfit: boolean;
   /** Shares the group voted that each continuing member must leave. */
@@ -4516,14 +4555,24 @@ export function allocateByWeight(total: number, weights: number[]): number[] {
 }
 
 export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPerShareSummary> {
+  const now_ = new Date();
+  const summary = await cachedUntilWrite(
+    // Share-out day changes the figures, so the date is part of the key.
+    `profit:${groupId}:${now_.getFullYear()}-${now_.getMonth()}-${now_.getDate()}`,
+    (db) => prepareTotals(db, groupId),
+    () => computeGroupProfitPerShare(groupId),
+  );
+  // Screens get their own copy so they cannot alter the remembered figures.
+  return { ...summary, members: summary.members.map((m) => ({ ...m })) };
+}
+
+async function computeGroupProfitPerShare(groupId: number): Promise<ProfitPerShareSummary> {
   const db = await getDatabase();
   const group = await db.getFirstAsync<{ currency: string | null }>(
     `SELECT currency FROM groups WHERE id = ? LIMIT 1`, groupId,
   );
   if (!group) throw new Error('Group was not found.');
   const rules = await getVSLASetupRules(groupId);
-  await migrateHistoricalLoanRepaymentSplits(db);
-  await recalculateFinancialAccountsForGroup(db, groupId);
 
   const members = await db.getAllAsync<{ id: number; member_number: string; full_name: string; status: string }>(
     `SELECT id, member_number, full_name, status FROM members WHERE group_id = ? ORDER BY id`, groupId,
@@ -4638,42 +4687,33 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     const interest = Math.min(balance, Math.max(0, Number(loan.interest || 0) - Number(collected?.total || 0)));
     debts.set(id, { loan: balance, interest, fines });
   }
+  // Shares = member's savings / share value from Setup Rules.
+  const shareValue = Number(rules?.share_value ?? 0);
+  const savingsById = new Map<number, number>();
+  for (const m of members) savingsById.set(Number(m.id), await getMemberSavings(groupId, Number(m.id)));
   const active = members.filter((m) => {
     const d = debts.get(Number(m.id))!;
-    return m.status === 'active' || d.loan > 0.5 || d.fines > 0.5;
+    return m.status === 'active' || (savingsById.get(Number(m.id)) ?? 0) > 0.5 || d.loan > 0.5 || d.fines > 0.5;
   });
-  const shareValue = Number(rules?.share_value ?? 0);
-  const basis = await Promise.all(active.map(async (m) => {
-    if (cycleNumber === 1) return getMemberShareOutBasis(groupId, Number(m.id));
-    const left = await db.getFirstAsync<{ retained_shares: number }>(
-      'SELECT retained_shares FROM share_out_allocations WHERE group_id = ? AND cycle_number = ? AND member_id = ?',
-      groupId, cycleNumber - 1, Number(m.id),
-    );
-    const added = await db.getFirstAsync<{ total: number }>(
-      `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
-       WHERE group_id = ? AND member_id = ? AND account_type = 'savings'
-         AND transaction_type = 'savings_contribution' AND reversed = 0 AND id > ?`,
-      groupId, Number(m.id), afterTx,
-    );
-    return {
-      savings: await getMemberSavings(groupId, Number(m.id)),
-      shares: Number(left?.retained_shares ?? 0) + (shareValue > 0 ? Number(added?.total || 0) / shareValue : 0),
-      sharesEstimated: false,
-    };
-  }));
-  const shares = basis.map((b) => Math.max(0, Math.round(Number(b.shares) || 0)));
-  const totalShares = shares.reduce((a, b) => a + b, 0);
+  const basis = active.map((m) => ({ savings: savingsById.get(Number(m.id)) ?? 0 }));
+  const shares = basis.map((b) => (shareValue > 0 ? Math.max(0, Math.round((b.savings / shareValue) * 100) / 100) : 0));
+  const totalShares = Math.round(shares.reduce((a, b) => a + b, 0) * 100) / 100;
 
-  // The group's distributable profit follows the approved VSLA formula:
-  // collected loan interest + fines actually paid + social fund + other income
-  // - recorded expenses.
-  // What is left in the social fund is shared out as profit.
+  // Profit = Fund Balance (cash in box + loans out) - Total Savings, the same
+  // two figures shown on Database Status. Money borrowed from outside is in the
+  // box but must be paid back, so it is not profit.
   const socialRow = await db.getFirstAsync<{ balance: number }>(
     `SELECT balance FROM financial_accounts WHERE group_id = ? AND account_type = 'social_fund' LIMIT 1`,
     groupId,
   );
   const socialFund = Math.max(0, Number(socialRow?.balance) || 0);
-  const cashProfit = loanInterest + Number(finesRow?.total || 0) + socialFund + otherIncome - expenses;
+  const fund = await getTotalFund(groupId);
+  const groupSavings = Number((await getFinancialAccount(groupId, 'savings'))?.balance) || 0;
+  const externalBorrowed = Math.max(
+    0,
+    (Number((await getFinancialAccount(groupId, 'external_fund'))?.balance) || 0) - (Number(oldBookIncomeRow?.total) || 0),
+  );
+  const cashProfit = Math.round(fund.totalFund - groupSavings - externalBorrowed);
   const methodology = rules?.share_out_methodology === 'equal' || rules?.share_out_methodology === 'hybrid'
     ? rules.share_out_methodology : 'by_shares';
   let interest: number[] = [];
@@ -4707,8 +4747,9 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
 
   // From share-out day only:
   // savings + profit cancels each member's loan (interest first), then fines.
-  // What is recovered as interest or fines is income; principal that cannot be
-  // recovered is a loss. Both change the profit, so repeat until it settles.
+  // Unpaid loans (with interest) are already inside the Fund Balance, so what
+  // cannot be recovered is a loss. Unpaid fines are not, so fines recovered are
+  // income. Both change the profit, so repeat until it settles.
   let totalProfit = cashProfit;
   let profits = allocate(Math.max(0, totalProfit));
   let recovered = 0;
@@ -4722,8 +4763,8 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
       const fromInterest = Math.min(available, d.interest);
       const fromPrincipal = Math.min(available - fromInterest, d.loan - d.interest);
       const fromFines = Math.min(available - fromInterest - fromPrincipal, d.fines);
-      recovered += fromInterest + fromFines;
-      loanLoss += d.loan - d.interest - fromPrincipal;
+      recovered += fromFines;
+      loanLoss += d.loan - fromInterest - fromPrincipal;
     });
     const next = Math.round(cashProfit + recovered - loanLoss);
     if (next === Math.round(totalProfit)) break;
@@ -4740,6 +4781,9 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
     recoveredAtShareOut: 0,
     loanLoss: 0,
     lossExceedsProfit: false,
+    fundBalance: Math.round(fund.totalFund),
+    totalSavings: Math.round(groupSavings),
+    externalBorrowed: Math.round(externalBorrowed),
     cycleNumber,
     minRetainedShares: Number(currentCycle?.min_retained_shares ?? 0),
     currency: group.currency || 'UGX',
@@ -4761,7 +4805,7 @@ export async function getGroupProfitPerShare(groupId: number): Promise<ProfitPer
         memberNumber: m.member_number,
         memberName: m.full_name,
         shares: shares[i],
-        sharesEstimated: basis[i].sharesEstimated,
+        sharesEstimated: false,
         savings,
         profit: profits[i],
         savingsPlusProfit: savings + profits[i],
@@ -8632,6 +8676,20 @@ export async function getHomeDashboardSummary(
   const totalFund = await getTotalFund(groupId);
   const insuranceAccount = await getFinancialAccount(groupId, 'insurance_fund');
 
+  // Total Paid = loans paid in the old book + every repayment made in the app.
+  // Old-book repayment rows are left out here so they are not counted twice.
+  const appRepaid = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total
+     FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.account_type = 'loan_repayment'
+       AND ft.transaction_type = 'loan_repayment' AND ft.reversed = 0
+       AND NOT EXISTS (SELECT 1 FROM historical_migration_approvals a
+                       WHERE a.group_id = ft.group_id AND a.posted_transaction_id = ft.id)
+       AND NOT EXISTS (SELECT 1 FROM historical_transaction_imports h
+                       WHERE h.transaction_id = ft.id)`,
+    groupId,
+  );
+
   const common = {
     moneyInBox: moneyInBox(totalFund, insuranceAccount?.balance),
     members: Number(members?.count) || 0,
@@ -8639,7 +8697,7 @@ export async function getHomeDashboardSummary(
     openMeetingId: open?.id ?? null,
     lastClosedMeetingId: closed?.id ?? null,
     historical,
-    totalPaid: historical.paid,
+    totalPaid: historical.paid + (Number(appRepaid?.total) || 0),
   };
 
   if (baselineMode) {
@@ -13179,8 +13237,8 @@ async function recalculateFinancialAccountsForGroup(
     await db.runAsync(
       `UPDATE financial_accounts
        SET balance = ?, updated_at = ?
-       WHERE group_id = ? AND account_type = ?`,
-      balances[accountType], timestamp, groupId, accountType,
+       WHERE group_id = ? AND account_type = ? AND balance IS NOT ?`,
+      balances[accountType], timestamp, groupId, accountType, balances[accountType],
     );
   }
 }
