@@ -87,13 +87,15 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Group totals</Text>
-          <Line label="Loan interest collected" value={money(c, summary.loanInterest)} />
-          <Line label="+ Fines paid" value={money(c, summary.fines)} />
-          <Line label="+ Social fund" value={money(c, summary.socialFund)} />
-          <Line label="+ Other income" value={money(c, summary.otherIncome)} />
-          <Line label="− Expenses" value={money(c, summary.expenses)} />
+          {!summary.allocationLocked ? (
+            <>
+              <Line label="Fund balance (cash in box + loans out)" value={money(c, summary.fundBalance)} />
+              <Line label="− Total savings" value={money(c, summary.totalSavings)} />
+              {summary.externalBorrowed > 0 ? <Line label="− Borrowed money to repay" value={money(c, summary.externalBorrowed)} /> : null}
+            </>
+          ) : null}
           {!summary.allocationLocked && summary.recoveredAtShareOut > 0 ? (
-            <Line label="+ Interest and fines recovered at share-out" value={money(c, summary.recoveredAtShareOut)} />
+            <Line label="+ Fines recovered at share-out" value={money(c, summary.recoveredAtShareOut)} />
           ) : null}
           {!summary.allocationLocked && summary.loanLoss > 0 ? (
             <Line label="− Unpaid loans written off" value={money(c, summary.loanLoss)} />
@@ -129,7 +131,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
           ))}
           {summary.members.length === 0 ? <Text style={styles.empty}>No active members.</Text> : null}
         </View>
-        <Text style={styles.footnote}>* Shares estimated from savings entered in the app (savings ÷ share value). Member profits add up exactly to the total profit. Running loans are not counted as losses before share-out day. Allocation method: {summary.methodology === 'equal' ? 'equal to everyone' : summary.methodology === 'hybrid' ? 'half by shares, half by loan interest paid' : 'by shares'}.</Text>
+        <Text style={styles.footnote}>Shares = savings ÷ share value. Member profits add up exactly to the total profit. Running loans are not counted as losses before share-out day. Allocation method: {summary.methodology === 'equal' ? 'equal to everyone' : summary.methodology === 'hybrid' ? 'half by shares, half by loan interest paid' : 'by shares'}.</Text>
 
         <TouchableOpacity style={styles.button} onPress={() => void load()}><Text style={styles.buttonText}>Recalculate</Text></TouchableOpacity>
         <TouchableOpacity style={styles.back} onPress={() => navigation.goBack()}><Text style={styles.backText}>Back</Text></TouchableOpacity>

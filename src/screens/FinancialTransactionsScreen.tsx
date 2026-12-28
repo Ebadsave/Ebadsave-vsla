@@ -33,6 +33,7 @@ import {
   recordSocialFund,
   type MemberFineRecord,
   type VSLASetupRuleRecord,
+  getGroupProfitPerShare,
 } from '../database/database';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
@@ -141,6 +142,22 @@ export default function FinancialTransactionsScreen() {
       ) ?? null,
     [members, selectedMemberId],
   );
+
+  const [memberProfit, setMemberProfit] = useState(0);
+
+  // Allocated profit for the member whose passbook card is open.
+  useEffect(() => {
+    let active = true;
+    setMemberProfit(0);
+    if (screen === 'member' && selectedMemberId !== null) {
+      getGroupProfitPerShare(groupId)
+        .then((summary) => {
+          if (active) setMemberProfit(summary.members.find((m) => m.memberId === selectedMemberId)?.profit ?? 0);
+        })
+        .catch((error) => console.warn('Could not calculate member profit:', error));
+    }
+    return () => { active = false; };
+  }, [groupId, screen, selectedMemberId, meetingTransactions]);
 
   const todayCollectionTotals = useMemo(() => {
     const totals = {
@@ -1260,11 +1277,11 @@ export default function FinancialTransactionsScreen() {
               </View>
               <View style={styles.infoRow}>
                 <Text style={styles.infoLabel}>Profit</Text>
-                <Text style={styles.profitValue}>+{formatMoney(0)}</Text>
+                <Text style={styles.profitValue}>+{currency} {formatMoney(memberProfit)}</Text>
               </View>
               <View style={styles.progressTotalRow}>
                 <Text style={styles.progressTotalLabel}>Savings + Profit</Text>
-                <Text style={styles.progressTotalValue}>{currency} {formatMoney(memberSavings[selectedMember.id]?.total ?? 0)}</Text>
+                <Text style={styles.progressTotalValue}>{currency} {formatMoney((memberSavings[selectedMember.id]?.total ?? 0) + memberProfit)}</Text>
               </View>
               <View style={styles.groupStats}>
                 <View style={styles.groupStatItem}>

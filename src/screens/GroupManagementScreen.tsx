@@ -368,6 +368,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
               <Text style={styles.statusLine}>Total Savings: {formatMoney(dashboardSummary.savings)}</Text>
               <Text style={styles.statusLine}>Loan Fund (Cash in Box): {dashboardSummary.loanFundPending ? 'PENDING' : formatMoney(dashboardSummary.loanFund)}</Text>
               <Text style={styles.statusLine}>Loans Out: {formatMoney(dashboardSummary.loansOut)}</Text>
+              <Text style={styles.statusLine}>Total Paid: {formatMoney(dashboardSummary.totalPaid)}</Text>
               <Text style={styles.statusLine}>Fund Balance: {dashboardSummary.loanFundPending ? 'PENDING' : formatMoney(dashboardSummary.fundBalance)}</Text>
               <Text style={styles.statusLine}>Insurance: {formatMoney(dashboardSummary.insuranceFund)}</Text>
               <Text style={styles.statusLine}>Fines: {formatMoney(dashboardSummary.fines)}</Text>

@@ -164,7 +164,7 @@ export default function ShareOutCalculationScreen({ route, navigation }: Props) 
           <View style={styles.poolCard}>
             <Text style={styles.sectionTitle}>Share-out report</Text>
             <Text style={styles.smallText}>Profit to share: {money(c, Math.max(0, summary.totalProfit))}</Text>
-            {!summary.allocationLocked ? <Text style={styles.smallText}>Loan principal lost (already taken off profit): {money(c, summary.loanLoss)}</Text> : null}
+            {!summary.allocationLocked ? <Text style={styles.smallText}>Unrecovered loans (already taken off profit): {money(c, summary.loanLoss)}</Text> : null}
             {summary.lossExceedsProfit ? <Text style={styles.disabledNotice}>Losses are bigger than the profit. The group must agree how to cover the difference before anyone is paid.</Text> : null}
             {losses.map((l) => (
               <Text key={`${l.cycleNumber}-${l.memberName}`} style={styles.smallText}>Cycle {l.cycleNumber}: {l.memberName}, written off as loss {money(c, l.amount)}</Text>
