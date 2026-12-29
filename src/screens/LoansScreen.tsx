@@ -11,6 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
 
 import {
   getAllGroups,
@@ -73,6 +74,14 @@ export default function LoanRepaymentActionScreen() {
   const [memberSearch, setMemberSearch] = useState('');
   // Prevent a slower previous group's request from replacing the current list.
   const memberLoadRequest = useRef(0);
+  // Only the most recently tapped member may fill in the loan details.
+  const loanDetailRequest = useRef(0);
+  const navigation = useNavigation();
+
+  useEffect(() => () => {
+    memberLoadRequest.current += 1;
+    loanDetailRequest.current += 1;
+  }, []);
 
   useEffect(() => {
     loadGroups();
@@ -105,6 +114,8 @@ export default function LoanRepaymentActionScreen() {
     // Clear the previous group's members immediately so they cannot remain
     // visible while the newly selected group's list is loading.
     const requestId = ++memberLoadRequest.current;
+    loanDetailRequest.current += 1;
+    setLoadingLoanDetails(false);
     setSelectedGroup(group);
     setSelectedMember(null);
     setShowMemberPicker(false);
@@ -154,6 +165,7 @@ export default function LoanRepaymentActionScreen() {
     setLoanIssueDate(null);
     setLoanDueDate(null);
     setLoadingLoanDetails(true);
+    const requestId = ++loanDetailRequest.current;
     try {
       const [balance, issueDate, dueDate] = await Promise.all([
         getMemberLoanBalance(selectedGroup!.id, member.id),
@@ -161,14 +173,16 @@ export default function LoanRepaymentActionScreen() {
         getMemberLoanDueDate(selectedGroup!.id, member.id),
       ]);
       // Avoid showing details if the selected member changed during the request.
+      if (requestId !== loanDetailRequest.current) return;
       setLoanBalance(Math.max(0, Number(balance?.balance ?? 0)));
       setLoanIssueDate(issueDate);
       setLoanDueDate(dueDate);
     } catch (error) {
+      if (requestId !== loanDetailRequest.current) return;
       console.error(error);
       Alert.alert('Loan Details', error instanceof Error ? error.message : 'Unable to load the member loan details.');
     } finally {
-      setLoadingLoanDetails(false);
+      if (requestId === loanDetailRequest.current) setLoadingLoanDetails(false);
     }
   }
 
@@ -265,6 +279,10 @@ export default function LoanRepaymentActionScreen() {
         <Text style={styles.loadingText}>
           Loading groups...
         </Text>
+
+        <TouchableOpacity onPress={() => navigation.goBack()} style={{ padding: 16 }}>
+          <Text style={{ color: '#16a34a', fontWeight: '700', fontSize: 16 }}>‹ Back</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -274,6 +292,10 @@ export default function LoanRepaymentActionScreen() {
       style={styles.container}
       contentContainerStyle={styles.content}
     >
+      <TouchableOpacity onPress={() => navigation.goBack()} style={{ paddingVertical: 10, alignSelf: 'flex-start' }}>
+        <Text style={{ color: '#16a34a', fontWeight: '700', fontSize: 16 }}>‹ Back</Text>
+      </TouchableOpacity>
+
       <Text style={styles.title}>
         Loan Repayment
       </Text>

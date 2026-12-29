@@ -21,6 +21,7 @@ import {
   type GroupRecord,
   type MemberRecord,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 export default function SavingsActionScreen() {
   const [groups, setGroups] = useState<GroupRecord[]>([]);
@@ -201,7 +202,7 @@ export default function SavingsActionScreen() {
             Loading savings...
           </Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

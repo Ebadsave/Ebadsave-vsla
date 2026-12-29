@@ -24,6 +24,7 @@ import {
   type SupervisorPassbook,
   type SupervisorViewData,
 } from '../services/supervisorApi';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'SupervisorDashboard'>;
 
@@ -127,7 +128,7 @@ export default function SupervisorDashboardScreen({ navigation }: Props) {
     return (
       <SafeAreaView style={styles.center}>
         <ActivityIndicator color="#16a34a" />
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

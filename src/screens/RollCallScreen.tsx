@@ -18,6 +18,7 @@ import {
   recordMeetingAttendance,
   type MeetingAttendanceRecord,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'MeetingRollCall'>;
 
@@ -138,7 +139,7 @@ export default function RollCallScreen({ route, navigation }: Props) {
           <ActivityIndicator size="large" color="#16a34a" />
           <Text style={styles.loadingText}>Loading Roll Call...</Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

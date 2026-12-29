@@ -10,6 +10,7 @@ import {
 import { useRoute } from '@react-navigation/native';
 
 import { getOpenMeeting } from '../database/database';
+import { startTap } from '../utils/latestTap';
 
 type Props = { navigation: any };
 
@@ -27,6 +28,7 @@ export default function MiscellaneousTransactionsScreen({ navigation }: Props) {
   const groupId = Number(params.groupId ?? 0);
 
   const open = async (screen: 'Expenditure' | 'ExternalFunds') => {
+    const isLatestTap = startTap();
     let meetingId: number | null = null;
     try {
       const meeting = groupId ? await getOpenMeeting(groupId) : null;
@@ -34,6 +36,7 @@ export default function MiscellaneousTransactionsScreen({ navigation }: Props) {
     } catch {
       meetingId = null;
     }
+    if (!isLatestTap() || !navigation.isFocused()) return;
     navigation.navigate(screen, {
       groupId,
       executiveMemberId: params.executiveMemberId,

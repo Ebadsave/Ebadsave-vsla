@@ -34,6 +34,7 @@ import { notifySyncChanged } from '../services/passbookSync';
 import { exportDatabaseBackup, runAutomaticCloudBackup } from '../database/backup';
 import { sendSupervisorSmsAfterMeeting } from '../services/supervisorSms';
 import { prepareClosingSummary, promptShareSummary } from '../services/MeetingBroadcast';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'CloseMeeting'>;
 
@@ -337,7 +338,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
   };
 
   if (loading) {
-    return <SafeAreaView style={styles.safe}><View style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.muted}>Loading meeting details...</Text></View></SafeAreaView>;
+    return <SafeAreaView style={styles.safe}><View style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.muted}>Loading meeting details...</Text></View><BackButton /></SafeAreaView>;
   }
 
   if (!meeting) {

@@ -21,6 +21,7 @@ import {
 } from '../database/database';
 // ONE totals function for Home, Records, Check All Records and the graph.
 import { getHistoricalGroupTotals, type HistoricalChecklistTotals } from '../database/historicalTotals';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'HistoricalRecords'>;
 type MemberOption = { id: number; full_name: string; member_number: string; photo_uri: string | null; status?: string; };
@@ -404,7 +405,7 @@ export default function HistoricalRecordsScreen({ route, navigation }: Props) {
     }
   };
 
-  if (loading && !groupName) return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#166534"/><Text style={styles.help}>Loading group records…</Text>{slowLoad && <><Text style={styles.help}>Still loading? Tap Retry.</Text><TouchableOpacity style={styles.retryButton} onPress={() => void loadData()}><Text style={styles.retryText}>Retry</Text></TouchableOpacity></>}</SafeAreaView>;
+  if (loading && !groupName) return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#166534"/><Text style={styles.help}>Loading group records…</Text>{slowLoad && <><Text style={styles.help}>Still loading? Tap Retry.</Text><TouchableOpacity style={styles.retryButton} onPress={() => void loadData()}><Text style={styles.retryText}>Retry</Text></TouchableOpacity></>}<BackButton /></SafeAreaView>;
 
   return <SafeAreaView style={styles.safe}><KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">

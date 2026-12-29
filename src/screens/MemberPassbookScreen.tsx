@@ -9,6 +9,7 @@ import {
   type RemoteMemberPassbook, type RemotePassbookTransaction,
 } from '../services/cloudflareApi';
 import { DATA_STORAGE_NOTICE } from '../config/legal';
+import BackButton from '../components/BackButton';
 
 type Props = { navigation: any };
 
@@ -256,7 +257,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
       <Text style={styles.errorTitle}>Remote passbook could not be loaded</Text>
       <TouchableOpacity style={styles.primaryButton} onPress={() => void load()}><Text style={styles.primaryText}>Try again</Text></TouchableOpacity>
       <TouchableOpacity onPress={() => void signOut()}><Text style={styles.backText}>Sign out</Text></TouchableOpacity>
-    </SafeAreaView>;
+    <BackButton /></SafeAreaView>;
   }
 
   const group = data.groupSummary ?? null;

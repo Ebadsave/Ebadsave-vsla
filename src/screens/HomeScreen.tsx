@@ -34,6 +34,7 @@ type HomeScreenProps = {
 // Keep one explicit selection so the group name on screen and all data queries
 // always use the same group, including after navigating away and returning.
 import { setOpenGroup } from '../subscription/subscriptionService';
+import { startTap } from '../utils/latestTap';
 
 export const ACTIVE_GROUP_STORAGE_KEY = '@ebadsave/activeGroupId';
 
@@ -318,7 +319,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const currentMeeting = async () => {
     if (!requireExecutive()) return;
 
+    const isLatestTap = startTap();
     const meeting = await getOpenMeeting(activeGroup!.id);
+    if (!isLatestTap() || !navigation.isFocused()) return;
 
     if (!meeting) {
       Alert.alert(
@@ -338,7 +341,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const openFinancialTransactions = async () => {
     if (!requireExecutive()) return;
 
+    const isLatestTap = startTap();
     const meeting = await getOpenMeeting(activeGroup!.id);
+    if (!isLatestTap() || !navigation.isFocused()) return;
 
     if (!meeting) {
       Alert.alert(
@@ -359,7 +364,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const previousSummary = async () => {
     if (!requireGroup()) return;
 
+    const isLatestTap = startTap();
     const meeting = await getLastConcludedMeeting(activeGroup!.id);
+    if (!isLatestTap() || !navigation.isFocused()) return;
 
     if (!meeting) {
       Alert.alert(
@@ -403,7 +410,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const openLoanDisbursement = async () => {
     if (!requireExecutive()) return;
 
+    const isLatestTap = startTap();
     const meeting = await getOpenMeeting(activeGroup!.id);
+    if (!isLatestTap() || !navigation.isFocused()) return;
 
     navigation.navigate('LoanDisbursement', {
       groupId: activeGroup!.id,

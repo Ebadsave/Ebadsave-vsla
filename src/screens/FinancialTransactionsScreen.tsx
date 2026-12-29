@@ -126,6 +126,8 @@ export default function FinancialTransactionsScreen() {
   const [listScrollOffset, setListScrollOffset] = useState(0);
   const listScrollRef = React.useRef<ScrollView>(null);
   const memberFinancialLoadRequest = React.useRef(0);
+  // Each load gets a number; leaving the screen or starting again cancels older ones.
+  const screenLoadRequest = React.useRef(0);
 
   const [shares, setShares] = useState('');
   const [loanRepayment, setLoanRepayment] = useState('');
@@ -260,6 +262,9 @@ export default function FinancialTransactionsScreen() {
   );
 
   const loadData = useCallback(async () => {
+    const requestId = ++screenLoadRequest.current;
+    const cancelled = () => requestId !== screenLoadRequest.current;
+
     if (!groupId) {
       setLoading(false);
       return;
@@ -290,6 +295,7 @@ export default function FinancialTransactionsScreen() {
         getVSLASetupRules(groupId),
         getMeetingAttendanceStatuses(activeMeetingId),
       ]);
+      if (cancelled()) return;
 
       const activeMembers =
         (memberRows as MemberItem[])
@@ -315,10 +321,17 @@ export default function FinancialTransactionsScreen() {
           String(attendance.attendance_status || '').toLowerCase();
       }
 
-      const [savingsRows, undoableTransactions] = await Promise.all([
-        Promise.all(activeMembers.map(async (member) => [member.id, await getMemberSavings(groupId, member.id)] as const)),
-        getUndoableMeetingTransactions(activeMeetingId),
-      ]);
+      // Read savings a few members at a time so Back can stop the load part-way.
+      const savingsRows: (readonly [number, number])[] = [];
+      for (let start = 0; start < activeMembers.length; start += 8) {
+        const batch = await Promise.all(
+          activeMembers.slice(start, start + 8).map(async (member) => [member.id, await getMemberSavings(groupId, member.id)] as const),
+        );
+        if (cancelled()) return;
+        savingsRows.push(...batch);
+      }
+      const undoableTransactions = await getUndoableMeetingTransactions(activeMeetingId);
+      if (cancelled()) return;
 
       // Restore payment ticks from the meeting's current undoable transactions.
       // Rebuild from scratch so reversed/undone transactions no longer show a tick.
@@ -367,6 +380,7 @@ export default function FinancialTransactionsScreen() {
       setGroupMemberCount(activeMembers.length);
 
     } catch (error) {
+      if (cancelled()) return;
       Alert.alert(
         'Financial Transactions',
         error instanceof Error
@@ -374,7 +388,7 @@ export default function FinancialTransactionsScreen() {
           : 'Unable to load financial transactions.',
       );
     } finally {
-      setLoading(false);
+      if (!cancelled()) setLoading(false);
     }
   }, [
     groupId,
@@ -383,6 +397,10 @@ export default function FinancialTransactionsScreen() {
 
   useEffect(() => {
     void loadData();
+    return () => {
+      screenLoadRequest.current += 1;
+      memberFinancialLoadRequest.current += 1;
+    };
   }, [loadData]);
 
   // Refresh the meeting ledger whenever this screen becomes active again,
@@ -417,9 +435,13 @@ export default function FinancialTransactionsScreen() {
     setMemberFines([]);
 
     if (meetingId) {
+      // loadMemberFinancialData takes the next number.
+      const requestId = memberFinancialLoadRequest.current + 1;
       try {
         await loadMemberFinancialData(memberId);
       } catch (error) {
+        // Ignore a failure from a member who is no longer being opened.
+        if (requestId !== memberFinancialLoadRequest.current) return;
         Alert.alert(
           'Member details',
           error instanceof Error
@@ -986,6 +1008,10 @@ export default function FinancialTransactionsScreen() {
           <Text style={styles.loadingText}>
             Loading financial transactions...
           </Text>
+
+          <TouchableOpacity style={styles.backButton} onPress={handleBack}>
+            <Text style={styles.backButtonText}>Back</Text>
+          </TouchableOpacity>
         </View>
       </SafeAreaView>
     );

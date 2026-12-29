@@ -35,6 +35,7 @@ import {
   type NextOfKinRecord,
   type VSLASetupRuleRecord,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type RouteParams = {
   groupId?: number;
@@ -555,6 +556,7 @@ This whole-sum transfer will debit this group's Insurance Fund and be announced 
   return (
     <SafeAreaView style={styles.container}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+<BackButton />
         <View style={styles.header}>
           <Text style={styles.title}>Insurance Fund</Text>
           <Text style={styles.subtitle}>Regular contributions build the Insurance Fund. Replenishment repayments are flexible and are checked only when an insurance benefit is about to be paid. Executive group-to-group disbursements are managed below.</Text>

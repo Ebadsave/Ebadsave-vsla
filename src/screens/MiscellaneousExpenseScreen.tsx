@@ -18,6 +18,7 @@ import {
   getOpenMeeting,
   recordExpenditure,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 interface RouteParams {
   groupId?: number;
@@ -196,7 +197,7 @@ export default function MiscellaneousExpenseScreen() {
             Loading expenses...
           </Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 
@@ -222,6 +223,7 @@ export default function MiscellaneousExpenseScreen() {
         contentContainerStyle={styles.container}
         keyboardShouldPersistTaps="handled"
       >
+<BackButton />
         <View style={styles.header}>
           <Text style={styles.headerTitle}>
             Miscellaneous Expense

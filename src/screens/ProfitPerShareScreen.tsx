@@ -14,6 +14,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 
 import type { RootStackParamList } from '../../App';
 import { getGroupProfitPerShare, type ProfitPerShareSummary } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'ProfitPerShare'>;
 
@@ -52,7 +53,7 @@ export default function ProfitPerShareScreen({ route, navigation }: Props) {
       <SafeAreaView style={styles.center}>
         <ActivityIndicator size="large" color="#15803d" />
         <Text style={styles.muted}>Calculating profit per share…</Text>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
   if (!summary) {

@@ -1,5 +1,5 @@
 import { getActiveCurrency } from '../utils/currency';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -31,6 +31,7 @@ import {
   type LoanPolicySettings,
   type VSLASetupRuleRecord,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type RouteParams = {
   groupId?: number;
@@ -231,8 +232,12 @@ export default function LoanDisbursementScreen() {
     if (dueDate <= formatDate(new Date())) setDueDate(formatDate(addMonths(new Date(), 1)));
   }, [rules, dueDate]);
 
+  const memberSelectRequest = useRef(0);
   const handleMemberSelect = async (memberId: number) => {
     if (!groupId || saving) return;
+    const requestId = ++memberSelectRequest.current;
+    setMemberSavings(0);
+    setCurrentLoanBalance(0);
     setSelectedMemberId(memberId);
     setSelectedGuarantorIds((current) => current.filter((id) => id !== memberId));
     setAmount('');
@@ -241,6 +246,7 @@ export default function LoanDisbursementScreen() {
         getMemberSavings(groupId, memberId),
         getMemberLoanBalance(groupId, memberId),
       ]);
+      if (requestId !== memberSelectRequest.current) return;
       if (Number(loan?.balance ?? 0) > 0) {
         setSelectedMemberId(null);
         setMemberSavings(0);
@@ -252,6 +258,7 @@ export default function LoanDisbursementScreen() {
       setMemberSavings(Number(savings ?? 0));
       setCurrentLoanBalance(0);
     } catch (error) {
+      if (requestId !== memberSelectRequest.current) return;
       setMemberSavings(0);
       setCurrentLoanBalance(0);
       Alert.alert('Member Savings', error instanceof Error ? error.message : 'Unable to load this member’s savings and loan balance.');
@@ -498,7 +505,7 @@ export default function LoanDisbursementScreen() {
           <ActivityIndicator size="large" color="#16a34a" />
           <Text style={styles.muted}>Loading group Setup Rules and loan balances…</Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

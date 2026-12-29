@@ -30,6 +30,8 @@ import {
   verifyHistoricalChairpersonPin,
 } from '../database/database';
 import { sendPostponementSms, type PostponementSmsParams } from '../services/postponementSms';
+import BackButton from '../components/BackButton';
+import { startTap } from '../utils/latestTap';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'GroupManagement'>;
 type MemberForApproval = {
@@ -225,7 +227,9 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
       Alert.alert('Executive Required', 'Assign an active executive before opening Member Collection.');
       return;
     }
+    const isLatestTap = startTap();
     const meeting = await getOpenMeeting(groupId);
+    if (!isLatestTap() || !navigation.isFocused()) return;
     if (!meeting) {
       Alert.alert('No Current Meeting', 'Start a meeting before collecting member savings.');
       return;
@@ -323,7 +327,7 @@ export default function GroupManagementScreen({ route, navigation }: Props) {
           <ActivityIndicator size="large" color="#16a34a" />
           <Text style={styles.loadingText}>Loading group management...</Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

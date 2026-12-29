@@ -1,6 +1,6 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Modal, SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { getSavingsLoansOverview } from '../database/database';
 
 type Props = { route?: { params?: { groupId?: number; currency?: string } } };
@@ -16,14 +16,21 @@ export default function SavingsLoansOverviewScreen({ route }: Props) {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<any>(null);
+  const navigation = useNavigation();
+  const loadRequest = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequest.current;
     if (!groupId) { setLoading(false); return; }
-    try { setLoading(true); setData(await getSavingsLoansOverview(groupId)); }
+    try {
+      setLoading(true);
+      const result = await getSavingsLoansOverview(groupId);
+      if (requestId === loadRequest.current) setData(result);
+    }
     catch (e) { console.error('Savings & Loans overview failed:', e); }
-    finally { setLoading(false); }
+    finally { if (requestId === loadRequest.current) setLoading(false); }
   }, [groupId]);
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  useFocusEffect(useCallback(() => { load(); return () => { loadRequest.current += 1; }; }, [load]));
 
   const members = data?.members || [];
   const savingsByMember = useMemo(() => {
@@ -121,7 +128,7 @@ export default function SavingsLoansOverviewScreen({ route }: Props) {
     </ScrollView></View></View></Modal>;
   };
 
-  return <SafeAreaView style={styles.container}><View style={styles.header}><Text style={styles.title}>Savings & Loans</Text><Text style={styles.subtitle}>Read-only group financial records</Text></View>
+  return <SafeAreaView style={styles.container}><View style={styles.header}><TouchableOpacity onPress={() => navigation.goBack()} style={{ paddingVertical: 8, alignSelf: 'flex-start' }}><Text style={styles.close}>‹ Back</Text></TouchableOpacity><Text style={styles.title}>Savings & Loans</Text><Text style={styles.subtitle}>Read-only group financial records</Text></View>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.tabs}>{tabs.map(t => <TouchableOpacity key={t} onPress={() => setTab(t)} style={[styles.tab, tab === t && styles.activeTab]}><Text style={[styles.tabText, tab === t && styles.activeTabText]}>{t}</Text></TouchableOpacity>)}</ScrollView>
     {loading ? <View style={styles.loading}><ActivityIndicator size="large" color="#16a34a" /></View> : <ScrollView contentContainerStyle={styles.content}>{tab === 'Savings' ? renderSavings() : tab === 'Loans' ? renderLoans() : tab === 'Rotating Fund' ? renderRotating() : renderInsurance()}</ScrollView>}
     {renderMemberDetails()}

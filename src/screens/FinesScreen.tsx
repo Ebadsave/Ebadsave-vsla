@@ -1,5 +1,5 @@
 import { getActiveCurrency } from '../utils/currency';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -20,6 +20,7 @@ import {
   getOpenMeeting,
   recordFinePayment,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 interface RouteParams {
   groupId?: number;
@@ -86,9 +87,11 @@ export default function FinesScreen() {
         (member) => !member.status || String(member.status).toLowerCase() === 'active',
       );
       setMembers(activeMembers);
-      if (selectedMemberId === null || !activeMembers.some((member) => member.id === selectedMemberId)) {
-        setSelectedMemberId(activeMembers[0]?.id ?? null);
-      }
+      setSelectedMemberId((current) =>
+        current !== null && activeMembers.some((member) => member.id === current)
+          ? current
+          : activeMembers[0]?.id ?? null,
+      );
       const finesAccount = (accountRows as FinancialAccount[]).find(
         (account) => account.account_type === 'fines',
       );
@@ -101,13 +104,17 @@ export default function FinesScreen() {
     } finally {
       setLoading(false);
     }
-  }, [groupId, selectedMemberId, suppliedMeetingId]);
+  }, [groupId, suppliedMeetingId]);
 
+  const fineRequest = useRef(0);
   const loadSelectedMemberFine = useCallback(async (memberId: number) => {
+    const requestId = ++fineRequest.current;
     try {
       const balance = await getMemberOutstandingFineTotal(groupId, memberId);
+      if (requestId !== fineRequest.current) return;
       setOutstandingFine(Number(balance) || 0);
     } catch (error) {
+      if (requestId !== fineRequest.current) return;
       setOutstandingFine(0);
       Alert.alert(
         'Fine Balance',
@@ -191,7 +198,7 @@ export default function FinesScreen() {
           <ActivityIndicator size="large" color="#16a34a" />
           <Text style={styles.muted}>Loading fine payments...</Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 
@@ -208,6 +215,7 @@ export default function FinesScreen() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+<BackButton />
         <View style={styles.header}>
           <Text style={styles.title}>Fine Payment</Text>
           <Text style={styles.subtitle}>

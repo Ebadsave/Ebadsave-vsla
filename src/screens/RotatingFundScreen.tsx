@@ -2,6 +2,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { Alert, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { getAppDatabase, getMembersByGroupId, getOpenMeeting, type MemberRecord } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type Props = { navigation: any; route: { params: { groupId: number; executiveMemberId?: number; currency?: string } } };
 type Settings = { base_amount: number; payout_timing: 'same_day' | 'next_meeting'; winners_per_meeting: number; contribution_frequency: 'per_meeting'|'monthly'; fine_amount: number };
@@ -277,7 +278,7 @@ export default function RotatingFundScreen({ navigation, route }: Props) {
   const outstanding=topups.filter(t=>Number(t.refunded_amount)<Number(t.amount)&&pots.some(p=>p.member_id===t.giver_member_id&&p.id>t.pot_id));
   const unpaidFines=fines.filter(f=>f.status!=='PAID');
 
-  if (loading) return <SafeAreaView style={styles.safe}><View style={styles.content}><Text style={styles.heading}>Rotating Fund</Text><Text style={styles.info}>Loading fund records…</Text></View></SafeAreaView>;
+  if (loading) return <SafeAreaView style={styles.safe}><View style={styles.content}><Text style={styles.heading}>Rotating Fund</Text><Text style={styles.info}>Loading fund records…</Text></View><BackButton /></SafeAreaView>;
 
   return <SafeAreaView style={styles.safe}><ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
     <Text style={styles.heading}>Rotating Fund & Spin Payout</Text>

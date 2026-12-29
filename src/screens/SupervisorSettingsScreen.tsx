@@ -37,6 +37,7 @@ import {
 } from '../services/supervisorLocal';
 import { buildSupervisorSnapshot } from '../services/supervisorSnapshot';
 import { retryPendingSupervisorSms, syncSupervisorSmsLog } from '../services/supervisorSms';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'SupervisorSettings'>;
 
@@ -251,7 +252,7 @@ export default function SupervisorSettingsScreen({ navigation, route }: Props) {
     return (
       <SafeAreaView style={styles.center}>
         <ActivityIndicator color="#16a34a" />
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

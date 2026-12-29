@@ -27,6 +27,7 @@ import {
   validateSupervisorConfig,
   type LocalSupervisorConfig,
 } from '../services/supervisorLocal';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<
   RootStackParamList,
@@ -454,7 +455,7 @@ color="#16a34a"
 <Text style={styles.loadingText}>  
       Loading setup rules...  
     </Text>  
-  </View>  
+  <BackButton /></View>  
 );
 
 }

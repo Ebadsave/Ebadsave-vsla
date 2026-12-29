@@ -33,6 +33,7 @@ import {
   type HistoricalAmounts,
   type HistoricalChecklistTotals,
 } from '../database/historicalTotals';
+import BackButton from '../components/BackButton';
 
 type Props = {
   route: {
@@ -715,7 +716,7 @@ export default function HistoricalMigrationScreen({
             </TouchableOpacity>
           </>
         )}
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 
