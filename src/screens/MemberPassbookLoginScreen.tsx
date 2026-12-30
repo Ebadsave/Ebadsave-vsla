@@ -83,7 +83,7 @@ export default function MemberPassbookLoginScreen({ navigation }: Props) {
             <TouchableOpacity style={[styles.button, loading && styles.buttonDisabled]} onPress={signIn} disabled={loading}>
               {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Open My Passbook</Text>}
             </TouchableOpacity>
-            <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()}>
+            <TouchableOpacity style={styles.backButton} onPress={() => { if (navigation.canGoBack()) navigation.goBack(); else navigation.replace('Welcome'); }}>
               <Text style={styles.backText}>Back</Text>
             </TouchableOpacity>
           </View>

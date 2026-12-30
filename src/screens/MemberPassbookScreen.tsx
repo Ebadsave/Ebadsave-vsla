@@ -1,7 +1,7 @@
 import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Linking, RefreshControl, SafeAreaView, ScrollView,
+  ActivityIndicator, Alert, BackHandler, Linking, RefreshControl, SafeAreaView, ScrollView,
   StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
 } from 'react-native';
 import {
@@ -9,7 +9,7 @@ import {
   type RemoteMemberPassbook, type RemotePassbookTransaction,
 } from '../services/cloudflareApi';
 import { DATA_STORAGE_NOTICE } from '../config/legal';
-import BackButton from '../components/BackButton';
+import { useFocusEffect } from '@react-navigation/native';
 
 type Props = { navigation: any };
 
@@ -213,6 +213,16 @@ export default function MemberPassbookScreen({ navigation }: Props) {
 
   useEffect(() => { void load(); }, [load]);
 
+  // Back always works: previous screen, or Welcome when there is none.
+  const goBack = useCallback(() => {
+    if (navigation.canGoBack()) navigation.goBack();
+    else navigation.replace('Welcome');
+  }, [navigation]);
+  useFocusEffect(useCallback(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => { goBack(); return true; });
+    return () => subscription.remove();
+  }, [goBack]));
+
   const signOut = async () => {
     try {
       await signOutMemberSession();
@@ -245,19 +255,19 @@ export default function MemberPassbookScreen({ navigation }: Props) {
       broughtForward,
       profitSummary,
       totalRepaid: sumOf(repayments),
-      totalProfitShare: sumOf(profitShare),
     };
   }, [data]);
 
   if (loading && !data) {
-    return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.loadingText}>Loading your remote passbook…</Text></SafeAreaView>;
+    return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.loadingText}>Loading your remote passbook…</Text><TouchableOpacity style={styles.loadingBack} onPress={goBack}><Text style={styles.backText}>‹ Back</Text></TouchableOpacity></SafeAreaView>;
   }
   if (!data) {
     return <SafeAreaView style={styles.center}>
       <Text style={styles.errorTitle}>Remote passbook could not be loaded</Text>
       <TouchableOpacity style={styles.primaryButton} onPress={() => void load()}><Text style={styles.primaryText}>Try again</Text></TouchableOpacity>
       <TouchableOpacity onPress={() => void signOut()}><Text style={styles.backText}>Sign out</Text></TouchableOpacity>
-    <BackButton /></SafeAreaView>;
+      <TouchableOpacity style={styles.loadingBack} onPress={goBack}><Text style={styles.backText}>‹ Back</Text></TouchableOpacity>
+    </SafeAreaView>;
   }
 
   const group = data.groupSummary ?? null;
@@ -273,6 +283,7 @@ export default function MemberPassbookScreen({ navigation }: Props) {
       <ScrollView contentContainerStyle={[styles.content, { paddingHorizontal: horizontalPadding }]} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void load(true)} tintColor="#16a34a" />}>
         <View style={[styles.header, { paddingHorizontal: horizontalPadding, paddingTop: compact ? 16 : 22, paddingBottom: compact ? 18 : 25 }]}>
           <View style={styles.headerTop}>
+            <TouchableOpacity onPress={goBack} accessibilityRole="button" hitSlop={12}><Text style={styles.signOut}>‹ Back</Text></TouchableOpacity>
             <Text style={styles.brand}>Ebadsave VSLA</Text>
             <TouchableOpacity onPress={() => void signOut()}><Text style={styles.signOut}>Sign out</Text></TouchableOpacity>
           </View>
@@ -291,8 +302,8 @@ export default function MemberPassbookScreen({ navigation }: Props) {
           <Text style={[styles.cardValue, { color: '#166534' }]}>{money(data.totalSavingsUgx)}</Text>
         </View>
         <View style={[styles.amountCard, compact && styles.compactCard]}>
-          <Text style={styles.cardLabel}>My Profit / Share Received</Text>
-          <Text style={[styles.cardValue, { color: '#166534' }]}>{money(sections.totalProfitShare)}</Text>
+          <Text style={styles.cardLabel}>My Profit (at last update)</Text>
+          <Text style={[styles.cardValue, { color: '#166534' }]}>{sections.profitSummary ? money(sections.profitSummary.profit) : 'Not synced yet'}</Text>
         </View>
         <View style={[styles.datesCard, compact && styles.compactCard]}>
           <Text style={styles.sectionTitleInside}>My profit per share</Text>
@@ -414,6 +425,6 @@ const styles = StyleSheet.create({
   historyCard: { backgroundColor: '#fff', borderRadius: 15, borderWidth: 1, borderColor: '#e2e8f0', paddingHorizontal: 14 }, transaction: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, gap: 8 }, transactionBorder: { borderTopWidth: 1, borderTopColor: '#e2e8f0' }, transactionText: { flex: 1 }, transactionTitle: { color: '#0f172a', fontSize: 12, fontWeight: '800' }, transactionDate: { color: '#64748b', fontSize: 11, marginTop: 4 }, transactionAmount: { color: '#166534', fontWeight: '900', fontSize: 12 }, empty: { color: '#64748b', textAlign: 'center', paddingVertical: 22 },
   footerNote: { color: '#64748b', textAlign: 'center', fontSize: 10, marginHorizontal: 8, marginTop: 18, lineHeight: 16 }, updated: { color: '#94a3b8', textAlign: 'center', fontSize: 10, marginTop: 7 },
   phoneLink: { color: '#166534', fontWeight: '900', textDecorationLine: 'underline' },
-  compactCard: { padding: 10, marginBottom: 6 }, primaryButton: { backgroundColor: '#16a34a', paddingVertical: 13, paddingHorizontal: 28, borderRadius: 12, marginBottom: 18 }, primaryText: { color: '#fff', fontWeight: '800' }, backText: { color: '#166534', fontWeight: '700' },
+  compactCard: { padding: 10, marginBottom: 6 }, loadingBack: { paddingVertical: 14, paddingHorizontal: 20, marginTop: 8 }, primaryButton: { backgroundColor: '#16a34a', paddingVertical: 13, paddingHorizontal: 28, borderRadius: 12, marginBottom: 18 }, primaryText: { color: '#fff', fontWeight: '800' }, backText: { color: '#166534', fontWeight: '700' },
 });
 
