@@ -12,7 +12,7 @@ import {
 import { useRoute, RouteProp } from '@react-navigation/native';
 
 import {
-  getFinancialAccounts,
+  getExternalFundStatus,
   getOpenMeeting,
   recordExternalFund,
 } from '../database/database';
@@ -24,15 +24,6 @@ type ExternalFundsRouteParams = {
     meetingId?: number | null;
     currency?: string;
   };
-};
-
-type AccountItem = {
-  id: number;
-  group_id: number;
-  account_type: string;
-  balance: number;
-  created_at: string;
-  updated_at: string;
 };
 
 export default function ExternalFundsScreen() {
@@ -83,18 +74,7 @@ export default function ExternalFundsScreen() {
 
       setMeetingId(activeMeetingId);
 
-      const accounts =
-        await getFinancialAccounts(groupId);
-
-      const externalFundAccount =
-        (accounts as AccountItem[]).find(
-          (account) =>
-            account.account_type === 'external_fund',
-        );
-
-      setBalance(
-        externalFundAccount?.balance ?? 0,
-      );
+      setBalance((await getExternalFundStatus(groupId)).outstanding);
     } catch (error) {
       Alert.alert(
         'External Funds',
@@ -205,16 +185,16 @@ export default function ExternalFundsScreen() {
       <View style={styles.content}>
 <BackButton />
         <Text style={styles.title}>
-          External Funds
+          External Funds / Loans
         </Text>
 
         <Text style={styles.subtitle}>
-          Record money received from outside the VSLA.
+          Money borrowed or received that the group must return.
         </Text>
 
         <View style={styles.balanceCard}>
           <Text style={styles.balanceLabel}>
-            External Fund Balance
+            Still to be repaid
           </Text>
 
           <Text style={styles.balance}>
@@ -236,7 +216,7 @@ export default function ExternalFundsScreen() {
         />
 
         <Text style={styles.label}>
-          Source / Reason
+          Lender / Source
         </Text>
 
         <TextInput
@@ -246,7 +226,7 @@ export default function ExternalFundsScreen() {
           ]}
           value={reason}
           onChangeText={setReason}
-          placeholder="e.g. Donation, grant, support"
+          placeholder="e.g. Bank, lender or funder name"
           multiline
           editable={!saving}
         />
