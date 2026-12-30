@@ -39,6 +39,8 @@ import LoanDisbursementScreen from './src/screens/LoanDisbursementScreen';
 import FinesScreen from './src/screens/FinesScreen';
 import InsuranceScreen from './src/screens/InsuranceScreen';
 import ExternalFundsScreen from './src/screens/ExternalFundsScreen';
+import OtherIncomeScreen from './src/screens/OtherIncomeScreen';
+import RepayExternalScreen from './src/screens/RepayExternalScreen';
 import LoanRepaymentScreen from './src/screens/LoanRepaymentScreen';
 import LoansScreen from './src/screens/LoansScreen';
 import SavingsLoansOverviewScreen from './src/screens/SavingsLoansOverviewScreen';
@@ -134,6 +136,9 @@ export type RootStackParamList = {
   Fines: { groupId: number; executiveMemberId: number };
   Insurance: { groupId: number; executiveMemberId: number };
   ExternalFunds: { groupId: number; executiveMemberId: number };
+  OtherIncome: { groupId: number; executiveMemberId?: number; currency?: string };
+  Donations: { groupId: number; executiveMemberId?: number; currency?: string };
+  RepayExternal: { groupId: number; executiveMemberId?: number; currency?: string };
   Repayment: { groupId: number; executiveMemberId: number };
   Loans: { groupId: number; executiveMemberId: number };
   SavingsLoansOverview: { groupId: number; executiveMemberId?: number; currency?: string };
@@ -211,6 +216,9 @@ function normalizeSavedNavigationState(
       'Fines',
       'Insurance',
       'ExternalFunds',
+      'OtherIncome',
+      'Donations',
+      'RepayExternal',
       'Repayment',
       'Loans',
       'MiscellaneousExpense',
@@ -706,6 +714,9 @@ export default function App() {
         <Stack.Screen name="Fines" component={FinesScreen} />
         <Stack.Screen name="Insurance" component={InsuranceScreen} />
         <Stack.Screen name="ExternalFunds" component={ExternalFundsScreen} />
+        <Stack.Screen name="OtherIncome" component={OtherIncomeScreen} />
+        <Stack.Screen name="Donations" component={OtherIncomeScreen} />
+        <Stack.Screen name="RepayExternal" component={RepayExternalScreen} />
         <Stack.Screen name="Repayment" component={LoanRepaymentScreen} />
         <Stack.Screen name="Loans" component={LoansScreen} />
         <Stack.Screen name="SavingsLoansOverview" component={SavingsLoansOverviewScreen} options={{ title: 'Savings & Loans', headerTintColor: '#16a34a' }} />
