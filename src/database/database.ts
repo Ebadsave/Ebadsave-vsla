@@ -414,6 +414,7 @@ export type MeetingTransactionSummary = {
   loanRepayment: number;
   socialFund: number;
   externalFund: number;
+  externalRepaid: number;
   otherIncome: number;
   directLoanFundIncome: number;
   loanDisbursement: number;
@@ -3402,7 +3403,7 @@ export type FundBreakdown = {
   loanFundPending: boolean;       // true until a box cash count has been entered
   cashInBox: number | null;       // latest cash_in_box_count (a new count REPLACES the old one)
   income: number;                 // manual other income + confirmed old-book "other money received"
-  externalLoan: number;           // external loans received (old book / entered)
+  externalLoan: number;           // external funds still owed (received less repaid)
   expenditure: number;            // manual expenditure + confirmed old-book "money spent"
   usedBox: number;                // shown for information, NOT part of the formula
   loanFund: number | null;        // eligible lending pool after Setup Rules and expenditure.
@@ -3435,16 +3436,17 @@ export async function getFundBreakdown(
      WHERE group_id = ? AND status = 'approved' AND category IN ('group_income','group_expense')
      GROUP BY category`, groupId,
   );
-  const external = await db.getFirstAsync<{ total: number }>(
-    `SELECT COALESCE(SUM(amount), 0) AS total FROM historical_extra_entries
-     WHERE group_id = ? AND entry_type = 'external_loan' AND is_deleted = 0`, groupId,
-  );
   const by: Record<string, number> = {};
   for (const r of manual) by[r.category] = Number(r.total) || 0;
   for (const r of recorded) by[r.category] = Number(r.total) || 0;
-  const income = (by.other_income ?? 0) + (by.group_income ?? 0);
+  const otherIncomeLedger = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'loan_fund' AND transaction_type = 'income' AND reversed = 0`,
+    groupId,
+  );
+  const income = (by.other_income ?? 0) + (by.group_income ?? 0) + (Number(otherIncomeLedger?.total) || 0);
   const expenditure = (by.expenditure ?? 0) + (by.group_expense ?? 0);
-  const externalLoan = Number(external?.total) || 0;
+  const externalLoan = (await getExternalFundStatus(groupId)).outstanding;
   const usedBox = by.used_box ?? 0;
   const totalFund = await getTotalFund(groupId);
   const cashInBox = totalFund.cashInBox;
@@ -12156,6 +12158,67 @@ export async function recordExternalFund(
   );
 }
 
+/** Income that is not a donation or an external loan: joins the Loan Fund and is shared as profit. */
+export async function recordOtherIncome(
+  groupId: number,
+  amount: number,
+  source: string,
+  meetingId: number,
+): Promise<number> {
+  return recordFinancialIncome(groupId, 'loan_fund', amount, source, null, meetingId, 'income');
+}
+
+export type ExternalFundStatus = {
+  received: number;
+  repaid: number;
+  /** Still owed by the group as a whole. */
+  outstanding: number;
+  repayments: Array<{ id: number; amount: number; reason: string; meeting_id: number | null; created_at: string }>;
+};
+
+/** Returnable outside money of the whole group. Old-book "other money received" is not owed. */
+export async function getExternalFundStatus(groupId: number): Promise<ExternalFundStatus> {
+  const db = await getDatabase();
+  const balance = await db.getFirstAsync<{ total: number }>(
+    `SELECT COALESCE(SUM(ft.amount), 0) AS total FROM financial_transactions ft
+     WHERE ft.group_id = ? AND ft.account_type = 'external_fund' AND ft.reversed = 0
+       AND ${HISTORICAL_SUPERSEDED_TRANSACTION_FILTER}
+       AND ft.id NOT IN (
+         SELECT a.posted_transaction_id FROM historical_migration_approvals a
+         JOIN historical_migration_drafts d ON d.id = a.draft_id
+         WHERE d.category = 'group_income' AND a.posted_transaction_id IS NOT NULL
+       )`,
+    groupId,
+  );
+  const rows = await db.getAllAsync<ExternalFundStatus['repayments'][number]>(
+    `SELECT id, -amount AS amount, reason, meeting_id, created_at FROM financial_transactions
+     WHERE group_id = ? AND account_type = 'external_fund'
+       AND transaction_type = 'external_repayment' AND reversed = 0
+     ORDER BY id DESC`,
+    groupId,
+  );
+  const repaid = rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+  const outstanding = Math.max(0, Number(balance?.total) || 0);
+  return { received: outstanding + repaid, repaid, outstanding, repayments: rows };
+}
+
+export async function recordExternalRepayment(
+  groupId: number,
+  amount: number,
+  paidTo: string,
+  meetingId: number,
+): Promise<number> {
+  const { outstanding } = await getExternalFundStatus(groupId);
+  if (amount > outstanding + 0.0001) {
+    throw new Error(`Only ${cur()} ${outstanding.toLocaleString()} is still owed.`);
+  }
+  const { cashInBox } = await getTotalFund(groupId);
+  if (amount > cashInBox + 0.0001) {
+    throw new Error(`There is only ${cur()} ${Math.max(0, cashInBox).toLocaleString()} in the box.`);
+  }
+  return recordFinancialExpense(groupId, 'external_fund', amount, paidTo, null, meetingId, 'external_repayment');
+}
+
 export async function recordExpenditure(
   groupId: number,
   amount: number,
@@ -13018,6 +13081,7 @@ export async function getMeetingTransactionSummary(
   let loanRepaymentPrincipal = 0;
   let socialFund = 0;
   let externalFund = 0;
+  let externalRepaid = 0;
   const otherIncomeRow = meeting
     ? await db.getFirstAsync<{ total: number }>(
         `SELECT COALESCE(SUM(amount), 0) AS total
@@ -13071,7 +13135,10 @@ export async function getMeetingTransactionSummary(
       totalCollected += amount;
     }
 
-    if (row.account_type === 'external_fund' && effectiveType !== 'reversal') {
+    if (row.account_type === 'external_fund' && effectiveType === 'external_repayment') {
+      // Repayments are stored negative; they are money out, not a collection.
+      externalRepaid -= amount;
+    } else if (row.account_type === 'external_fund' && effectiveType !== 'reversal') {
       externalFund += amount;
       totalCollected += amount;
     }
@@ -13119,7 +13186,10 @@ export async function getMeetingTransactionSummary(
     (allowExternalFundForLoans ? externalFund : 0) +
     (allowOtherIncomeForLoans ? otherIncome : 0) +
     directLoanFundIncome;
-  const loanFund = Math.max(0, loanFundCollections - loanDisbursement);
+  const loanFund = Math.max(
+    0,
+    loanFundCollections - loanDisbursement - (allowExternalFundForLoans ? externalRepaid : 0),
+  );
 
   return {
     savings,
@@ -13127,6 +13197,7 @@ export async function getMeetingTransactionSummary(
     loanRepayment,
     socialFund,
     externalFund,
+    externalRepaid,
     otherIncome,
     directLoanFundIncome,
     loanDisbursement,
@@ -14875,6 +14946,7 @@ export async function getMeetingCashReconciliation(
     summary.insuranceFund -
     summary.loanDisbursement -
     summary.miscellaneousExpense -
+    summary.externalRepaid -
     (Number(manualExpenseRow?.total) || 0);
   const openingCash = Number((expectedCash - todaysNetCash).toFixed(2));
 
