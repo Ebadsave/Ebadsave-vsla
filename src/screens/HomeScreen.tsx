@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   Alert,
   Linking,
@@ -114,6 +114,9 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
   const [currentMeetingNumber, setCurrentMeetingNumber] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
 
+  // The group whose totals are already on screen.
+  const shownGroupId = useRef<number | null>(null);
+
   const loadHome = useCallback(async (preferredGroupId?: number) => {
     try {
       setLoading(true);
@@ -151,6 +154,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       if (groupMemberCount > 0 && !(await hasValidAppAccessAuthorization(group.id))) {
         setActiveGroup(null);
         setDashboard(emptyDashboard);
+        shownGroupId.current = null;
         await AsyncStorage.removeItem(ACTIVE_GROUP_STORAGE_KEY);
         Alert.alert(
           'Group Authorization required',
@@ -162,11 +166,14 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
 
       await setOpenGroup(group.id);
       setActiveGroup(group);
-      setDashboard(emptyDashboard);
-      setExecutiveMemberId(null);
-      setAdminMemberId(null);
-      setLastMeetingNumber(null);
-      setCurrentMeetingNumber(null);
+      // Coming back to the same group keeps its figures on screen while they refresh.
+      if (shownGroupId.current !== group.id) {
+        setDashboard(emptyDashboard);
+        setExecutiveMemberId(null);
+        setAdminMemberId(null);
+        setLastMeetingNumber(null);
+        setCurrentMeetingNumber(null);
+      }
 
       if (!group) return;
 
@@ -214,6 +221,7 @@ export default function HomeScreen({ navigation, route }: HomeScreenProps) {
       // COUNT(*) FROM members WHERE group_id = ? AND status = 'active'.
       // It is used as-is so Home and the other totals share one query path.
       setDashboard(summary);
+      shownGroupId.current = group.id;
 
       const last = summary.lastClosedMeetingId
         ? await getLastConcludedMeeting(group.id)

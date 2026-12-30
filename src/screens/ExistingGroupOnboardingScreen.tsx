@@ -24,6 +24,7 @@ import {
   getMemberOpeningBalances,
   saveMemberOpeningBalances,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'ExistingGroupOnboarding'>;
 
@@ -147,7 +148,7 @@ export default function ExistingGroupOnboardingScreen({ route, navigation }: Pro
   };
 
   if (loading) {
-    return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.loadingText}>Loading opening balances…</Text></SafeAreaView>;
+    return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color="#16a34a" /><Text style={styles.loadingText}>Loading opening balances…</Text><BackButton /></SafeAreaView>;
   }
 
   return (

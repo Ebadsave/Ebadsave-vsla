@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 
 import { recordExpenditure } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type ExpenditureScreenProps = {
   route: {
@@ -102,6 +103,7 @@ export default function ExpenditureScreen({
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.content}>
+<BackButton />
         <Text style={styles.title}>Expenditure</Text>
 
         <Text style={styles.groupText}>

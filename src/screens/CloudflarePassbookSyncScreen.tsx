@@ -21,6 +21,7 @@ import {
   CLOUDFLARE_SYNC_BATCH_SIZE,
   CLOUDFLARE_SYNC_TIMEOUT_MS,
 } from '../config/cloudflare';
+import BackButton from '../components/BackButton';
 
 type SyncResponse = {
   ok?: boolean;
@@ -449,6 +450,7 @@ export default function CloudflarePassbookSyncScreen() {
 
   return (
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+<BackButton />
       <Text style={styles.title}>Remote Passbook Synchronisation</Text>
       <Text style={styles.subtitle}>Upload a snapshot of existing SQLite financial records to the matching Cloudflare group. This does not edit or delete the local ledger.</Text>
       {loading ? <ActivityIndicator size="large" color="#16a34a" /> : groups.length === 0 ? <Text style={styles.note}>No local groups were found on this phone.</Text> : (

@@ -18,7 +18,7 @@ import { RootStackParamList } from '../../App';
 
 import {
   getMemberFines,
-  getMemberSavings,
+  getGroupMemberSavings,
   getMeetingAttendanceStatuses,
   getUndoableMeetingTransactions,
   reverseFinancialTransaction,
@@ -321,15 +321,9 @@ export default function FinancialTransactionsScreen() {
           String(attendance.attendance_status || '').toLowerCase();
       }
 
-      // Read savings a few members at a time so Back can stop the load part-way.
-      const savingsRows: (readonly [number, number])[] = [];
-      for (let start = 0; start < activeMembers.length; start += 8) {
-        const batch = await Promise.all(
-          activeMembers.slice(start, start + 8).map(async (member) => [member.id, await getMemberSavings(groupId, member.id)] as const),
-        );
-        if (cancelled()) return;
-        savingsRows.push(...batch);
-      }
+      const savingsTotals = await getGroupMemberSavings(groupId);
+      if (cancelled()) return;
+      const savingsRows = activeMembers.map((member) => [member.id, savingsTotals.get(Number(member.id)) ?? 0] as const);
       const undoableTransactions = await getUndoableMeetingTransactions(activeMeetingId);
       if (cancelled()) return;
 

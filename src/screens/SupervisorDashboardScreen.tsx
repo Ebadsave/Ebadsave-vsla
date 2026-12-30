@@ -124,7 +124,7 @@ export default function SupervisorDashboardScreen({ navigation }: Props) {
     }
   };
 
-  if (loading) {
+  if (loading && !data) {
     return (
       <SafeAreaView style={styles.center}>
         <ActivityIndicator color="#16a34a" />

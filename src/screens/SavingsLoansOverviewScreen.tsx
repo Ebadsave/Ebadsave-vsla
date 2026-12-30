@@ -130,7 +130,7 @@ export default function SavingsLoansOverviewScreen({ route }: Props) {
 
   return <SafeAreaView style={styles.container}><View style={styles.header}><TouchableOpacity onPress={() => navigation.goBack()} style={{ paddingVertical: 8, alignSelf: 'flex-start' }}><Text style={styles.close}>‹ Back</Text></TouchableOpacity><Text style={styles.title}>Savings & Loans</Text><Text style={styles.subtitle}>Read-only group financial records</Text></View>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.tabs}>{tabs.map(t => <TouchableOpacity key={t} onPress={() => setTab(t)} style={[styles.tab, tab === t && styles.activeTab]}><Text style={[styles.tabText, tab === t && styles.activeTabText]}>{t}</Text></TouchableOpacity>)}</ScrollView>
-    {loading ? <View style={styles.loading}><ActivityIndicator size="large" color="#16a34a" /></View> : <ScrollView contentContainerStyle={styles.content}>{tab === 'Savings' ? renderSavings() : tab === 'Loans' ? renderLoans() : tab === 'Rotating Fund' ? renderRotating() : renderInsurance()}</ScrollView>}
+    {loading && !data ? <View style={styles.loading}><ActivityIndicator size="large" color="#16a34a" /></View> : <ScrollView contentContainerStyle={styles.content}>{tab === 'Savings' ? renderSavings() : tab === 'Loans' ? renderLoans() : tab === 'Rotating Fund' ? renderRotating() : renderInsurance()}</ScrollView>}
     {renderMemberDetails()}
   </SafeAreaView>;
 }

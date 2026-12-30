@@ -30,6 +30,7 @@ import {
   applyMeetingDayLoanInterest,
 } from '../database/database';
 import { exportDatabaseBackup } from '../database/backup';
+import BackButton from '../components/BackButton';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'NewMeeting'>;
 
@@ -476,7 +477,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
             Loading meeting information...
           </Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 

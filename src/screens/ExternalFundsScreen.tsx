@@ -16,6 +16,7 @@ import {
   getOpenMeeting,
   recordExternalFund,
 } from '../database/database';
+import BackButton from '../components/BackButton';
 
 type ExternalFundsRouteParams = {
   ExternalFunds: {
@@ -195,13 +196,14 @@ export default function ExternalFundsScreen() {
             Loading...
           </Text>
         </View>
-      </SafeAreaView>
+      <BackButton /></SafeAreaView>
     );
   }
 
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.content}>
+<BackButton />
         <Text style={styles.title}>
           External Funds
         </Text>
