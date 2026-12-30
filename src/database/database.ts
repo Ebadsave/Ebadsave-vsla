@@ -144,6 +144,39 @@ export async function getMemberSavings(
 
   return Number(result?.total ?? 0) + Number(opening?.amount ?? 0);
 }
+/** Same figures as getMemberSavings(), for the whole group in two queries. */
+export async function getGroupMemberSavings(groupId: number): Promise<Map<number, number>> {
+  const db = await getDatabase();
+  const saved = await db.getAllAsync<{ member_id: number; total: number }>(
+    `SELECT member_id, COALESCE(SUM(amount), 0) AS total
+     FROM financial_transactions
+     WHERE group_id = ? AND member_id IS NOT NULL
+       AND account_type = 'savings'
+       AND transaction_type IN ('savings_contribution', 'cycle_payout', 'cycle_retained')
+       AND reversed = 0
+     GROUP BY member_id`,
+    groupId,
+  );
+  const opening = await db.getAllAsync<{ member_id: number; amount: number }>(
+    `SELECT o.member_id, COALESCE(o.opening_savings, 0) AS amount
+     FROM member_opening_balances o
+     WHERE o.group_id = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM historical_transaction_imports h
+         WHERE h.group_id = o.group_id AND h.member_id = o.member_id
+           AND h.historical_type = 'savings' AND COALESCE(h.is_deleted, 0) = 0
+       )`,
+    groupId,
+  );
+  const totals = new Map<number, number>();
+  for (const row of saved) totals.set(Number(row.member_id), Number(row.total) || 0);
+  for (const row of opening) {
+    const id = Number(row.member_id);
+    totals.set(id, (totals.get(id) ?? 0) + (Number(row.amount) || 0));
+  }
+  return totals;
+}
+
 const EXECUTIVE_POSTS = [
   'Chairperson',
   'Vice Chair',
@@ -2956,6 +2989,24 @@ status TEXT NOT NULL DEFAULT 'active',
       number += 1;
     }
   }
+
+  // Speed: the per-member and per-meeting look-ups that screens repeat.
+  await db.execAsync(`
+    CREATE INDEX IF NOT EXISTS idx_speed_tx_group_member
+      ON financial_transactions(group_id, member_id, account_type);
+    CREATE INDEX IF NOT EXISTS idx_speed_tx_meeting
+      ON financial_transactions(meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_speed_loans_member
+      ON loan_records(group_id, member_id);
+    CREATE INDEX IF NOT EXISTS idx_speed_schedule_loan
+      ON loan_repayment_schedule(loan_id);
+    CREATE INDEX IF NOT EXISTS idx_speed_interest_member
+      ON loan_interest_charges(group_id, member_id);
+    CREATE INDEX IF NOT EXISTS idx_speed_meeting_interest_member
+      ON meeting_loan_interest_charges(group_id, member_id);
+    CREATE INDEX IF NOT EXISTS idx_speed_history_member
+      ON historical_transaction_imports(group_id, member_id, historical_type);
+  `);
 
   return db;
 }
