@@ -31,13 +31,13 @@ async function responseJson(response: Response): Promise<ApiResponse> {
   try {
     data = raw ? JSON.parse(raw) : {};
   } catch {
-    throw new Error(`Cloudflare returned an invalid response (HTTP ${response.status}).`);
+    throw new Error(`The cloud returned an invalid response (HTTP ${response.status}).`);
   }
   if (!response.ok) {
     const messages: Record<string, string> = {
       group_already_bootstrapped: 'This group already has its own administrator. Sign in with that administrator account.',
       member_number_already_registered: 'This member number already has an account.',
-      server_pin_pepper_not_configured: 'Cloudflare security is not configured.',
+      server_pin_pepper_not_configured: 'Cloud security is not configured.',
       invalid_group_number: 'Enter a valid four-digit KYA group number.',
       group_number_out_of_range: 'This KYA group number is outside the permitted ranges.',
       admin_member_number_must_belong_to_group: 'The administrator member number must start with this group number and end with three digits.',
@@ -62,7 +62,7 @@ async function apiRequest(
       body: JSON.stringify(body),
     });
   } catch {
-    throw new Error('Could not connect to Cloudflare. Check the internet connection.');
+    throw new Error('Could not connect to the cloud. Check the internet connection.');
   }
   return responseJson(response);
 }
@@ -121,7 +121,7 @@ export default function CloudflareAdminSetupScreen({ navigation }: { navigation:
       });
 
       if (created.ok !== true || created.role !== 'admin' || created.groupId !== groupId) {
-        throw new Error('Cloudflare did not confirm this group’s administrator account.');
+        throw new Error('The cloud did not confirm this group’s administrator account.');
       }
 
       const loggedIn = await apiRequest('/v1/auth/login', { memberNumber: normalizedMemberNumber, pin });
