@@ -370,6 +370,15 @@ async function cloudflareBinaryRequest(
     body: body ? (body as any) : undefined,
   });
 
+  if (response.status === 401) {
+    // The saved sign-in is no longer accepted (it lasts 7 days). Remove it so
+    // the app asks the administrator to sign in again.
+    await clearCloudflareSession();
+    throw new Error(
+      'Your cloud sign-in has expired. Sign in again as group administrator, then retry. Nothing on this phone was changed.',
+    );
+  }
+
   if (!response.ok) {
     let message = `Cloud request failed (${response.status}).`;
     try {
@@ -380,6 +389,47 @@ async function cloudflareBinaryRequest(
       // Keep the HTTP status message when the response is not JSON.
     }
     throw new Error(message);
+  }
+  return response;
+}
+
+// The key that opens this group's cloud backups, worked out from the passphrase and
+// group number, so no administrator sign-in is needed.
+const accessKeys = new Map<string, string>();
+
+async function openBackupHeaders(passphraseInput: string, groupNumber: string): Promise<Record<string, string>> {
+  const passphrase = requirePassphrase(passphraseInput);
+  const cacheKey = `${groupNumber}|${passphrase}`;
+  let accessKey = accessKeys.get(cacheKey);
+  if (!accessKey) {
+    const derived = await pbkdf2Sha256(
+      passphrase,
+      CryptoJS.enc.Utf8.parse(`Ebadsave-backup-access:${groupNumber}`),
+      PBKDF2_ITERATIONS,
+    );
+    accessKey = derived.toString(CryptoJS.enc.Hex);
+    accessKeys.set(cacheKey, accessKey);
+  }
+  return { 'x-group-number': groupNumber, 'x-backup-key': accessKey };
+}
+
+async function openBackupRequest(
+  path: string,
+  method: 'GET' | 'POST',
+  headers: Record<string, string>,
+  body?: Uint8Array,
+): Promise<Response> {
+  const response = await fetch(`${CLOUDFLARE_API_BASE_URL}/v1/open-backups${path}`, {
+    method,
+    headers,
+    body: body ? (body as any) : undefined,
+  });
+  if (!response.ok) {
+    throw new Error(
+      response.status === 401
+        ? 'The cloud has not been updated for backup without sign-in yet. Redeploy the Cloudflare Worker.'
+        : `Cloud request failed (${response.status}).`,
+    );
   }
   return response;
 }
@@ -537,19 +587,15 @@ export async function uploadGroupDatabaseBackupToCloud(
     const groupNumber = String(backup.group_number).replace(/^KYA\s*/i, '');
     if (!/^\d{4}$/.test(groupNumber)) throw new Error('The group number in the backup is invalid.');
 
-    const cloudGroupId = await assertCloudflareGroupMatches(groupNumber);
     const envelope = await encryptBackupForCloud(json, passphrase, onProgress);
     await report(onProgress, 80, 'Packing backup');
     const bytes = utf8ToBytes(JSON.stringify(envelope));
 
     await report(onProgress, 85, 'Backing up to cloud');
-    const response = await cloudflareBinaryRequest('/v1/backups', 'POST', bytes, {
+    const response = await openBackupRequest('', 'POST', {
+      ...(await openBackupHeaders(passphrase, groupNumber)),
       'content-type': 'application/octet-stream',
-      'x-backup-encrypted': 'true',
-      'x-backup-id': `bkp-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`,
-      'x-group-id': cloudGroupId,
-      'x-group-number': groupNumber,
-    });
+    }, bytes);
 
     const result = await response.json() as { backupId?: string; bytes?: number };
     if (!result.backupId) throw new Error('The cloud did not confirm the backup upload.');
@@ -571,7 +617,7 @@ export async function uploadGroupDatabaseBackupToCloud(
 }
 
 export async function listCloudGroupBackups(
-  _passphrase: string,
+  passphrase: string,
   groupNumberInput: string,
 ): Promise<{
   success: boolean;
@@ -586,14 +632,31 @@ export async function listCloudGroupBackups(
     }
 
     const requestedGroupNumber = normalizedGroup.slice(3);
-    await assertCloudflareGroupMatches(requestedGroupNumber);
-    const response = await cloudflareBinaryRequest('/v1/backups', 'GET');
-    const payload = await response.json() as {
-      backups?: Array<{ backupId: string; bytes?: number; createdAt: string }>;
-    };
+    type Listed = { backupId: string; bytes?: number; createdAt: string };
+    const response = await openBackupRequest('', 'GET', await openBackupHeaders(passphrase, requestedGroupNumber));
+    const found: Array<Listed & { objectId: string }> = (
+      (await response.json() as { backups?: Listed[] }).backups ?? []
+    ).map((item) => ({ ...item, objectId: `open:${item.backupId}` }));
 
-    const backups = (payload.backups ?? []).map((item) => ({
-      objectId: item.backupId,
+    // Backups made earlier with an administrator sign-in are added when that
+    // sign-in is still valid. Without it they are simply left out.
+    try {
+      await assertCloudflareGroupMatches(requestedGroupNumber);
+      const earlier = await cloudflareBinaryRequest('/v1/backups', 'GET');
+      const payload = await earlier.json() as { backups?: Listed[] };
+      found.push(...(payload.backups ?? []).map((item) => ({
+        ...item,
+        // Stored as UTC without a zone.
+        createdAt: item.createdAt.includes('T') ? item.createdAt : `${item.createdAt.replace(' ', 'T')}Z`,
+        objectId: item.backupId,
+      })));
+    } catch {
+      // No administrator session for this group.
+    }
+    found.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const backups = found.map((item) => ({
+      objectId: item.objectId,
       name: `${normalizedGroup} — encrypted cloud backup`,
       createdAt: item.createdAt,
       backupCreatedAt: item.createdAt,
@@ -606,7 +669,7 @@ export async function listCloudGroupBackups(
       success: true,
       message: backups.length
         ? `${backups.length} cloud backup(s) found.`
-        : 'No cloud backups found for this authenticated group.',
+        : 'No cloud backups found. Check the group number and passphrase.',
       backups,
     };
   } catch (error) {
@@ -628,10 +691,13 @@ export async function restoreCloudGroupDatabaseBackup(
     }
 
     await report(onProgress, 1, 'Downloading backup');
-    const response = await cloudflareBinaryRequest(
-      `/v1/backups/${encodeURIComponent(backup.objectId)}`,
-      'GET',
-    );
+    const response = backup.objectId.startsWith('open:')
+      ? await openBackupRequest(
+        `/${encodeURIComponent(backup.objectId.slice(5))}`,
+        'GET',
+        await openBackupHeaders(passphrase, normalizedGroup.slice(3)),
+      )
+      : await cloudflareBinaryRequest(`/v1/backups/${encodeURIComponent(backup.objectId)}`, 'GET');
 
     const encryptedBytes = new Uint8Array(await response.arrayBuffer());
     if (encryptedBytes.byteLength === 0) {
@@ -658,7 +724,6 @@ export async function restoreCloudGroupDatabaseBackup(
 
     const actualGroup = normalizeGroupNumber(String(parsed.group_number ?? ''));
     const expectedGroupNumberOnly = normalizedGroup.slice(3);
-    await assertCloudflareGroupMatches(expectedGroupNumberOnly);
     if (actualGroup !== normalizedGroup) {
       throw new Error('The downloaded backup belongs to a different group. No data was changed.');
     }

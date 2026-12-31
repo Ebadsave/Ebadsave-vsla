@@ -16,12 +16,12 @@ import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { getAllGroups, type GroupRecord } from '../database/database';
 import {
   formatFileSize,
+  getSavedCloudBackupPassphrase,
   saveAutomaticCloudBackupPassphrase,
 } from '../database/backup';
 import { getCloudflareSessionGroupId } from '../services/cloudflareApi';
 import {
   listCloudGroupBackups,
-  signInCloudflareBackupAdmin,
   uploadGroupDatabaseBackupToCloud,
 } from './backup';
 
@@ -41,7 +41,6 @@ export default function CloudBackupScreen() {
 
   const [groups, setGroups] = useState<GroupRecord[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
-  const [cloudGroupId, setCloudGroupId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isWorking, setIsWorking] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
@@ -52,12 +51,11 @@ export default function CloudBackupScreen() {
     'Choose a local group to continue.',
   );
 
-  const [adminName, setAdminName] = useState('');
-  const [adminMemberNumber, setAdminMemberNumber] = useState('');
-  const [adminPin, setAdminPin] = useState('');
-  const [showAdminPin, setShowAdminPin] = useState(false);
 
   const [passphrase, setPassphrase] = useState('');
+  // Set once, then every later backup needs only internet.
+  const [savedPassphrase, setSavedPassphrase] = useState('');
+  const [isChangingPassphrase, setIsChangingPassphrase] = useState(false);
   const [showPassphrase, setShowPassphrase] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
@@ -67,13 +65,6 @@ export default function CloudBackupScreen() {
   const selectedDigits = selectedGroup
     ? fourDigitGroupNumber(selectedGroup.group_number)
     : null;
-  const signedInDigits = cloudGroupDigits(cloudGroupId);
-  const administratorMatchesGroup = Boolean(
-    selectedDigits
-      && signedInDigits
-      && selectedDigits === signedInDigits,
-  );
-
   const loadScreenData = useCallback(async () => {
     setIsLoading(true);
 
@@ -89,8 +80,6 @@ export default function CloudBackupScreen() {
       const sessionDigits = cloudGroupDigits(sessionGroupId);
 
       setGroups(activeGroups);
-      setCloudGroupId(sessionGroupId);
-
       setSelectedGroupId((previous) => {
         if (
           previous !== null
@@ -110,30 +99,21 @@ export default function CloudBackupScreen() {
         return activeGroups.length === 1 ? activeGroups[0].id : null;
       });
 
-      if (activeGroups.length === 0) {
-        setStatusMessage(
-          'No active local groups are registered on this device.',
-        );
-      } else if (!sessionGroupId || !sessionDigits) {
-        setStatusMessage(
-          'Select a group, then sign in using that group administrator credentials.',
-        );
-      } else {
-        setStatusMessage(
-          `Cloud administrator session: KYA ${sessionDigits}. Select the same local group.`,
-        );
-      }
+      setStatusMessage(
+        activeGroups.length === 0
+          ? 'No active local groups are registered on this device.'
+          : 'Select a group, then back up. Only internet is needed.',
+      );
 
       setLastBackup('Not checked');
       setBackupSize(null);
     } catch (error) {
       setGroups([]);
       setSelectedGroupId(null);
-      setCloudGroupId(null);
       setStatusMessage(
         error instanceof Error
           ? error.message
-          : 'Could not load local groups or cloud session.',
+          : 'Could not load local groups.',
       );
     } finally {
       setIsLoading(false);
@@ -147,15 +127,12 @@ export default function CloudBackupScreen() {
       return;
     }
 
-    if (!administratorMatchesGroup) {
-      setLastBackup('Not checked');
-      setBackupSize(null);
-      return;
-    }
+    const activePassphrase = isChangingPassphrase || !savedPassphrase ? '' : savedPassphrase;
+    if (!activePassphrase) return;
 
     try {
       const result = await listCloudGroupBackups(
-        '',
+        activePassphrase,
         `KYA${selectedDigits}`,
       );
 
@@ -173,9 +150,7 @@ export default function CloudBackupScreen() {
         setBackupSize(latest.bytes ?? null);
       }
 
-      setStatusMessage(
-        `Administrator and local group match KYA ${selectedDigits}.`,
-      );
+      setStatusMessage(`Latest cloud backup checked for KYA ${selectedDigits}.`);
     } catch (error) {
       setStatusMessage(
         error instanceof Error
@@ -183,99 +158,20 @@ export default function CloudBackupScreen() {
           : 'Could not check this group cloud backups.',
       );
     }
-  }, [administratorMatchesGroup, selectedDigits]);
-
-  useFocusEffect(
-    useCallback(() => {
-      void loadScreenData();
-    }, [loadScreenData]),
-  );
+  }, [isChangingPassphrase, savedPassphrase, selectedDigits]);
 
   React.useEffect(() => {
     void loadSelectedGroupBackups();
   }, [loadSelectedGroupBackups]);
 
-  const signInForSelectedGroup = async () => {
-    if (!selectedGroup || !selectedDigits) {
-      Alert.alert('Choose a group', 'Select the local group first.');
-      return;
-    }
-
-    const normalizedMemberNumber = adminMemberNumber
-      .trim()
-      .toUpperCase()
-      .replace(/\s+/g, '');
-
-    if (adminName.trim().length < 2) {
-      Alert.alert(
-        'Administrator name required',
-        'Enter the group administrator full name.',
-      );
-      return;
-    }
-
-    if (
-      !new RegExp(`^KYA${selectedDigits}\\d{3}$`).test(
-        normalizedMemberNumber,
-      )
-    ) {
-      Alert.alert(
-        'Administrator number does not match',
-        `Enter an administrator member number belonging to KYA ${selectedDigits}, for example KYA${selectedDigits}001.`,
-      );
-      return;
-    }
-
-    if (!/^\d{6,12}$/.test(adminPin)) {
-      Alert.alert(
-        'Invalid PIN',
-        'The administrator PIN must contain 6–12 digits.',
-      );
-      return;
-    }
-
-    setIsWorking(true);
-
-    try {
-      await signInCloudflareBackupAdmin(
-        adminName.trim(),
-        normalizedMemberNumber,
-        adminPin,
-      );
-
-      const sessionGroupId = await getCloudflareSessionGroupId();
-      const sessionDigits = cloudGroupDigits(sessionGroupId);
-
-      if (!sessionGroupId || sessionDigits !== selectedDigits) {
-        throw new Error(
-          `The signed-in administrator belongs to KYA ${
-            sessionDigits ?? 'unknown'
-          }, not selected KYA ${selectedDigits}.`,
-        );
-      }
-
-      setCloudGroupId(sessionGroupId);
-      setAdminPin('');
-      setStatusMessage(
-        `Signed in as administrator for KYA ${selectedDigits}.`,
-      );
-
-      Alert.alert(
-        'Administrator connected',
-        `The cloud session now belongs to KYA ${selectedDigits}.`,
-      );
-    } catch (error) {
-      setStatusMessage('Administrator sign-in failed.');
-      Alert.alert(
-        'Administrator sign-in failed',
-        error instanceof Error
-          ? error.message
-          : 'Could not sign in for the selected group.',
-      );
-    } finally {
-      setIsWorking(false);
-    }
-  };
+  useFocusEffect(
+    useCallback(() => {
+      void loadScreenData();
+      void getSavedCloudBackupPassphrase()
+        .then(setSavedPassphrase)
+        .catch(() => setSavedPassphrase(''));
+    }, [loadScreenData]),
+  );
 
   const startBackup = async () => {
     if (!selectedGroup || !selectedDigits) {
@@ -286,20 +182,13 @@ export default function CloudBackupScreen() {
       return;
     }
 
-    if (!administratorMatchesGroup) {
-      Alert.alert(
-        'Sign in for this group',
-        `The selected local group is KYA ${selectedDigits}, but the current cloud administrator session is for KYA ${
-          signedInDigits ?? 'unknown'
-        }. Sign in below using KYA ${selectedDigits} administrator credentials. No backup was uploaded.`,
-      );
-      return;
-    }
+    const activePassphrase =
+      isChangingPassphrase || !savedPassphrase ? passphrase.trim() : savedPassphrase;
 
-    if (passphrase.trim().length < 12) {
+    if (activePassphrase.length < 12) {
       Alert.alert(
         'Passphrase required',
-        'Enter a recovery passphrase of at least 12 characters.',
+        'Choose a passphrase of at least 12 characters. You only do this once; you will need it to restore.',
       );
       return;
     }
@@ -311,10 +200,10 @@ export default function CloudBackupScreen() {
     setStatusMessage(`Preparing backup for KYA ${selectedDigits}.`);
 
     try {
-      await saveAutomaticCloudBackupPassphrase(passphrase);
+      await saveAutomaticCloudBackupPassphrase(activePassphrase, selectedDigits);
       const result = await uploadGroupDatabaseBackupToCloud(
         selectedGroup.id,
-        passphrase,
+        activePassphrase,
         (percent, label) => {
           setProgress(percent);
           setProgressLabel(label);
@@ -326,7 +215,9 @@ export default function CloudBackupScreen() {
       }
 
       setStatusMessage('The cloud confirmed the encrypted backup.');
-      await loadSelectedGroupBackups();
+      setSavedPassphrase(activePassphrase);
+      setIsChangingPassphrase(false);
+      setPassphrase('');
 
       Alert.alert(
         'Backup complete',
@@ -421,11 +312,6 @@ export default function CloudBackupScreen() {
           groups.map((group) => {
             const selected = group.id === selectedGroupId;
             const digits = fourDigitGroupNumber(group.group_number);
-            const matches = Boolean(
-              digits
-                && signedInDigits
-                && digits === signedInDigits,
-            );
 
             return (
               <TouchableOpacity
@@ -446,17 +332,6 @@ export default function CloudBackupScreen() {
                   <Text style={styles.groupMeta}>
                     {group.district}, {group.country}
                   </Text>
-                  <Text
-                    style={matches ? styles.match : styles.noMatch}
-                  >
-                    {matches
-                      ? 'Administrator session matches'
-                      : `Administrator session: ${
-                          signedInDigits
-                            ? `KYA ${signedInDigits}`
-                            : 'not signed in'
-                        }`}
-                  </Text>
                 </View>
                 <Text style={styles.radio}>
                   {selected ? '●' : '○'}
@@ -465,99 +340,6 @@ export default function CloudBackupScreen() {
             );
           })
         )}
-
-        {selectedGroup
-          && selectedDigits
-          && !administratorMatchesGroup && (
-            <View style={styles.adminCard}>
-              <Text style={styles.sectionHeading}>
-                Sign in for KYA {selectedDigits}
-              </Text>
-              <Text style={styles.help}>
-                Each group has its own cloud administrator account.
-                Signing in for this group replaces the current cloud
-                session on this device. It does not combine groups or move
-                group data.
-              </Text>
-
-              <Text style={styles.label}>
-                Administrator full name
-              </Text>
-              <TextInput
-                style={styles.input}
-                value={adminName}
-                onChangeText={setAdminName}
-                placeholder="Administrator full name"
-                autoCapitalize="words"
-                editable={!isWorking}
-              />
-
-              <Text style={styles.label}>
-                Administrator member number
-              </Text>
-              <TextInput
-                style={styles.input}
-                value={adminMemberNumber}
-                onChangeText={setAdminMemberNumber}
-                placeholder={`Example: KYA${selectedDigits}001`}
-                autoCapitalize="characters"
-                autoCorrect={false}
-                editable={!isWorking}
-              />
-
-              <Text style={styles.label}>Administrator PIN</Text>
-              <View style={styles.inputRow}>
-                <TextInput
-                  style={styles.flexInput}
-                  value={adminPin}
-                  onChangeText={(value) =>
-                    setAdminPin(
-                      value.replace(/\D/g, '').slice(0, 12),
-                    )
-                  }
-                  secureTextEntry={!showAdminPin}
-                  keyboardType="number-pad"
-                  maxLength={12}
-                  placeholder="Enter administrator PIN"
-                  editable={!isWorking}
-                />
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    showAdminPin
-                      ? 'Hide administrator PIN'
-                      : 'Show administrator PIN'
-                  }
-                  style={styles.visibilityButton}
-                  onPress={() =>
-                    setShowAdminPin((visible) => !visible)
-                  }
-                  disabled={isWorking}
-                >
-                  <Text style={styles.visibilityText}>
-                    {showAdminPin ? 'Hide' : 'Show'}
-                  </Text>
-                </TouchableOpacity>
-              </View>
-
-              <TouchableOpacity
-                style={[
-                  styles.signInButton,
-                  isWorking && styles.disabled,
-                ]}
-                onPress={() => void signInForSelectedGroup()}
-                disabled={isWorking}
-              >
-                {isWorking
-                  ? <ActivityIndicator color="#fff" />
-                  : (
-                    <Text style={styles.buttonText}>
-                      Sign in for selected group
-                    </Text>
-                  )}
-              </TouchableOpacity>
-            </View>
-          )}
 
         <Text style={styles.sectionHeading}>Backup includes</Text>
 
@@ -573,44 +355,63 @@ export default function CloudBackupScreen() {
           </View>
         ))}
 
-        <Text style={styles.passLabel}>Recovery passphrase</Text>
-        <Text style={styles.passHelp}>
-          Enter the same passphrase on a replacement phone to decrypt this
-          backup. The cloud cannot recover a forgotten passphrase.
-        </Text>
-
-        <View style={styles.passphraseRow}>
-          <TextInput
-            value={passphrase}
-            onChangeText={setPassphrase}
-            secureTextEntry={!showPassphrase}
-            editable={!isWorking}
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder="At least 12 characters"
-            placeholderTextColor="#94a3b8"
-            returnKeyType="done"
-            style={styles.passInput}
-            accessibilityLabel="Recovery passphrase"
-          />
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={
-              showPassphrase
-                ? 'Hide passphrase'
-                : 'Show passphrase'
-            }
-            style={styles.visibilityButton}
-            onPress={() =>
-              setShowPassphrase((visible) => !visible)
-            }
-            disabled={isWorking}
-          >
-            <Text style={styles.visibilityText}>
-              {showPassphrase ? 'Hide' : 'Show'}
+        {savedPassphrase && !isChangingPassphrase ? (
+          <View>
+            <Text style={styles.passLabel}>Recovery passphrase saved on this phone</Text>
+            <Text style={styles.passHelp}>
+              Backup needs only internet. Keep the passphrase written down: you
+              need it to restore.
             </Text>
-          </TouchableOpacity>
-        </View>
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => setIsChangingPassphrase(true)}
+              disabled={isWorking}
+            >
+              <Text style={styles.visibilityText}>Change passphrase</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View>
+            <Text style={styles.passLabel}>Recovery passphrase</Text>
+            <Text style={styles.passHelp}>
+              Set this once. You need it to restore on any phone. The cloud cannot
+              recover a forgotten passphrase.
+            </Text>
+
+            <View style={styles.passphraseRow}>
+              <TextInput
+                value={passphrase}
+                onChangeText={setPassphrase}
+                secureTextEntry={!showPassphrase}
+                editable={!isWorking}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="At least 12 characters"
+                placeholderTextColor="#94a3b8"
+                returnKeyType="done"
+                style={styles.passInput}
+                accessibilityLabel="Recovery passphrase"
+              />
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={
+                  showPassphrase
+                    ? 'Hide passphrase'
+                    : 'Show passphrase'
+                }
+                style={styles.visibilityButton}
+                onPress={() =>
+                  setShowPassphrase((visible) => !visible)
+                }
+                disabled={isWorking}
+              >
+                <Text style={styles.visibilityText}>
+                  {showPassphrase ? 'Hide' : 'Show'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
 
         {isWorking && (
           <View style={styles.progressBox}>

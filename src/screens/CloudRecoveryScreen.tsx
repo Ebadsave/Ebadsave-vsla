@@ -59,17 +59,17 @@ export default function CloudRecoveryScreen() {
     setError('');
     setSelectedBackup(null);
     try {
-      // Listing requires an administrator session; the passphrase decrypts the backup.
+      // The passphrase finds and decrypts the backups. No sign-in is needed.
       const result = await listCloudGroupBackups(recoveryPassphrase, `KYA${groupDigits}`);
       if (!result.success) throw new Error(result.error || result.message);
       setBackups(result.backups);
       if (result.backups.length === 0) {
-        setError(`No cloud backups were found for ${displayGroup}. Sign in as that group's administrator and try again.`);
+        setError(`No cloud backups were found for ${displayGroup}. Check the group number and passphrase, then try again.`);
       } else {
         setStep(3);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not load cloud backups. Check your connection and sign-in.');
+      setError(e instanceof Error ? e.message : 'Could not load cloud backups. Check your connection.');
     } finally {
       setLoading(false);
     }
@@ -153,9 +153,9 @@ export default function CloudRecoveryScreen() {
 
         {step === 2 && (
           <View>
-            <Text style={styles.label}>STEP 2 — Sign-in and backup passphrase</Text>
+            <Text style={styles.label}>STEP 2 — Backup passphrase</Text>
             <Text style={styles.help}>
-              Finding backups requires an active cloud administrator session for {displayGroup}. Sign in from Data Backup &amp; Restore first. Then enter the passphrase used when the backup was created.
+              Enter the passphrase used when the backup for {displayGroup} was created. No sign-in is needed, only internet.
             </Text>
             <TextInput
               style={styles.input}

@@ -15,6 +15,7 @@ import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import {
   getAutomaticCloudBackupConsent,
   setAutomaticCloudBackupConsent,
+  getSavedCloudBackupPassphrase,
   saveAutomaticCloudBackupPassphrase,
   runAutomaticCloudBackup,
 } from '../database/backup';
@@ -31,8 +32,6 @@ import {
   uploadGroupDatabaseBackupToCloud,
   listCloudGroupBackups,
   restoreCloudGroupDatabaseBackup,
-  signInCloudflareBackupAdmin,
-  signOutCloudflareBackupAdmin,
   type CloudBackupFileInfo,
 } from './backup';
 import BackupProgressBar from '../components/BackupProgressBar';
@@ -86,17 +85,6 @@ export default function BackupRestoreScreen() {
 
   const [selectedGroupId, setSelectedGroupId] =
     useState<number | null>(null);
-
-  const [cloudAdminName, setCloudAdminName] = useState('');
-
-  const [cloudAdminMemberNumber, setCloudAdminMemberNumber] =
-    useState('');
-
-  const [cloudAdminPin, setCloudAdminPin] = useState('');
-
-  const [showCloudAdminPin, setShowCloudAdminPin] = useState(false);
-
-  const [cloudAdminSignedIn, setCloudAdminSignedIn] = useState(false);
 
   const [recoveryPassphrase, setRecoveryPassphrase] = useState('');
 
@@ -204,109 +192,15 @@ export default function BackupRestoreScreen() {
   );
 
   // =======================================================
-  // ADMINISTRATOR SIGN IN / SIGN OUT
-  // =======================================================
-
-  const handleCloudflareAdminSignIn = async () => {
-    if (!cloudAdminName.trim()) {
-      Alert.alert(
-        'Administrator Name Required',
-        'Enter the group administrator full name.',
-      );
-      return;
-    }
-
-    if (!cloudAdminMemberNumber.trim()) {
-      Alert.alert(
-        'Member Number Required',
-        'Enter the administrator member number.',
-      );
-      return;
-    }
-
-    if (!cloudAdminPin.trim()) {
-      Alert.alert(
-        'PIN Required',
-        'Enter the administrator PIN.',
-      );
-      return;
-    }
-
-    try {
-      setGroupCloudBusy(true);
-
-      await signInCloudflareBackupAdmin(
-        cloudAdminName.trim(),
-        cloudAdminMemberNumber.trim(),
-        cloudAdminPin,
-      );
-
-      setCloudAdminPin('');
-      setCloudAdminSignedIn(true);
-      setCloudGroupBackups([]);
-
-      await loadGroups();
-
-      Alert.alert(
-        'Cloud Connected',
-        'Group administrator authenticated successfully. You can now access the group cloud backups.',
-      );
-    } catch (error) {
-      Alert.alert(
-        'Cloud Sign-in Failed',
-        error instanceof Error
-          ? error.message
-          : 'Administrator authentication failed.',
-      );
-    } finally {
-      setGroupCloudBusy(false);
-      setProgress(null);
-    }
-  };
-
-  const handleCloudflareAdminSignOut = async () => {
-    try {
-      setGroupCloudBusy(true);
-
-      await signOutCloudflareBackupAdmin();
-
-      setCloudAdminSignedIn(false);
-      setCloudGroupBackups([]);
-      setGroupNumberInput('');
-
-      await loadGroups();
-
-      Alert.alert(
-        'Signed Out',
-        'Cloud administrator signed out successfully.',
-      );
-    } catch (error) {
-      Alert.alert(
-        'Sign Out Failed',
-        error instanceof Error
-          ? error.message
-          : 'Could not sign out.',
-      );
-    } finally {
-      setGroupCloudBusy(false);
-      setProgress(null);
-    }
-  };
-
-  // =======================================================
   // CREATE ENCRYPTED GROUP CLOUD BACKUP
   // =======================================================
 
   const handleUploadGroupBackup = async () => {
-    if (!cloudAdminSignedIn) {
-      Alert.alert(
-        'Administrator Sign-in Required',
-        'Sign in as the group administrator first.',
-      );
-      return;
-    }
+    // A passphrase typed here replaces the saved one; otherwise the saved one is used.
+    const backupPassphrase =
+      recoveryPassphrase.trim() || (await getSavedCloudBackupPassphrase());
 
-    if (recoveryPassphrase.trim().length < 12) {
+    if (backupPassphrase.length < 12) {
       Alert.alert(
         'Passphrase Required',
         'Enter a cloud backup passphrase of at least 12 characters.',
@@ -321,40 +215,16 @@ export default function BackupRestoreScreen() {
 
       setGroups(localGroups);
 
-      const cloudGroupId =
-        await getCloudflareSessionGroupId();
-
-      if (!cloudGroupId) {
-        throw new Error(
-          'Cloud group session is missing. Sign in again.',
-        );
-      }
-
-      const cloudGroupNumber =
-        getCloudflareGroupNumber(cloudGroupId);
-
-      if (!cloudGroupNumber) {
-        throw new Error(
-          'Could not identify the authenticated cloud group.',
-        );
-      }
-
-      // Backup requires the authenticated group locally.
       const matchingGroup = localGroups.find(
-        group =>
-          normalizeGroupNumber(group.group_number) ===
-          cloudGroupNumber,
+        group => group.id === selectedGroupId,
       );
 
       if (!matchingGroup) {
-        setSelectedGroupId(null);
-
-        throw new Error(
-          `KYA ${cloudGroupNumber} was not found in this phone's local SQLite database.\n\n` +
-            'A cloud backup requires the original local group and its records to exist on this phone.\n\n' +
-            'No backup was uploaded.',
-        );
+        throw new Error('Choose the group to back up. No backup was uploaded.');
       }
+
+      const cloudGroupNumber =
+        normalizeGroupNumber(matchingGroup.group_number);
 
       setSelectedGroupId(matchingGroup.id);
       setProgress({ place: 'backup', percent: 0, label: 'Saving a copy on this phone' });
@@ -369,13 +239,15 @@ export default function BackupRestoreScreen() {
 
       const result = await uploadGroupDatabaseBackupToCloud(
         matchingGroup.id,
-        recoveryPassphrase,
+        backupPassphrase,
         (percent, label) => setProgress({ place: 'backup', percent, label }),
       );
 
       if (!result.success) {
         throw new Error(result.error || result.message);
       }
+
+      await saveAutomaticCloudBackupPassphrase(backupPassphrase, matchingGroup.group_number);
 
       Alert.alert(
         'Group Backup Saved',
@@ -399,14 +271,6 @@ export default function BackupRestoreScreen() {
   // =======================================================
 
   const handleFindCloudGroupBackups = async () => {
-    if (!cloudAdminSignedIn) {
-      Alert.alert(
-        'Administrator Sign-in Required',
-        'Sign in as the group administrator first.',
-      );
-      return;
-    }
-
     const normalizedNumber =
       normalizeGroupNumber(groupNumberInput);
 
@@ -476,14 +340,6 @@ export default function BackupRestoreScreen() {
   const handleRestoreCloudGroup = (
     backup: CloudBackupFileInfo,
   ) => {
-    if (!cloudAdminSignedIn) {
-      Alert.alert(
-        'Sign-in Required',
-        'Sign in as the group administrator before restoring.',
-      );
-      return;
-    }
-
     const normalizedNumber =
       normalizeGroupNumber(groupNumberInput);
 
@@ -570,15 +426,9 @@ export default function BackupRestoreScreen() {
       setChangingConsent(true);
 
       if (nextValue) {
-        if (!cloudAdminSignedIn) {
-          throw new Error(
-            'Sign in as the group administrator before enabling automatic backups.',
-          );
-        }
-
         if (selectedGroupId === null) {
           throw new Error(
-            'The authenticated group must exist locally before automatic backup can be enabled.',
+            'Choose a group on this phone before enabling automatic backups.',
           );
         }
 
@@ -590,6 +440,7 @@ export default function BackupRestoreScreen() {
 
         await saveAutomaticCloudBackupPassphrase(
           recoveryPassphrase,
+          groups.find(group => group.id === selectedGroupId)?.group_number,
         );
       }
 
@@ -702,119 +553,16 @@ export default function BackupRestoreScreen() {
         </Text>
       </View>
 
-      {/* ADMINISTRATOR SIGN IN */}
-
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>
-          1. Group Administrator Sign In
-        </Text>
-
-        <Text style={styles.bodyText}>
-          Sign in using the registered group administrator details.
-        </Text>
-
-        <Text style={styles.label}>
-          Administrator Full Name
-        </Text>
-
-        <TextInput
-          value={cloudAdminName}
-          onChangeText={setCloudAdminName}
-          placeholder="Enter administrator full name"
-          autoCapitalize="words"
-          autoCorrect={false}
-          editable={!cloudAdminSignedIn}
-          style={styles.recoveryInput}
-        />
-
-        <Text style={styles.label}>
-          Administrator Member Number
-        </Text>
-
-        <TextInput
-          value={cloudAdminMemberNumber}
-          onChangeText={setCloudAdminMemberNumber}
-          placeholder="Example: KYA2010001"
-          autoCapitalize="characters"
-          autoCorrect={false}
-          editable={!cloudAdminSignedIn}
-          style={styles.recoveryInput}
-        />
-
-        <Text style={styles.label}>
-          Administrator PIN
-        </Text>
-
-        <View style={styles.inputRow}>
-          <TextInput
-            value={cloudAdminPin}
-            onChangeText={setCloudAdminPin}
-            placeholder="Enter administrator PIN"
-            secureTextEntry={!showCloudAdminPin}
-            keyboardType="number-pad"
-            editable={!cloudAdminSignedIn}
-            autoCapitalize="none"
-            style={styles.flexInput}
-          />
-
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() =>
-              setShowCloudAdminPin(value => !value)
-            }
-            style={styles.visibilityButton}
-          >
-            <Text style={styles.visibilityText}>
-              {showCloudAdminPin ? 'Hide' : 'Show'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        <TouchableOpacity
-          style={[
-            styles.button,
-            styles.primaryButton,
-            groupCloudBusy && styles.disabledButton,
-          ]}
-          onPress={() =>
-            void (
-              cloudAdminSignedIn
-                ? handleCloudflareAdminSignOut()
-                : handleCloudflareAdminSignIn()
-            )
-          }
-          disabled={groupCloudBusy}
-        >
-          {groupCloudBusy ? (
-            <ActivityIndicator color="#ffffff" />
-          ) : (
-            <Text style={styles.buttonText}>
-              {cloudAdminSignedIn
-                ? 'Sign Out of Cloud'
-                : 'Sign In as Group Administrator'}
-            </Text>
-          )}
-        </TouchableOpacity>
-
-        <View style={styles.infoBox}>
-          <Text style={styles.infoText}>
-            {cloudAdminSignedIn
-              ? 'Administrator authenticated. Cloud backup and recovery are available.'
-              : 'Administrator authentication is required before accessing group cloud backups.'}
-          </Text>
-        </View>
-      </View>
-
       {/* CLOUD PASSPHRASE */}
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>
-          2. Cloud Backup Passphrase
+          1. Cloud Backup Passphrase
         </Text>
 
         <Text style={styles.bodyText}>
-          Enter the same passphrase used when the encrypted backup was
-          created. It must contain at least 12 characters.
+          Needed to restore. For backup, enter it once (12 characters or
+          more); afterwards leave this empty.
         </Text>
 
         <Text style={styles.label}>
@@ -855,7 +603,7 @@ export default function BackupRestoreScreen() {
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>
-          3. Group Cloud Backup &amp; Recovery
+          2. Group Cloud Backup &amp; Recovery
         </Text>
 
         <Text style={styles.bodyText}>
@@ -918,7 +666,7 @@ export default function BackupRestoreScreen() {
               </Text>
 
               <Text style={styles.emptyText}>
-                Sign in, enter your passphrase and group number, then tap
+                Enter your passphrase and group number, then tap
                 Find Group Backups in Cloud.
               </Text>
             </View>
@@ -960,7 +708,7 @@ export default function BackupRestoreScreen() {
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>
-          4. Create Encrypted Group Backup
+          3. Create Encrypted Group Backup
         </Text>
 
         <Text style={styles.bodyText}>
@@ -1086,7 +834,6 @@ export default function BackupRestoreScreen() {
 
         <View style={styles.infoBox}>
           <Text style={styles.infoText}>
-            • Administrator authentication is required.
           </Text>
 
           <Text style={styles.infoText}>
