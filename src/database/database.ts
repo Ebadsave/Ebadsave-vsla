@@ -5440,6 +5440,39 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
 }
 
 /**
+ * Inserts restored rows, preparing each statement once per table instead of once
+ * per row. The caller owns the transaction.
+ */
+async function insertBackupRows(
+  db: SQLite.SQLiteDatabase,
+  table: string,
+  rows: Record<string, unknown>[],
+  onRow?: () => void,
+): Promise<void> {
+  let statement: SQLite.SQLiteStatement | null = null;
+  let preparedColumns = '';
+  try {
+    for (const row of rows) {
+      const keys = Object.keys(row);
+      if (!keys.length) continue;
+      const columns = keys.map((key) => `"${key}"`).join(', ');
+      if (!statement || columns !== preparedColumns) {
+        await statement?.finalizeAsync();
+        statement = null;
+        statement = await db.prepareAsync(
+          `INSERT INTO "${table}" (${columns}) VALUES (${keys.map(() => '?').join(', ')})`,
+        );
+        preparedColumns = columns;
+      }
+      await statement.executeAsync(keys.map((key) => row[key] as any));
+      onRow?.();
+    }
+  } finally {
+    await statement?.finalizeAsync();
+  }
+}
+
+/**
  * Restore one validated group snapshot transactionally. It deletes/replaces
  * only rows belonging to the target group/member IDs, never the whole DB.
  */
@@ -5454,6 +5487,7 @@ export async function createGroupDatabaseBackup(groupId: number): Promise<string
 export async function restoreGroupDatabaseBackup(
   backup: string,
   expectedGroupNumber: string | number,
+  onRows?: (done: number, total: number) => void,
 ): Promise<void> {
   let parsed: (EbadsaveBackup & { group_number?: string | number; group_id?: number });
   try {
@@ -5582,20 +5616,18 @@ export async function restoreGroupDatabaseBackup(
     }
   }
 
+  const totalRows = BACKUP_TABLES.reduce((sum, table) => sum + (parsed.tables[table]?.length ?? 0), 0);
+  let doneRows = 0;
+  const onRow = () => {
+    doneRows += 1;
+    if (doneRows % 100 === 0 || doneRows === totalRows) onRows?.(doneRows, totalRows);
+  };
+
   await db.execAsync('BEGIN TRANSACTION;');
   try {
     for (const table of BACKUP_TABLES) {
       const rows = Array.isArray(parsed.tables[table]) ? parsed.tables[table] as Record<string, unknown>[] : [];
-      for (const row of rows) {
-        const keys = Object.keys(row);
-        if (!keys.length) continue;
-        const placeholders = keys.map(() => '?').join(', ');
-        const values = keys.map((key) => row[key] as any);
-        await db.runAsync(
-          `INSERT INTO "${table}" (${keys.map((key) => `"${key}"`).join(', ')}) VALUES (${placeholders})`,
-          ...values,
-        );
-      }
+      await insertBackupRows(db, table, rows, onRow);
     }
     await importBillingRows(db, parsed.tables.app_billing_record);
     await db.execAsync('COMMIT;');
@@ -5629,16 +5661,7 @@ export async function restoreDatabaseBackup(backup: string): Promise<void> {
     }
     for (const table of BACKUP_TABLES) {
       const rows = Array.isArray(parsed.tables[table]) ? parsed.tables[table] as Record<string, unknown>[] : [];
-      for (const row of rows) {
-        const keys = Object.keys(row);
-        if (!keys.length) continue;
-        const placeholders = keys.map(() => '?').join(', ');
-        const values = keys.map((key) => row[key] as any);
-        await db.runAsync(
-          `INSERT INTO ${table} (${keys.map((k) => `"${k}"`).join(', ')}) VALUES (${placeholders})`,
-          ...values,
-        );
-      }
+      await insertBackupRows(db, table, rows);
     }
     await importBillingRows(db, parsed.tables.app_billing_record);
     await db.execAsync('COMMIT;');
@@ -5782,7 +5805,7 @@ export async function createGroup(
   currency?: string,
 ): Promise<number> {
   if (!isTestGroup && (!Number.isInteger(reservedGroupNumber) || reservedGroupNumber! < GROUP_START || reservedGroupNumber! > GROUP_END)) {
-    throw new Error('A Cloudflare-reserved production group number is required.');
+    throw new Error('A cloud-reserved production group number is required.');
   }
 
   const db = await getDatabase();
@@ -5915,12 +5938,12 @@ export async function registerGroupWithCloudflare(input: {
     { method: 'POST', body: { groupName, district, country } },
   );
   if (!reservation.ok || !Number.isInteger(reservation.groupNumber) || !reservation.groupId) {
-    throw new Error('Cloudflare did not return a valid production group reservation.');
+    throw new Error('The cloud did not return a valid production group reservation.');
   }
 
   const groupId = await createGroup(groupName, district, country, false, reservation.groupNumber, reservation.groupId, input.currency);
   const group = await getGroupById(groupId);
-  if (!group) throw new Error('Cloudflare reserved the group number, but the local group could not be loaded. Contact support; do not register again.');
+  if (!group) throw new Error('The cloud reserved the group number, but the local group could not be loaded. Contact support; do not register again.');
   return group;
 }
 

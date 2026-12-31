@@ -2,7 +2,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as MailComposer from 'expo-mail-composer';
 import * as SecureStore from 'expo-secure-store';
 import { getCloudflareAccessToken, getCloudflareSessionGroupId } from '../services/cloudflareApi';
-import { uploadGroupDatabaseBackupToCloud } from '../screens/backup';
+import { uploadGroupDatabaseBackupToCloud, type BackupProgress } from '../screens/backup';
 import {
   createDatabaseBackup,
   createGroupDatabaseBackup,
@@ -57,7 +57,7 @@ export async function setAutomaticCloudBackupConsent(
 ): Promise<{ success: boolean; message: string }> {
   try {
     await SecureStore.setItemAsync(AUTO_BACKUP_CONSENT_KEY, consent ? 'true' : 'false');
-    return { success: true, message: consent ? 'Automatic Cloudflare backup enabled.' : 'Automatic cloud backup disabled.' };
+    return { success: true, message: consent ? 'Automatic cloud backup enabled.' : 'Automatic cloud backup disabled.' };
   } catch (error) {
     return { success: false, message: error instanceof Error ? error.message : 'Could not save backup consent.' };
   }
@@ -71,7 +71,7 @@ export async function saveAutomaticCloudBackupPassphrase(
   await SecureStore.setItemAsync(AUTO_BACKUP_PASSPHRASE_KEY, value);
 }
 
-export async function runAutomaticCloudBackup(_force = false): Promise<{
+export async function runAutomaticCloudBackup(_force = false, onProgress?: BackupProgress): Promise<{
   success: boolean;
   skipped: boolean;
   message: string;
@@ -87,25 +87,25 @@ export async function runAutomaticCloudBackup(_force = false): Promise<{
       getCloudflareSessionGroupId(),
       SecureStore.getItemAsync(AUTO_BACKUP_PASSPHRASE_KEY),
     ]);
-    if (!token) throw new Error('Cloudflare administrator session is missing. Sign in again.');
-    if (!cloudGroupId) throw new Error('Cloudflare group identity is missing. Sign in again.');
+    if (!token) throw new Error('Cloud administrator session is missing. Sign in again.');
+    if (!cloudGroupId) throw new Error('Cloud group identity is missing. Sign in again.');
     if (!passphrase || passphrase.length < 12) throw new Error('Automatic backup passphrase is missing. Enter it in Backup & Restore.');
 
     // The Worker group identity is expected to end in the group's four-digit KYA number.
     const match = cloudGroupId.match(/(\d{4})$/);
-    if (!match) throw new Error('Cannot match the Cloudflare account to a local KYA group.');
+    if (!match) throw new Error('Cannot match the cloud account to a local KYA group.');
     const groupNumber = match[1];
     const groups = await getAllGroups();
     const group = groups.find((item) => String(item.group_number).replace(/^KYA\s*/i, '').padStart(4, '0') === groupNumber);
     if (!group) throw new Error(`Local group KYA ${groupNumber} was not found. No backup was uploaded.`);
 
-    const result = await uploadGroupDatabaseBackupToCloud(group.id, passphrase);
-    if (!result.success) throw new Error(result.error || result.message || 'Cloudflare did not confirm the upload.');
+    const result = await uploadGroupDatabaseBackupToCloud(group.id, passphrase, onProgress);
+    if (!result.success) throw new Error(result.error || result.message || 'The cloud did not confirm the upload.');
 
     return { success: true, skipped: false, message: result.message };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown automatic backup error.';
-    return { success: false, skipped: false, message: 'Automatic Cloudflare backup failed; it will be retried.', error: message };
+    return { success: false, skipped: false, message: 'Automatic cloud backup failed; it will be retried.', error: message };
   }
 }
 
@@ -165,34 +165,17 @@ function parseAndValidateBackup(contents: string): BackupEnvelope {
   return backup as BackupEnvelope;
 }
 
+// The file name carries the creation time (ebadsave_backup_YYYYMMDDTHHMMSSZ.json), so the
+// newest files are found by name without opening and parsing each backup.
 async function pruneLocalBackupFiles(keep = MAX_LOCAL_BACKUP_FILES): Promise<void> {
   const directory = getDocumentsDirectory();
   const names = await FileSystem.readDirectoryAsync(directory);
-  const candidates = names.filter(
-    (name) => name.startsWith('ebadsave_backup_') && name.endsWith('.json'),
-  );
-
-  const details = await Promise.all(
-    candidates.map(async (name) => {
-      const path = `${directory}${name}`;
-      let createdAt = 0;
-      try {
-        const contents = await FileSystem.readAsStringAsync(path, {
-          encoding: FileSystem.EncodingType.UTF8,
-        });
-        const parsed = JSON.parse(contents) as { created_at?: string };
-        createdAt = parsed.created_at ? new Date(parsed.created_at).getTime() : 0;
-      } catch {
-        // Invalid/legacy files sort behind valid backups.
-      }
-      if (!Number.isFinite(createdAt)) createdAt = 0;
-      return { name, path, createdAt };
-    }),
-  );
-
-  details.sort((a, b) => b.createdAt - a.createdAt || b.name.localeCompare(a.name));
-  for (const oldBackup of details.slice(Math.max(0, keep))) {
-    await FileSystem.deleteAsync(oldBackup.path, { idempotent: true });
+  const oldNames = names
+    .filter((name) => name.startsWith('ebadsave_backup_') && name.endsWith('.json'))
+    .sort((a, b) => b.localeCompare(a))
+    .slice(Math.max(0, keep));
+  for (const name of oldNames) {
+    await FileSystem.deleteAsync(`${directory}${name}`, { idempotent: true });
   }
 }
 
@@ -249,11 +232,13 @@ export async function exportDatabaseBackup(): Promise<{
   message: string;
   filePath?: string;
   fileName?: string;
+  fileSize?: number;
+  /** The backup as read back from the saved file, so callers need not read it again. */
+  backup?: BackupEnvelope;
   error?: string;
 }> {
   try {
     const json = await createDatabaseBackup();
-    parseAndValidateBackup(json);
 
     const now = new Date();
     const fileName = `ebadsave_backup_${makeTimestamp()}.json`;
@@ -267,11 +252,11 @@ export async function exportDatabaseBackup(): Promise<{
       throw new Error('The backup file could not be verified after saving.');
     }
 
-    // FIXED: this block previously contained a stray "const".
+    // Read the saved file back once and check it.
     const savedContents = await FileSystem.readAsStringAsync(filePath, {
       encoding: FileSystem.EncodingType.UTF8,
     });
-    parseAndValidateBackup(savedContents);
+    const backup = parseAndValidateBackup(savedContents);
     await pruneLocalBackupFiles(MAX_LOCAL_BACKUP_FILES);
 
     return {
@@ -279,6 +264,8 @@ export async function exportDatabaseBackup(): Promise<{
       message: `Verified local database backup created at ${now.toLocaleString()}. Only the two newest local backup files are retained.`,
       filePath,
       fileName,
+      fileSize: Number(info.size),
+      backup,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown backup error.';
