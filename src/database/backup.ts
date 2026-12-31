@@ -1,7 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import * as MailComposer from 'expo-mail-composer';
 import * as SecureStore from 'expo-secure-store';
-import { getCloudflareAccessToken, getCloudflareSessionGroupId } from '../services/cloudflareApi';
+import { getCloudflareSessionGroupId } from '../services/cloudflareApi';
 import { uploadGroupDatabaseBackupToCloud, type BackupProgress } from '../screens/backup';
 import {
   createDatabaseBackup,
@@ -47,6 +47,7 @@ const REQUIRED_BACKUP_TABLES = [
 
 const AUTO_BACKUP_CONSENT_KEY = 'ebadsave_auto_cloud_backup_consent';
 const AUTO_BACKUP_PASSPHRASE_KEY = 'ebadsave_auto_cloud_backup_passphrase';
+const AUTO_BACKUP_GROUP_KEY = 'ebadsave_auto_cloud_backup_group';
 
 export async function getAutomaticCloudBackupConsent(): Promise<boolean> {
   return (await SecureStore.getItemAsync(AUTO_BACKUP_CONSENT_KEY)) === 'true';
@@ -63,12 +64,20 @@ export async function setAutomaticCloudBackupConsent(
   }
 }
 
+export async function getSavedCloudBackupPassphrase(): Promise<string> {
+  return (await SecureStore.getItemAsync(AUTO_BACKUP_PASSPHRASE_KEY)) ?? '';
+}
+
 export async function saveAutomaticCloudBackupPassphrase(
   passphrase: string,
+  groupNumber?: string | number,
 ): Promise<void> {
   const value = passphrase.trim();
   if (value.length < 12) throw new Error('Cloud backup passphrase must contain at least 12 characters.');
   await SecureStore.setItemAsync(AUTO_BACKUP_PASSPHRASE_KEY, value);
+  if (groupNumber !== undefined) {
+    await SecureStore.setItemAsync(AUTO_BACKUP_GROUP_KEY, String(groupNumber).replace(/^KYA\s*/i, ''));
+  }
 }
 
 export async function runAutomaticCloudBackup(_force = false, onProgress?: BackupProgress): Promise<{
@@ -82,22 +91,21 @@ export async function runAutomaticCloudBackup(_force = false, onProgress?: Backu
       return { success: true, skipped: true, message: 'Automatic cloud backup is disabled.' };
     }
 
-    const [token, cloudGroupId, passphrase] = await Promise.all([
-      getCloudflareAccessToken(),
+    const [savedGroup, cloudGroupId, passphrase] = await Promise.all([
+      SecureStore.getItemAsync(AUTO_BACKUP_GROUP_KEY),
       getCloudflareSessionGroupId(),
       SecureStore.getItemAsync(AUTO_BACKUP_PASSPHRASE_KEY),
     ]);
-    if (!token) throw new Error('Cloud administrator session is missing. Sign in again.');
-    if (!cloudGroupId) throw new Error('Cloud group identity is missing. Sign in again.');
     if (!passphrase || passphrase.length < 12) throw new Error('Automatic backup passphrase is missing. Enter it in Backup & Restore.');
 
-    // The Worker group identity is expected to end in the group's four-digit KYA number.
-    const match = cloudGroupId.match(/(\d{4})$/);
-    if (!match) throw new Error('Cannot match the cloud account to a local KYA group.');
-    const groupNumber = match[1];
+    // The group chosen on the backup screen; older setups fall back to the cloud
+    // session's group, or to the only group on the phone.
     const groups = await getAllGroups();
-    const group = groups.find((item) => String(item.group_number).replace(/^KYA\s*/i, '').padStart(4, '0') === groupNumber);
-    if (!group) throw new Error(`Local group KYA ${groupNumber} was not found. No backup was uploaded.`);
+    const groupNumber = savedGroup ?? cloudGroupId?.match(/(\d{4})$/)?.[1];
+    const group = groupNumber
+      ? groups.find((item) => String(item.group_number).replace(/^KYA\s*/i, '').padStart(4, '0') === groupNumber)
+      : groups.length === 1 ? groups[0] : undefined;
+    if (!group) throw new Error('Choose the group to back up in Backup & Restore. No backup was uploaded.');
 
     const result = await uploadGroupDatabaseBackupToCloud(group.id, passphrase, onProgress);
     if (!result.success) throw new Error(result.error || result.message || 'The cloud did not confirm the upload.');
