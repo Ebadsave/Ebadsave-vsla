@@ -64,7 +64,7 @@ async function readResponse(response: Response): Promise<unknown> {
     return JSON.parse(raw) as unknown;
   } catch {
     throw new CloudflareApiError(
-      'Cloudflare returned an invalid response.',
+      'The cloud returned an invalid response.',
       response.status,
     );
   }
@@ -96,7 +96,7 @@ function getGroupIdFromAccessToken(token: string): string {
     return claims.groupId;
   } catch {
     throw new CloudflareApiError(
-      'Cloudflare returned an unreadable access token.',
+      'The cloud returned an unreadable access token.',
       502,
       'invalid_access_token',
     );
@@ -141,7 +141,7 @@ export async function cloudflareRequest<T = CloudflareJson>(
 
     if (options.authenticated && !token) {
       throw new CloudflareApiError(
-        'Sign in to Cloudflare before performing this operation.',
+        'Sign in to the cloud before performing this operation.',
         401,
         'missing_access_token',
       );
@@ -170,7 +170,7 @@ export async function cloudflareRequest<T = CloudflareJson>(
       throw new CloudflareApiError(
         typeof data.error === 'string'
           ? data.error
-          : `Cloudflare request failed (${response.status}).`,
+          : `Cloud request failed (${response.status}).`,
         response.status,
         typeof data.code === 'string' ? data.code : undefined,
         payload,
@@ -183,14 +183,14 @@ export async function cloudflareRequest<T = CloudflareJson>(
 
     if (error instanceof Error && error.name === 'AbortError') {
       throw new CloudflareApiError(
-        'Cloudflare request timed out. Check your connection and try again.',
+        'Cloud request timed out. Check your connection and try again.',
         408,
         'timeout',
       );
     }
 
     throw new CloudflareApiError(
-      'Could not reach Cloudflare. Check your internet connection and try again.',
+      'Could not reach the cloud. Check your internet connection and try again.',
       0,
       'network_error',
     );
@@ -236,7 +236,7 @@ export async function signInMemberToCloudflare(
 
   if (!result.accessToken || result.tokenType !== 'Bearer') {
     throw new CloudflareApiError(
-      'Cloudflare did not return a valid sign-in session.',
+      'The cloud did not return a valid sign-in session.',
       502,
       'invalid_login_response',
       result,
@@ -261,7 +261,7 @@ export async function getMyRemotePassbook(): Promise<RemoteMemberPassbook> {
 
   if (!memberToken) {
     throw new CloudflareApiError(
-      'Sign in to Cloudflare before performing this operation.',
+      'Sign in to the cloud before performing this operation.',
       401,
       'missing_access_token',
     );
@@ -279,7 +279,7 @@ export async function getMyRemotePassbook(): Promise<RemoteMemberPassbook> {
     !Array.isArray(result.passbook.transactions)
   ) {
     throw new CloudflareApiError(
-      'Cloudflare returned an incomplete passbook.',
+      'The cloud returned an incomplete passbook.',
       502,
       'invalid_passbook_response',
       result,
@@ -294,7 +294,7 @@ export async function saveCloudflareSession(
   groupId: string,
 ): Promise<void> {
   if (!accessToken || !groupId) {
-    throw new Error('Cloudflare session details are incomplete.');
+    throw new Error('Cloud session details are incomplete.');
   }
 
   await SecureStore.setItemAsync(
@@ -422,7 +422,7 @@ export async function submitRemoteMemberRegistration(
     result.status !== 'pending'
   ) {
     throw new CloudflareApiError(
-      'Cloudflare did not confirm the pending registration.',
+      'The cloud did not confirm the pending registration.',
       502,
       'invalid_registration_response',
       result,
@@ -469,7 +469,7 @@ export async function approveRemoteMemberRegistration(
     typeof result.memberNumber !== 'string'
   ) {
     throw new CloudflareApiError(
-      'Cloudflare did not confirm member approval.',
+      'The cloud did not confirm member approval.',
       502,
       'invalid_approval_response',
       result,
@@ -497,7 +497,7 @@ export async function rejectRemoteMemberRegistration(
 
   if (result.ok !== true || result.status !== 'rejected') {
     throw new CloudflareApiError(
-      'Cloudflare did not confirm application rejection.',
+      'The cloud did not confirm application rejection.',
       502,
       'invalid_rejection_response',
       result,

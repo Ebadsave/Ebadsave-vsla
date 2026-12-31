@@ -129,7 +129,7 @@ async function upload(groupId: number): Promise<SyncResult> {
         const response = await post<{ ok?: boolean; skippedMemberNumbers?: string[] }>(
           CLOUDFLARE_ENDPOINTS.syncPassbook, { groupSummary: snapshot.groupSummary, members: batch },
         );
-        if (response.ok !== true) throw new Error('Cloudflare did not confirm the synchronisation.');
+        if (response.ok !== true) throw new Error('The cloud did not confirm the synchronisation.');
         updated += batch.length - (response.skippedMemberNumbers?.length ?? 0);
       } catch (error) {
         failure = error;
