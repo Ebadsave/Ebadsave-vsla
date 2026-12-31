@@ -17,6 +17,7 @@ import {
   restoreCloudGroupDatabaseBackup,
   type CloudBackupFileInfo,
 } from './backup';
+import BackupProgressBar from '../components/BackupProgressBar';
 
 function normalizeGroupNumber(input: string): string {
   const digits = input.replace(/\D/g, '');
@@ -38,6 +39,7 @@ export default function CloudRecoveryScreen() {
   const [backups, setBackups] = useState<CloudBackupFileInfo[]>([]);
   const [selectedBackup, setSelectedBackup] = useState<CloudBackupFileInfo | null>(null);
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<{ percent: number; label: string } | null>(null);
   const [error, setError] = useState('');
 
   const groupDigits = normalizeGroupNumber(groupCode);
@@ -85,6 +87,7 @@ export default function CloudRecoveryScreen() {
         selectedBackup,
         recoveryPassphrase,
         groupDigits,
+        (percent, label) => setProgress({ percent, label }),
       );
       if (!result.success) throw new Error(result.error || result.message);
       Alert.alert('Recovery complete', result.message, [
@@ -94,6 +97,7 @@ export default function CloudRecoveryScreen() {
       setError(e instanceof Error ? e.message : 'Could not restore this backup. No data was changed.');
     } finally {
       setLoading(false);
+      setProgress(null);
     }
   };
 
@@ -129,7 +133,7 @@ export default function CloudRecoveryScreen() {
     <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <Text style={styles.title}>Cloud Recovery</Text>
-        <Text style={styles.subtitle}>Step {step} of 3 · Encrypted Cloudflare backup</Text>
+        <Text style={styles.subtitle}>Step {step} of 3 · Encrypted cloud backup</Text>
 
         {step === 1 && (
           <View>
@@ -151,7 +155,7 @@ export default function CloudRecoveryScreen() {
           <View>
             <Text style={styles.label}>STEP 2 — Sign-in and backup passphrase</Text>
             <Text style={styles.help}>
-              Finding backups requires an active Cloudflare administrator session for {displayGroup}. Sign in from Data Backup &amp; Restore first. Then enter the passphrase used when the backup was created.
+              Finding backups requires an active cloud administrator session for {displayGroup}. Sign in from Data Backup &amp; Restore first. Then enter the passphrase used when the backup was created.
             </Text>
             <TextInput
               style={styles.input}
@@ -197,6 +201,7 @@ export default function CloudRecoveryScreen() {
 
         {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
         {loading && <ActivityIndicator accessibilityLabel="Working" color="#16a34a" style={styles.spinner} />}
+        {progress && <BackupProgressBar percent={progress.percent} label={progress.label} />}
 
         <View style={styles.navRow}>
           <TouchableOpacity style={[styles.btn, styles.back]} onPress={goBack} disabled={loading}>

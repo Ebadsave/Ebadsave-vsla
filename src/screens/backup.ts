@@ -6,6 +6,7 @@ import {
   restoreGroupDatabaseBackup,
 } from '../database/database';
 import { CLOUDFLARE_API_BASE_URL } from '../config/cloudflare';
+import { pbkdf2Sha256 } from '../services/fastPbkdf2';
 import {
   clearCloudflareSession,
   getCloudflareAccessToken,
@@ -28,6 +29,20 @@ const REQUIRED_BACKUP_TABLES = [
 
 const CLOUD_BACKUP_VERSION = 1;
 const PBKDF2_ITERATIONS = 120_000;
+
+export type BackupProgress = (percent: number, label: string) => void;
+
+// Reports the percentage, then waits a moment so the screen can draw it before the next heavy step.
+async function report(onProgress: BackupProgress | undefined, percent: number, label: string): Promise<void> {
+  if (!onProgress) return;
+  onProgress(percent, label);
+  await new Promise<void>((resolve) => setTimeout(resolve, 30));
+}
+
+// Maps one key step (0 to 1) onto its share of the whole bar.
+function keyProgress(onProgress: BackupProgress | undefined, from: number, to: number, label: string) {
+  return (fraction: number) => onProgress?.(Math.round(from + (to - from) * fraction), label);
+}
 
 export interface CloudBackupFileInfo {
   objectId: string;
@@ -130,23 +145,24 @@ function randomBytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function deriveEncryptionKey(passphrase: string, saltHex: string): CryptoJS.lib.WordArray {
-  return CryptoJS.PBKDF2(passphrase, CryptoJS.enc.Hex.parse(saltHex), {
-    keySize: 256 / 32,
-    iterations: PBKDF2_ITERATIONS,
-    hasher: CryptoJS.algo.SHA256,
-  });
+function deriveEncryptionKey(
+  passphrase: string,
+  saltHex: string,
+  onFraction?: (fraction: number) => void,
+): Promise<CryptoJS.lib.WordArray> {
+  return pbkdf2Sha256(passphrase, CryptoJS.enc.Hex.parse(saltHex), PBKDF2_ITERATIONS, onFraction);
 }
 
-function deriveAuthenticationKey(passphrase: string, saltHex: string): CryptoJS.lib.WordArray {
-  return CryptoJS.PBKDF2(
+function deriveAuthenticationKey(
+  passphrase: string,
+  saltHex: string,
+  onFraction?: (fraction: number) => void,
+): Promise<CryptoJS.lib.WordArray> {
+  return pbkdf2Sha256(
     passphrase,
     CryptoJS.enc.Utf8.parse(`Ebadsave-HMAC:${saltHex}`),
-    {
-      keySize: 256 / 32,
-      iterations: PBKDF2_ITERATIONS,
-      hasher: CryptoJS.algo.SHA256,
-    },
+    PBKDF2_ITERATIONS,
+    onFraction,
   );
 }
 
@@ -173,11 +189,14 @@ function constantTimeEquals(left: string, right: string): boolean {
 async function encryptBackupForCloud(
   contents: string,
   passphraseInput: string,
+  onProgress?: BackupProgress,
 ): Promise<EncryptedCloudEnvelope> {
   const passphrase = requirePassphrase(passphraseInput);
   const salt = randomBytesToHex(await Crypto.getRandomBytesAsync(16));
   const iv = randomBytesToHex(await Crypto.getRandomBytesAsync(16));
-  const key = deriveEncryptionKey(passphrase, salt);
+  await report(onProgress, 5, 'Securing backup');
+  const key = await deriveEncryptionKey(passphrase, salt, keyProgress(onProgress, 5, 40, 'Securing backup'));
+  await report(onProgress, 40, 'Encrypting records');
 
   const encrypted = CryptoJS.AES.encrypt(contents, key, {
     iv: CryptoJS.enc.Hex.parse(iv),
@@ -195,11 +214,12 @@ async function encryptBackupForCloud(
     ciphertext: encrypted.toString(),
   };
 
+  await report(onProgress, 45, 'Sealing backup');
   return {
     ...unsignedEnvelope,
     mac: CryptoJS.HmacSHA256(
       authenticatedPayload(unsignedEnvelope),
-      deriveAuthenticationKey(passphrase, salt),
+      await deriveAuthenticationKey(passphrase, salt, keyProgress(onProgress, 45, 80, 'Sealing backup')),
     ).toString(CryptoJS.enc.Hex),
   };
 }
@@ -246,7 +266,11 @@ function validateEncryptedEnvelope(
   }
 }
 
-function decryptCloudBackup(encryptedContents: string, passphraseInput: string): string {
+async function decryptCloudBackup(
+  encryptedContents: string,
+  passphraseInput: string,
+  onProgress?: BackupProgress,
+): Promise<string> {
   const passphrase = requirePassphrase(passphraseInput);
   let parsedEnvelope: unknown;
 
@@ -272,7 +296,7 @@ function decryptCloudBackup(encryptedContents: string, passphraseInput: string):
 
   const expectedMac = CryptoJS.HmacSHA256(
     authenticatedPayload(unsignedEnvelope),
-    deriveAuthenticationKey(passphrase, envelope.salt),
+    await deriveAuthenticationKey(passphrase, envelope.salt, keyProgress(onProgress, 10, 45, 'Checking passphrase')),
   ).toString(CryptoJS.enc.Hex);
 
   if (!constantTimeEquals(expectedMac.toLowerCase(), envelope.mac.toLowerCase())) {
@@ -283,11 +307,12 @@ function decryptCloudBackup(encryptedContents: string, passphraseInput: string):
     );
   }
 
+  await report(onProgress, 45, 'Unlocking backup');
   let plaintext = '';
   try {
     plaintext = CryptoJS.AES.decrypt(
       envelope.ciphertext,
-      deriveEncryptionKey(passphrase, envelope.salt),
+      await deriveEncryptionKey(passphrase, envelope.salt, keyProgress(onProgress, 45, 80, 'Unlocking backup')),
       {
         iv: CryptoJS.enc.Hex.parse(envelope.iv),
         mode: CryptoJS.mode.CBC,
@@ -323,7 +348,7 @@ function decodeJwtPayload(token: string): JwtPayload {
       ).join(''),
     )) as JwtPayload;
   } catch {
-    throw new Error('Cloudflare returned an unreadable login token.');
+    throw new Error('The cloud returned an unreadable login token.');
   }
 }
 
@@ -334,7 +359,7 @@ async function cloudflareBinaryRequest(
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
   const token = await getCloudflareAccessToken();
-  if (!token) throw new Error('Sign in to Cloudflare before performing this operation.');
+  if (!token) throw new Error('Sign in to the cloud before performing this operation.');
 
   const response = await fetch(`${CLOUDFLARE_API_BASE_URL}${path}`, {
     method,
@@ -346,7 +371,7 @@ async function cloudflareBinaryRequest(
   });
 
   if (!response.ok) {
-    let message = `Cloudflare request failed (${response.status}).`;
+    let message = `Cloud request failed (${response.status}).`;
     try {
       const payload = await response.json() as { error?: string; message?: string };
       if (payload.message) message = payload.message;
@@ -370,10 +395,10 @@ function utf8ToBytes(value: string): Uint8Array {
 
 async function assertCloudflareGroupMatches(groupNumber: string): Promise<string> {
   const cloudGroupId = await getCloudflareSessionGroupId();
-  if (!cloudGroupId) throw new Error('Cloudflare group session is missing. Sign in again.');
+  if (!cloudGroupId) throw new Error('Cloud group session is missing. Sign in again.');
   const match = cloudGroupId.match(/(\d{4})$/);
   if (!match || match[1] !== groupNumber) {
-    throw new Error('The signed-in Cloudflare administrator does not belong to this group.');
+    throw new Error('The signed-in cloud administrator does not belong to this group.');
   }
   return cloudGroupId;
 }
@@ -431,7 +456,7 @@ export async function signInCloudflareBackupAdmin(
 
   if (!response.ok || !payload.accessToken) {
     throw new Error(
-      payload.message || payload.error || `Cloudflare sign-in failed (${response.status}).`,
+      payload.message || payload.error || `Cloud sign-in failed (${response.status}).`,
     );
   }
 
@@ -501,8 +526,10 @@ export async function exportGroupDatabaseBackup(groupId: number): Promise<{
 export async function uploadGroupDatabaseBackupToCloud(
   groupId: number,
   passphrase: string,
+  onProgress?: BackupProgress,
 ): Promise<{ success: boolean; message: string; error?: string }> {
   try {
+    await report(onProgress, 1, 'Reading records');
     const json = await createGroupDatabaseBackup(groupId);
     const backup = parseAndValidateBackup(json);
     if (!backup.group_number) throw new Error('The group backup has no KYA group identity.');
@@ -511,9 +538,11 @@ export async function uploadGroupDatabaseBackupToCloud(
     if (!/^\d{4}$/.test(groupNumber)) throw new Error('The group number in the backup is invalid.');
 
     const cloudGroupId = await assertCloudflareGroupMatches(groupNumber);
-    const envelope = await encryptBackupForCloud(json, passphrase);
+    const envelope = await encryptBackupForCloud(json, passphrase, onProgress);
+    await report(onProgress, 80, 'Packing backup');
     const bytes = utf8ToBytes(JSON.stringify(envelope));
 
+    await report(onProgress, 85, 'Backing up to cloud');
     const response = await cloudflareBinaryRequest('/v1/backups', 'POST', bytes, {
       'content-type': 'application/octet-stream',
       'x-backup-encrypted': 'true',
@@ -523,19 +552,20 @@ export async function uploadGroupDatabaseBackupToCloud(
     });
 
     const result = await response.json() as { backupId?: string; bytes?: number };
-    if (!result.backupId) throw new Error('Cloudflare did not confirm the backup upload.');
+    if (!result.backupId) throw new Error('The cloud did not confirm the backup upload.');
     if (typeof result.bytes === 'number' && result.bytes !== bytes.byteLength) {
       throw new Error(
-        'Cloudflare confirmed an unexpected backup size. The uploaded backup may be incomplete.',
+        'The cloud confirmed an unexpected backup size. The uploaded backup may be incomplete.',
       );
     }
 
+    await report(onProgress, 100, 'Backup complete');
     return {
       success: true,
-      message: `Encrypted group backup uploaded and confirmed by Cloudflare (${result.bytes ?? bytes.length} bytes).`,
+      message: `Encrypted group backup uploaded and confirmed by the cloud (${result.bytes ?? bytes.length} bytes).`,
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown Cloudflare backup error.';
+    const message = error instanceof Error ? error.message : 'Unknown cloud backup error.';
     return { success: false, message: 'Cloud backup failed.', error: message };
   }
 }
@@ -580,7 +610,7 @@ export async function listCloudGroupBackups(
       backups,
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown Cloudflare list error.';
+    const message = error instanceof Error ? error.message : 'Unknown cloud list error.';
     return { success: false, message: 'Could not list cloud backups.', backups: [], error: message };
   }
 }
@@ -589,6 +619,7 @@ export async function restoreCloudGroupDatabaseBackup(
   backup: CloudBackupFileInfo,
   passphrase: string,
   expectedGroupNumber: string,
+  onProgress?: BackupProgress,
 ): Promise<{ success: boolean; message: string; error?: string }> {
   try {
     const normalizedGroup = normalizeGroupNumber(expectedGroupNumber);
@@ -596,6 +627,7 @@ export async function restoreCloudGroupDatabaseBackup(
       throw new Error('Enter a valid group number, for example 2010 or KYA2010.');
     }
 
+    await report(onProgress, 1, 'Downloading backup');
     const response = await cloudflareBinaryRequest(
       `/v1/backups/${encodeURIComponent(backup.objectId)}`,
       'GET',
@@ -603,7 +635,7 @@ export async function restoreCloudGroupDatabaseBackup(
 
     const encryptedBytes = new Uint8Array(await response.arrayBuffer());
     if (encryptedBytes.byteLength === 0) {
-      throw new Error('Cloudflare returned an empty backup file. No data was changed.');
+      throw new Error('The cloud returned an empty backup file. No data was changed.');
     }
 
     // The list endpoint records the original upload size. Compare it before
@@ -618,8 +650,10 @@ export async function restoreCloudGroupDatabaseBackup(
       );
     }
 
+    await report(onProgress, 10, 'Checking passphrase');
     const encryptedContents = bytesToUtf8(encryptedBytes);
-    const plaintext = decryptCloudBackup(encryptedContents, passphrase);
+    const plaintext = await decryptCloudBackup(encryptedContents, passphrase, onProgress);
+    await report(onProgress, 80, 'Checking records');
     const parsed = parseAndValidateBackup(plaintext);
 
     const actualGroup = normalizeGroupNumber(String(parsed.group_number ?? ''));
@@ -629,7 +663,11 @@ export async function restoreCloudGroupDatabaseBackup(
       throw new Error('The downloaded backup belongs to a different group. No data was changed.');
     }
 
-    await restoreGroupDatabaseBackup(plaintext, expectedGroupNumberOnly);
+    await report(onProgress, 85, 'Writing records');
+    await restoreGroupDatabaseBackup(plaintext, expectedGroupNumberOnly, (done, total) => {
+      onProgress?.(85 + Math.floor((14 * done) / Math.max(1, total)), 'Writing records');
+    });
+    await report(onProgress, 100, 'Restore complete');
     return {
       success: true,
       message: `Group ${normalizedGroup} was restored and its backup integrity was verified.`,

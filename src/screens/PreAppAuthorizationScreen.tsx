@@ -244,8 +244,8 @@ export default function PreAppAuthorizationScreen({ navigation }: Props) {
         Alert.alert(
           getAuthText().authSuccess,
           credential
-            ? `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. Your Cloudflare recovery credential has been saved for cloud restore on a replacement phone.`
-            : `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. No Cloudflare recovery credential was needed on this phone.`,
+            ? `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. Your cloud recovery credential has been saved for cloud restore on a replacement phone.`
+            : `${getAuthText().authSuccessMessage}\n\nVerified against this phone's SQLite records. No cloud recovery credential was needed on this phone.`,
           [{
             text: getAuthText().continue,
             onPress: () => navigation.reset({ index: 0, routes: [{ name: 'Home' }] }),

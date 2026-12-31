@@ -327,19 +327,9 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
         throw new Error(result.error || result.message || 'The backup could not be verified.');
       }
 
-      const info = await FileSystem.getInfoAsync(result.filePath);
-      if (!info.exists || !('size' in info) || Number(info.size) <= 0) {
-        throw new Error('The backup file is missing or empty. The meeting cannot be closed.');
-      }
-
-      const contents = await FileSystem.readAsStringAsync(result.filePath, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      const parsed = JSON.parse(contents) as {
-        version?: number;
-        created_at?: string;
-        tables?: Record<string, unknown>;
-      };
+      // Already read back from the saved file and checked by the exporter.
+      const parsed = result.backup;
+      if (!parsed) throw new Error('The backup could not be verified. The meeting cannot be closed.');
       const meetings = parsed.tables?.group_meetings;
       if (
         parsed.version !== 1 ||
@@ -355,7 +345,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
         createdAt: new Date().toISOString(),
         filePath: result.filePath,
         fileName: result.fileName,
-        fileSize: Number(info.size),
+        fileSize: Number(result.fileSize),
       };
       setBackupReceipt(receipt);
       Alert.alert(

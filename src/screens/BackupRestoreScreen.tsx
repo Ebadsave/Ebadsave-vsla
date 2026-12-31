@@ -35,6 +35,7 @@ import {
   signOutCloudflareBackupAdmin,
   type CloudBackupFileInfo,
 } from './backup';
+import BackupProgressBar from '../components/BackupProgressBar';
 
 // =========================================================
 // HELPERS
@@ -64,6 +65,13 @@ export default function BackupRestoreScreen() {
   const navigation = useNavigation<any>();
 
   const [groupCloudBusy, setGroupCloudBusy] = useState(false);
+
+  // Which action is running, so the bar shows under the button that was pressed.
+  const [progress, setProgress] = useState<{
+    place: 'restore' | 'backup' | 'auto';
+    percent: number;
+    label: string;
+  } | null>(null);
 
   const [cloudBackupConsent, setCloudBackupConsent] =
     useState<boolean | null>(null);
@@ -112,7 +120,7 @@ export default function BackupRestoreScreen() {
 
       setCloudBackupStatus(
         enabled
-          ? 'Automatic encrypted Cloudflare backups are enabled.'
+          ? 'Automatic encrypted cloud backups are enabled.'
           : 'Automatic cloud backups are currently disabled.',
       );
     } catch (error) {
@@ -145,7 +153,7 @@ export default function BackupRestoreScreen() {
 
         if (!cloudNumber) {
           console.warn(
-            'Could not extract group number from Cloudflare session:',
+            'Could not extract group number from cloud session:',
             cloudGroupId,
           );
 
@@ -240,18 +248,19 @@ export default function BackupRestoreScreen() {
       await loadGroups();
 
       Alert.alert(
-        'Cloudflare Connected',
+        'Cloud Connected',
         'Group administrator authenticated successfully. You can now access the group cloud backups.',
       );
     } catch (error) {
       Alert.alert(
-        'Cloudflare Sign-in Failed',
+        'Cloud Sign-in Failed',
         error instanceof Error
           ? error.message
           : 'Administrator authentication failed.',
       );
     } finally {
       setGroupCloudBusy(false);
+      setProgress(null);
     }
   };
 
@@ -269,7 +278,7 @@ export default function BackupRestoreScreen() {
 
       Alert.alert(
         'Signed Out',
-        'Cloudflare administrator signed out successfully.',
+        'Cloud administrator signed out successfully.',
       );
     } catch (error) {
       Alert.alert(
@@ -280,6 +289,7 @@ export default function BackupRestoreScreen() {
       );
     } finally {
       setGroupCloudBusy(false);
+      setProgress(null);
     }
   };
 
@@ -316,7 +326,7 @@ export default function BackupRestoreScreen() {
 
       if (!cloudGroupId) {
         throw new Error(
-          'Cloudflare group session is missing. Sign in again.',
+          'Cloud group session is missing. Sign in again.',
         );
       }
 
@@ -325,7 +335,7 @@ export default function BackupRestoreScreen() {
 
       if (!cloudGroupNumber) {
         throw new Error(
-          'Could not identify the authenticated Cloudflare group.',
+          'Could not identify the authenticated cloud group.',
         );
       }
 
@@ -347,6 +357,7 @@ export default function BackupRestoreScreen() {
       }
 
       setSelectedGroupId(matchingGroup.id);
+      setProgress({ place: 'backup', percent: 0, label: 'Saving a copy on this phone' });
 
       const local = await exportGroupDatabaseBackup(
         matchingGroup.id,
@@ -359,6 +370,7 @@ export default function BackupRestoreScreen() {
       const result = await uploadGroupDatabaseBackupToCloud(
         matchingGroup.id,
         recoveryPassphrase,
+        (percent, label) => setProgress({ place: 'backup', percent, label }),
       );
 
       if (!result.success) {
@@ -378,6 +390,7 @@ export default function BackupRestoreScreen() {
       );
     } finally {
       setGroupCloudBusy(false);
+      setProgress(null);
     }
   };
 
@@ -452,6 +465,7 @@ export default function BackupRestoreScreen() {
       );
     } finally {
       setGroupCloudBusy(false);
+      setProgress(null);
     }
   };
 
@@ -491,7 +505,7 @@ export default function BackupRestoreScreen() {
 
     Alert.alert(
       'Restore Group Database',
-      `Restore KYA ${normalizedNumber} from this encrypted Cloudflare backup?\n\n` +
+      `Restore KYA ${normalizedNumber} from this encrypted cloud backup?\n\n` +
         'This is intended for restoring a group on a new phone where the group may not yet exist in local SQLite.\n\n' +
         'Existing local records must be protected by the restore implementation.',
       [
@@ -511,6 +525,7 @@ export default function BackupRestoreScreen() {
                   backup,
                   recoveryPassphrase,
                   normalizedNumber,
+                  (percent, label) => setProgress({ place: 'restore', percent, label }),
                 );
 
               if (!result.success) {
@@ -534,6 +549,7 @@ export default function BackupRestoreScreen() {
               );
             } finally {
               setGroupCloudBusy(false);
+              setProgress(null);
             }
           },
         },
@@ -597,7 +613,9 @@ export default function BackupRestoreScreen() {
           'Automatic encrypted cloud backup enabled. Starting the first backup.',
         );
 
-        const result = await runAutomaticCloudBackup(true);
+        const result = await runAutomaticCloudBackup(true, (percent, label) =>
+          setProgress({ place: 'auto', percent, label }),
+        );
 
         setCloudBackupStatus(result.message);
 
@@ -617,7 +635,7 @@ export default function BackupRestoreScreen() {
         setCloudBackupConsent(false);
 
         setCloudBackupStatus(
-          'Automatic Cloudflare backups have been disabled.',
+          'Automatic cloud backups have been disabled.',
         );
       }
     } catch (error) {
@@ -641,6 +659,7 @@ export default function BackupRestoreScreen() {
       );
     } finally {
       setChangingConsent(false);
+      setProgress(null);
     }
   };
 
@@ -679,7 +698,7 @@ export default function BackupRestoreScreen() {
         </Text>
 
         <Text style={styles.subtitle}>
-          Securely back up and restore your VSLA group using Cloudflare.
+          Securely back up and restore your VSLA group using the cloud.
         </Text>
       </View>
 
@@ -771,7 +790,7 @@ export default function BackupRestoreScreen() {
           ) : (
             <Text style={styles.buttonText}>
               {cloudAdminSignedIn
-                ? 'Sign Out of Cloudflare'
+                ? 'Sign Out of Cloud'
                 : 'Sign In as Group Administrator'}
             </Text>
           )}
@@ -841,7 +860,7 @@ export default function BackupRestoreScreen() {
 
         <Text style={styles.bodyText}>
           Enter the four-digit group number to locate encrypted backups
-          stored in Cloudflare.
+          stored in the cloud.
         </Text>
 
         <Text style={styles.label}>
@@ -882,6 +901,10 @@ export default function BackupRestoreScreen() {
             </Text>
           )}
         </TouchableOpacity>
+
+        {progress?.place === 'restore' && (
+          <BackupProgressBar percent={progress.percent} label={progress.label} />
+        )}
 
         <View style={styles.resultsContainer}>
           <Text style={styles.resultsTitle}>
@@ -998,18 +1021,26 @@ export default function BackupRestoreScreen() {
             </Text>
           )}
         </TouchableOpacity>
+
+        {progress?.place === 'backup' && (
+          <BackupProgressBar percent={progress.percent} label={progress.label} />
+        )}
       </View>
 
       {/* AUTOMATIC CLOUD BACKUP */}
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>
-          Automatic Cloudflare Backup
+          Automatic Cloud Backup
         </Text>
 
         <Text style={styles.bodyText}>
           {cloudBackupStatus}
         </Text>
+
+        {progress?.place === 'auto' && (
+          <BackupProgressBar percent={progress.percent} label={progress.label} />
+        )}
 
         <TouchableOpacity
           accessibilityRole="button"

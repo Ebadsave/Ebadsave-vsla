@@ -9,7 +9,7 @@ export default function CloudHomeScreen() {
     <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
       <Text style={styles.title}>Cloud Backup &amp; Restore</Text>
       <Text style={styles.subtitle}>
-        Create an encrypted backup or recover a group from an existing Cloudflare backup. Recovery needs the group's administrator session and backup passphrase.
+        Create an encrypted backup or recover a group from an existing cloud backup. Recovery needs the group's administrator session and backup passphrase.
       </Text>
 
       <TouchableOpacity
@@ -29,7 +29,7 @@ export default function CloudHomeScreen() {
       >
         <Text style={styles.buttonIcon}>💾</Text>
         <Text style={styles.buttonTitle}>Cloud Backup</Text>
-        <Text style={styles.buttonDesc}>Create an encrypted group backup and upload it to Cloudflare.</Text>
+        <Text style={styles.buttonDesc}>Create an encrypted group backup and back it up to the cloud.</Text>
       </TouchableOpacity>
 
       <View style={styles.navRow}>

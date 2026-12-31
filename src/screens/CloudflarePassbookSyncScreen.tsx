@@ -42,7 +42,7 @@ type MemberSyncState =
 
 type BatchOutcome = { response: SyncResponse } | { error: unknown };
 
-const OLD_WORKER_REASON = 'The Cloudflare Worker has not been updated yet. Redeploy it, then synchronise again.';
+const OLD_WORKER_REASON = 'The cloud service has not been updated yet. Redeploy it, then synchronise again.';
 
 const normalizeNumber = (value: string) => value.replace(/\s/g, '').toUpperCase();
 
@@ -99,7 +99,7 @@ async function uploadMemberRoster(snapshot: {
         timeoutMs: CLOUDFLARE_SYNC_TIMEOUT_MS,
         body: { groupSummary: snapshot.groupSummary, members: toRoster(snapshot.members) },
       });
-      if (response.ok !== true) throw new Error('Cloudflare did not confirm the member list.');
+      if (response.ok !== true) throw new Error('The cloud did not confirm the member list.');
       return response;
     } catch (error) {
       lastError = error;
@@ -111,7 +111,7 @@ async function uploadMemberRoster(snapshot: {
 
 const describeRosterFailure = (error: unknown): string => {
   if (error instanceof CloudflareApiError && error.status === 404) {
-    return 'The Cloudflare Worker has not been updated yet. Redeploy the Worker, then synchronise again.';
+    return 'The cloud service has not been updated yet. Redeploy it, then synchronise again.';
   }
   return describeFailure(error);
 };
@@ -131,7 +131,7 @@ export default function CloudflarePassbookSyncScreen() {
   const [selectedGroup, setSelectedGroup] = useState<GroupRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [status, setStatus] = useState('Select the local group whose records should be published to its matching Cloudflare group.');
+  const [status, setStatus] = useState('Select the local group whose records should be published to its matching cloud group.');
 
   const [members, setMembers] = useState<CloudActivationMember[]>([]);
   const [pins, setPins] = useState<Record<number, string>>({});
@@ -199,9 +199,9 @@ export default function CloudflarePassbookSyncScreen() {
   const requireAdminSessionFor = async (group: GroupRecord) => {
     const remoteGroupId = await SecureStore.getItemAsync(CLOUDFLARE_STORAGE_KEYS.groupId);
     const expectedGroupId = `kya-${group.group_number}`;
-    if (!remoteGroupId) throw new Error('No Cloudflare administrator session is saved on this phone. Sign in as the group administrator first.');
+    if (!remoteGroupId) throw new Error('No cloud administrator session is saved on this phone. Sign in as the group administrator first.');
     if (remoteGroupId !== expectedGroupId) {
-      throw new Error(`Group mismatch. This phone is signed in to Cloudflare group “${remoteGroupId}”, but the selected local group is KYA ${group.group_number}. Nothing was changed.`);
+      throw new Error(`Group mismatch. This phone is signed in to cloud group “${remoteGroupId}”, but the selected local group is KYA ${group.group_number}. Nothing was changed.`);
     }
   };
 
@@ -328,7 +328,7 @@ export default function CloudflarePassbookSyncScreen() {
               timeoutMs: CLOUDFLARE_SYNC_TIMEOUT_MS,
               body: { groupSummary: snapshot.groupSummary, members: batch },
             });
-            if (response.ok !== true) throw new Error(response.error || 'Cloudflare did not confirm the synchronisation.');
+            if (response.ok !== true) throw new Error(response.error || 'The cloud did not confirm the synchronisation.');
             return { response };
           } catch (error) {
             lastError = error;
@@ -439,9 +439,9 @@ export default function CloudflarePassbookSyncScreen() {
     } catch (error) {
       let message = error instanceof Error ? error.message : 'Synchronisation failed.';
       if (error instanceof CloudflareApiError && error.status === 403) {
-        message = 'Cloudflare rejected this operation. Only an authenticated group administrator can synchronise passbooks.';
+        message = 'The cloud rejected this operation. Only an authenticated group administrator can synchronise passbooks.';
       } else if (error instanceof CloudflareApiError && error.status === 401) {
-        message = 'The Cloudflare administrator session has expired. Sign in again, then use “Retry not uploaded”. Members already ticked were uploaded and will not be sent again.';
+        message = 'The cloud administrator session has expired. Sign in again, then use “Retry not uploaded”. Members already ticked were uploaded and will not be sent again.';
       }
       setStatus(message);
       Alert.alert('Synchronisation not completed', message);
@@ -452,7 +452,7 @@ export default function CloudflarePassbookSyncScreen() {
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
 <BackButton />
       <Text style={styles.title}>Remote Passbook Synchronisation</Text>
-      <Text style={styles.subtitle}>Upload a snapshot of existing SQLite financial records to the matching Cloudflare group. This does not edit or delete the local ledger.</Text>
+      <Text style={styles.subtitle}>Upload a snapshot of existing SQLite financial records to the matching cloud group. This does not edit or delete the local ledger.</Text>
       {loading ? <ActivityIndicator size="large" color="#16a34a" /> : groups.length === 0 ? <Text style={styles.note}>No local groups were found on this phone.</Text> : (
         <View style={styles.card}>
           <Text style={styles.label}>Select local group</Text>
@@ -559,7 +559,7 @@ export default function CloudflarePassbookSyncScreen() {
                 : syncedCount > 0 ? 'Synchronise again' : 'Synchronise passbooks'}
             </Text>}
       </TouchableOpacity>
-      <Text style={styles.warning}>Security: the Worker checks administrator permissions and each member's Cloudflare account. All members are uploaded. PINs are never uploaded as readable numbers. Members without a PIN cannot sign in until they set one and the next synchronisation has run.</Text>
+      <Text style={styles.warning}>Security: the cloud service checks administrator permissions and each member's cloud account. All members are uploaded. PINs are never uploaded as readable numbers. Members without a PIN cannot sign in until they set one and the next synchronisation has run.</Text>
     </ScrollView>
   );
 }

@@ -58,7 +58,7 @@ export default function MemberPassbookLoginScreen({ navigation }: Props) {
           </View>
           <View style={styles.card}>
             <Text style={styles.title}>Remote Member Passbook</Text>
-            <Text style={styles.subtitle}>Sign in securely to Cloudflare to view the passbook linked to your member account.</Text>
+            <Text style={styles.subtitle}>Sign in securely to the cloud to view the passbook linked to your member account.</Text>
             <Text style={styles.label}>Member Number</Text>
             <TextInput
               value={memberNumber} onChangeText={setMemberNumber}
@@ -87,7 +87,7 @@ export default function MemberPassbookLoginScreen({ navigation }: Props) {
               <Text style={styles.backText}>Back</Text>
             </TouchableOpacity>
           </View>
-          <Text style={styles.notice}>Your PIN is sent securely to the Ebadsave Cloudflare service for verification. It is not saved in this screen or included in the passbook request.</Text>
+          <Text style={styles.notice}>Your PIN is sent securely to the Ebadsave cloud service for verification. It is not saved in this screen or included in the passbook request.</Text>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>

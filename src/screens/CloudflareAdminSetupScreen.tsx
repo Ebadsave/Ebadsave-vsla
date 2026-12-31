@@ -484,7 +484,7 @@ export default function CloudflareAdminSetupScreen({
 
       Alert.alert(
         'Signed out',
-        'The Cloudflare administrator session has been cleared.',
+        'The cloud administrator session has been cleared.',
       );
     } catch (error) {
       Alert.alert(
@@ -603,7 +603,7 @@ export default function CloudflareAdminSetupScreen({
               <Text style={styles.sectionTitle}>Cloud backup passphrase</Text>
               <Text style={styles.help}>
                 This passphrase encrypts and decrypts group backups. It is
-                stored securely on this device, not on Cloudflare. Keep a safe
+                stored securely on this device, not on the cloud. Keep a safe
                 copy: losing it means encrypted backups cannot be recovered.
               </Text>
 

@@ -60,6 +60,7 @@ export default function CloudBackupScreen() {
   const [passphrase, setPassphrase] = useState('');
   const [showPassphrase, setShowPassphrase] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [progressLabel, setProgressLabel] = useState('');
 
   const selectedGroup =
     groups.find((group) => group.id === selectedGroupId) ?? null;
@@ -119,7 +120,7 @@ export default function CloudBackupScreen() {
         );
       } else {
         setStatusMessage(
-          `Cloudflare administrator session: KYA ${sessionDigits}. Select the same local group.`,
+          `Cloud administrator session: KYA ${sessionDigits}. Select the same local group.`,
         );
       }
 
@@ -132,7 +133,7 @@ export default function CloudBackupScreen() {
       setStatusMessage(
         error instanceof Error
           ? error.message
-          : 'Could not load local groups or Cloudflare session.',
+          : 'Could not load local groups or cloud session.',
       );
     } finally {
       setIsLoading(false);
@@ -261,7 +262,7 @@ export default function CloudBackupScreen() {
 
       Alert.alert(
         'Administrator connected',
-        `The Cloudflare session now belongs to KYA ${selectedDigits}.`,
+        `The cloud session now belongs to KYA ${selectedDigits}.`,
       );
     } catch (error) {
       setStatusMessage('Administrator sign-in failed.');
@@ -288,7 +289,7 @@ export default function CloudBackupScreen() {
     if (!administratorMatchesGroup) {
       Alert.alert(
         'Sign in for this group',
-        `The selected local group is KYA ${selectedDigits}, but the current Cloudflare administrator session is for KYA ${
+        `The selected local group is KYA ${selectedDigits}, but the current cloud administrator session is for KYA ${
           signedInDigits ?? 'unknown'
         }. Sign in below using KYA ${selectedDigits} administrator credentials. No backup was uploaded.`,
       );
@@ -305,30 +306,31 @@ export default function CloudBackupScreen() {
 
     setIsWorking(true);
     setIsBackingUp(true);
-    setProgress(5);
+    setProgress(0);
+    setProgressLabel('Preparing backup');
     setStatusMessage(`Preparing backup for KYA ${selectedDigits}.`);
 
     try {
       await saveAutomaticCloudBackupPassphrase(passphrase);
-      setProgress(20);
-
       const result = await uploadGroupDatabaseBackupToCloud(
         selectedGroup.id,
         passphrase,
+        (percent, label) => {
+          setProgress(percent);
+          setProgressLabel(label);
+        },
       );
 
       if (!result.success) {
         throw new Error(result.error || result.message);
       }
 
-      setProgress(90);
-      setStatusMessage('Cloudflare confirmed the encrypted backup.');
+      setStatusMessage('The cloud confirmed the encrypted backup.');
       await loadSelectedGroupBackups();
-      setProgress(100);
 
       Alert.alert(
         'Backup complete',
-        `${result.message}\n\nKeep the recovery passphrase safe. It is not stored by Cloudflare. If it is lost, existing encrypted backups cannot be recovered.`,
+        `${result.message}\n\nKeep the recovery passphrase safe. It is not stored by the cloud. If it is lost, existing encrypted backups cannot be recovered.`,
       );
     } catch (error) {
       setStatusMessage('Backup failed. No success was reported.');
@@ -413,7 +415,7 @@ export default function CloudBackupScreen() {
           <Text style={styles.emptyText}>
             No active groups are registered in this device local database.
             Register the group first. Production registration saves the
-            Cloudflare-reserved KYA number in SQLite.
+            cloud-reserved KYA number in SQLite.
           </Text>
         ) : (
           groups.map((group) => {
@@ -472,8 +474,8 @@ export default function CloudBackupScreen() {
                 Sign in for KYA {selectedDigits}
               </Text>
               <Text style={styles.help}>
-                Each group has its own Cloudflare administrator account.
-                Signing in for this group replaces the current Cloudflare
+                Each group has its own cloud administrator account.
+                Signing in for this group replaces the current cloud
                 session on this device. It does not combine groups or move
                 group data.
               </Text>
@@ -574,7 +576,7 @@ export default function CloudBackupScreen() {
         <Text style={styles.passLabel}>Recovery passphrase</Text>
         <Text style={styles.passHelp}>
           Enter the same passphrase on a replacement phone to decrypt this
-          backup. Cloudflare cannot recover a forgotten passphrase.
+          backup. The cloud cannot recover a forgotten passphrase.
         </Text>
 
         <View style={styles.passphraseRow}>
@@ -615,7 +617,7 @@ export default function CloudBackupScreen() {
             <ActivityIndicator color="#16a34a" size="small" />
             <Text style={styles.progressText}>
               {isBackingUp
-                ? `Creating encrypted backup... ${progress}%`
+                ? `${progressLabel}... ${progress}%`
                 : 'Working...'}
             </Text>
             <View style={styles.barBg}>

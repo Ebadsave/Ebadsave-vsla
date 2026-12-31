@@ -161,13 +161,10 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
       if (!result.success || !result.filePath || !result.fileName) {
         throw new Error(result.error || result.message || 'A verified backup could not be created.');
       }
-      const info = await FileSystem.getInfoAsync(result.filePath);
-      if (!info.exists || !('size' in info) || Number(info.size) <= 0) {
-        throw new Error('The backup file is missing or empty. The meeting remains open.');
-      }
-      const contents = await FileSystem.readAsStringAsync(result.filePath, { encoding: FileSystem.EncodingType.UTF8 });
-      const parsed = JSON.parse(contents) as { version?: number; created_at?: string; tables?: Record<string, unknown> };
-      const backedUpMeetings = parsed.tables?.group_meetings;
+      // Already read back from the saved file and checked by the exporter.
+      const parsed = result.backup;
+      if (!parsed) throw new Error('The backup could not be verified. The meeting remains open.');
+      const backedUpMeetings = parsed.tables.group_meetings;
       if (
         parsed.version !== 1 ||
         typeof parsed.created_at !== 'string' ||
@@ -181,7 +178,7 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
         createdAt: parsed.created_at,
         filePath: result.filePath,
         fileName: result.fileName,
-        fileSize: Number(info.size),
+        fileSize: Number(result.fileSize),
       });
       Alert.alert('Backup Verified', 'The saved backup has been read and verified. You may continue to close the meeting.');
     } catch (error) {
