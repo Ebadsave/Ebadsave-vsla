@@ -13,6 +13,7 @@ import {
   handleSupervisorAdmin,
   handleSupervisorSupportPublic,
 } from './supervisorSupport';
+import { handleOpenBackups } from './openBackup';
 
 interface R2ObjectBody {
   body: ReadableStream<Uint8Array> | null;
@@ -1922,6 +1923,14 @@ export default {
       ) {
         response = await login(request, env);
         return cors(response, request);
+      }
+
+      // Backup and recovery by passphrase, without administrator sign-in.
+      const openBackupResponse =
+        await handleOpenBackups(request, env.BACKUPS as any, url);
+
+      if (openBackupResponse) {
+        return cors(openBackupResponse, request);
       }
 
       // Supervisor link/login/view pages and Ebadsave support endpoints. These use
