@@ -534,6 +534,7 @@ export type MeetingSummaryRecord = {
   group_fund: number;
   insurance_fund: number;
   summary_approved: number;
+  previous_meeting_editable?: number;
   cash_at_hand?: number | null;
   cash_expected?: number | null;
   cash_balanced?: number;
@@ -14014,7 +14015,8 @@ export async function getMeetingSummary(
         AS group_fund,
       COALESCE(mc.insurance_fund, 0)
         AS insurance_fund,
-      gm.summary_approved
+      gm.summary_approved,
+      COALESCE(gm.previous_meeting_editable, 0) AS previous_meeting_editable
      FROM group_meetings gm
      LEFT JOIN meeting_closures mc
        ON mc.meeting_id = gm.id
@@ -17308,4 +17310,72 @@ export async function getSavingsLoansOverview(groupId: number) {
     pots,
     topups,
   };
+}
+
+/* Previous-meeting transaction review: all transaction actions are surfaced,
+ * and corrections are append-only (reverse original + replacement). */
+export type PreviousMeetingFinancialTransaction = FinancialTransactionRecord & {
+  member_name: string | null;
+  member_number: string | null;
+  meeting_status: string;
+  summary_approved: number;
+};
+
+export async function getPreviousMeetingFinancialTransactions(
+  meetingId: number,
+): Promise<PreviousMeetingFinancialTransaction[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<PreviousMeetingFinancialTransaction>(
+    `SELECT ft.*, m.name AS member_name, m.member_number,
+            gm.status AS meeting_status, COALESCE(gm.summary_approved, 0) AS summary_approved
+     FROM financial_transactions ft
+     JOIN group_meetings gm ON gm.id = ft.meeting_id
+     LEFT JOIN members m ON m.id = ft.member_id
+     WHERE ft.meeting_id = ? AND ft.transaction_type <> 'reversal'
+       AND ft.reversed_transaction_id IS NULL
+     ORDER BY ft.created_at ASC, ft.id ASC`, meetingId,
+  );
+}
+
+export async function correctPreviousMeetingFinancialTransaction(
+  transactionId: number,
+  correctedAmount: number,
+  editorMemberId: number,
+  reason: string,
+): Promise<number | null> {
+  const db = await getDatabase();
+  const correctionReason = normalizeText(reason);
+  if (!Number.isFinite(correctedAmount) || correctedAmount < 0) throw new Error('Enter a valid amount of zero or greater.');
+  if (!correctionReason) throw new Error('A reason for correction is required.');
+  const original = await db.getFirstAsync<FinancialTransactionRecord & { meeting_status: string; previous_meeting_editable: number; summary_approved: number }>(
+    `SELECT ft.*, gm.status AS meeting_status,
+            COALESCE(gm.previous_meeting_editable, 0) AS previous_meeting_editable,
+            COALESCE(gm.summary_approved, 0) AS summary_approved
+     FROM financial_transactions ft JOIN group_meetings gm ON gm.id = ft.meeting_id
+     WHERE ft.id = ? LIMIT 1`, transactionId,
+  );
+  if (!original) throw new Error('Transaction not found.');
+  if (original.meeting_status !== 'closed') throw new Error('Only a concluded meeting can be edited.');
+  if (original.previous_meeting_editable !== 1 || original.summary_approved === 1) throw new Error('This previous meeting is locked.');
+  if (original.reversed === 1 || original.transaction_type === 'reversal') throw new Error('This transaction has already been reversed.');
+  const editor = await db.getFirstAsync<{id:number; group_id:number; status:string}>(`SELECT id, group_id, status FROM members WHERE id = ?`, editorMemberId);
+  if (!editor || editor.group_id !== original.group_id || editor.status !== 'active') throw new Error('An active member of this group must be identified as editor.');
+  if (['cycle_payout','profit_payout','cycle_retained','loss_written_off','loss_written_off_interest','social_fund_distributed','social_moved_to_profit'].includes(original.transaction_type)) throw new Error('This protected share-out transaction cannot be edited here.');
+
+  await reverseFinancialTransaction(transactionId, `Previous meeting correction: ${correctionReason}`, editorMemberId);
+  let replacementId: number | null = null;
+  if (correctedAmount > 0) {
+    const replacementReason = `${original.reason} (corrected: ${correctionReason})`;
+    replacementId = original.amount >= 0
+      ? await recordFinancialIncome(original.group_id, original.account_type, correctedAmount, replacementReason, original.member_id, original.meeting_id, original.transaction_type, original.collection_id ?? null)
+      : await recordFinancialExpense(original.group_id, original.account_type, correctedAmount, replacementReason, original.member_id, original.meeting_id, original.transaction_type, original.collection_id ?? null);
+  }
+  if (original.collection_id != null) {
+    const item = await db.getFirstAsync<{id:number; amount:number}>(`SELECT id, amount FROM financial_collection_items WHERE transaction_id = ?`, transactionId);
+    if (item) {
+      await db.runAsync(`UPDATE financial_collection_items SET amount = ?, transaction_id = ? WHERE id = ?`, correctedAmount, replacementId, item.id);
+      await db.runAsync(`UPDATE financial_collections SET total_amount = COALESCE((SELECT SUM(amount) FROM financial_collection_items WHERE collection_id = ?), 0) WHERE id = ?`, original.collection_id, original.collection_id);
+    }
+  }
+  return replacementId;
 }
