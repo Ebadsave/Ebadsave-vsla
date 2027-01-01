@@ -31,7 +31,6 @@ import SetupRulesScreen from './src/screens/SetupRulesScreen';
 import GroupManagementScreen from './src/screens/GroupManagementScreen';
 import AddMembersScreen from './src/screens/AddMembersScreen';
 import NewMeetingScreen from './src/screens/NewMeetingScreen';
-import PreviousMeetingReviewScreen from './src/screens/PreviousMeetingReviewScreen';
 import CloseMeetingScreen from './src/screens/CloseMeetingScreen';
 import RollCallScreen from './src/screens/RollCallScreen';
 import FinancialTransactionsScreen from './src/screens/FinancialTransactionsScreen';
@@ -56,6 +55,7 @@ import ExistingGroupOnboardingScreen from './src/screens/ExistingGroupOnboarding
 import HistoricalRecordsScreen from './src/screens/HistoricalRecordsScreen';
 import HistoricalMigrationScreen from './src/screens/HistoricalMigrationScreen';
 import HistoricalMigrationReviewScreen from './src/screens/HistoricalMigrationReviewScreen';
+import PreviousMeetingReviewScreen from './src/screens/PreviousMeetingReviewScreen';
 import ManualFundEntriesScreen from './src/screens/ManualFundEntriesScreen';
 import ShareOutCalculationScreen from './src/screens/ShareOutCalculationScreen';
 import ProfitPerShareScreen from './src/screens/ProfitPerShareScreen';
@@ -95,6 +95,7 @@ export type RootStackParamList = {
   HistoricalRecords: { groupId: number; executiveMemberId: number };
   HistoricalMigration: { groupId: number; executiveMemberId: number };
   HistoricalMigrationReview: { groupId: number; executiveMemberId: number };
+  PreviousMeetingReview: { meetingId: number; executiveMemberId: number };
   ManualFundEntries: { groupId: number; executiveMemberId?: number; meetingId?: number };
   ShareOutCalculation: { groupId: number; executiveMemberId: number };
   ProfitPerShare: { groupId: number; executiveMemberId: number };
@@ -119,7 +120,6 @@ export type RootStackParamList = {
   GroupManagement: { groupId: number; executiveMemberId: number };
   AddMembers: { groupId: number };
   NewMeeting: { groupId: number; executiveMemberId: number };
-  PreviousMeetingReview: { groupId: number; executiveMemberId: number; meetingId: number };
   CloseMeeting: { groupId: number; executiveMemberId: number; meetingId: number };
   MeetingRollCall: { groupId: number; meetingId: number; executiveMemberId: number };
   FinancialTransactions: {
@@ -675,6 +675,7 @@ export default function App() {
         <Stack.Screen name="HistoricalRecords" component={HistoricalRecordsScreen} />
         <Stack.Screen name="HistoricalMigration" component={HistoricalMigrationScreen} />
         <Stack.Screen name="HistoricalMigrationReview" component={HistoricalMigrationReviewScreen} />
+        <Stack.Screen name="PreviousMeetingReview" component={PreviousMeetingReviewScreen} />
         <Stack.Screen name="ManualFundEntries" component={ManualFundEntriesScreen} />
         <Stack.Screen name="ShareOutCalculation" component={ShareOutCalculationScreen} />
         <Stack.Screen name="ProfitPerShare" component={ProfitPerShareScreen} options={{ title: 'Profit Per Share' }} />
@@ -708,7 +709,6 @@ export default function App() {
         <Stack.Screen name="GroupAnnouncement" component={GroupAnnouncementScreen} />
         <Stack.Screen name="Broadcast" component={BroadcastScreen} />
         <Stack.Screen name="NewMeeting" component={NewMeetingScreen} />
-        <Stack.Screen name="PreviousMeetingReview" component={PreviousMeetingReviewScreen} options={{ title: 'Review Previous Meeting', headerTintColor: '#16a34a' }} />
         <Stack.Screen name="CloseMeeting" component={CloseMeetingScreen} />
         <Stack.Screen name="MeetingRollCall" component={RollCallScreen} />
         <Stack.Screen name="FinancialTransactions" component={FinancialTransactionsScreen} />
