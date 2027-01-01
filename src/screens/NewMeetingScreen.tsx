@@ -654,12 +654,11 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
                     <TouchableOpacity
                       style={styles.editButton}
-                      onPress={() =>
-                        Alert.alert(
-                          'Read & Edit',
-                          'The latest concluded meeting can be reviewed and corrected before the new meeting begins.',
-                        )
-                      }
+                      onPress={() => navigation.navigate('PreviousMeetingReview', {
+                        groupId,
+                        executiveMemberId,
+                        meetingId: Number(previousMeeting.id),
+                      })}
                       disabled={previousApproved}
                     >
                       <Text
