@@ -95,7 +95,7 @@ export type RootStackParamList = {
   HistoricalRecords: { groupId: number; executiveMemberId: number };
   HistoricalMigration: { groupId: number; executiveMemberId: number };
   HistoricalMigrationReview: { groupId: number; executiveMemberId: number };
-  PreviousMeetingReview: { meetingId: number; executiveMemberId: number };
+  PreviousMeetingReview: { groupId: number; meetingId: number; executiveMemberId: number };
   ManualFundEntries: { groupId: number; executiveMemberId?: number; meetingId?: number };
   ShareOutCalculation: { groupId: number; executiveMemberId: number };
   ProfitPerShare: { groupId: number; executiveMemberId: number };
