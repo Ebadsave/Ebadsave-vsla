@@ -31,6 +31,7 @@ import SetupRulesScreen from './src/screens/SetupRulesScreen';
 import GroupManagementScreen from './src/screens/GroupManagementScreen';
 import AddMembersScreen from './src/screens/AddMembersScreen';
 import NewMeetingScreen from './src/screens/NewMeetingScreen';
+import PreviousMeetingReviewScreen from './src/screens/PreviousMeetingReviewScreen';
 import CloseMeetingScreen from './src/screens/CloseMeetingScreen';
 import RollCallScreen from './src/screens/RollCallScreen';
 import FinancialTransactionsScreen from './src/screens/FinancialTransactionsScreen';
@@ -118,6 +119,7 @@ export type RootStackParamList = {
   GroupManagement: { groupId: number; executiveMemberId: number };
   AddMembers: { groupId: number };
   NewMeeting: { groupId: number; executiveMemberId: number };
+  PreviousMeetingReview: { groupId: number; executiveMemberId: number; meetingId: number };
   CloseMeeting: { groupId: number; executiveMemberId: number; meetingId: number };
   MeetingRollCall: { groupId: number; meetingId: number; executiveMemberId: number };
   FinancialTransactions: {
@@ -706,6 +708,7 @@ export default function App() {
         <Stack.Screen name="GroupAnnouncement" component={GroupAnnouncementScreen} />
         <Stack.Screen name="Broadcast" component={BroadcastScreen} />
         <Stack.Screen name="NewMeeting" component={NewMeetingScreen} />
+        <Stack.Screen name="PreviousMeetingReview" component={PreviousMeetingReviewScreen} options={{ title: 'Review Previous Meeting', headerTintColor: '#16a34a' }} />
         <Stack.Screen name="CloseMeeting" component={CloseMeetingScreen} />
         <Stack.Screen name="MeetingRollCall" component={RollCallScreen} />
         <Stack.Screen name="FinancialTransactions" component={FinancialTransactionsScreen} />
