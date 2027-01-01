@@ -1,10 +1,10 @@
+
 import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   SafeAreaView,
-  TextInput,
   ScrollView,
   StyleSheet,
   Text,
@@ -12,8 +12,8 @@ import {
   View,
 } from 'react-native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import *  as FileSystem from 'expo-file-system/legacy';
-import { RootStackParamList } from '../../App'; 
+import * as FileSystem from 'expo-file-system/legacy';
+import { RootStackParamList } from '../../App';
 import { offerOpeningSummary } from '../services/MeetingBroadcast';
 import { sendMeetingOpeningSms } from '../services/meetingSms';
 import MeetingSmsModal from '../components/MeetingSmsModal';
@@ -69,14 +69,17 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
   } | null>(null);
   const backupCompleted = backupReceipt !== null;
   const [cashInBox, setCashInBox] = useState('');
-  const [cashCheck, setCashCheck] = useState<{ expectedCash: number; difference: number; balanced: boolean } | null>(null);
+  const [cashCheck, setCashCheck] = useState<{
+    expectedCash: number;
+    difference: number;
+    balanced: boolean;
+  } | null>(null);
   const [checkingCash, setCheckingCash] = useState(false);
 
   const [groupName, setGroupName] = useState('');
   const [previousMeeting, setPreviousMeeting] =
     useState<PreviousMeeting | null>(null);
   const [openMeeting, setOpenMeeting] = useState<any | null>(null);
-  // The new meeting whose opening SMS window is showing.
   const [smsMeeting, setSmsMeeting] = useState<any | null>(null);
 
   const loadMeetingState = useCallback(async () => {
@@ -90,7 +93,11 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
       const currentOpenMeeting = await getOpenMeeting(groupId);
       setOpenMeeting(currentOpenMeeting);
-      setBackupReceipt((current) => current && current.meetingId === Number(currentOpenMeeting?.id) ? current : null);
+      setBackupReceipt((current) =>
+        current && current.meetingId === Number(currentOpenMeeting?.id)
+          ? current
+          : null,
+      );
 
       const previous = await getLastConcludedMeeting(groupId);
       if (previous) {
@@ -98,16 +105,21 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
           getMeetingSummary(previous.id),
           getMeetingTransactionSummary(previous.id),
         ]);
+
         setPreviousMeeting({
           ...(previous as PreviousMeeting),
           loan_fund: closedSummary?.loan_fund ?? 0,
-          insurance_fund: closedSummary?.insurance_fund ?? transactionSummary.insuranceFund,
+          insurance_fund:
+            closedSummary?.insurance_fund ??
+            transactionSummary.insuranceFund,
           total_collected: transactionSummary.totalCollected,
           meeting_savings: transactionSummary.savings,
           meeting_fines: transactionSummary.fines,
           other_loan_fund_collections: Math.max(
             0,
-            transactionSummary.loanFundCollections - transactionSummary.savings - transactionSummary.fines,
+            transactionSummary.loanFundCollections -
+              transactionSummary.savings -
+              transactionSummary.fines,
           ),
           loan_disbursement: transactionSummary.loanDisbursement,
         });
@@ -132,22 +144,28 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
   const openRollCallForMeeting = async (meeting: any) => {
     if (!meeting?.id) {
-      throw new Error('The open meeting could not be identified. Refresh the meeting screen and try again.');
+      throw new Error(
+        'The open meeting could not be identified. Refresh the meeting screen and try again.',
+      );
     }
-    setOpenMeeting(meeting);
-    setBackupReceipt((current) => current && current.meetingId === Number(meeting.id) ? current : null);
 
-    // Run once per meeting before roll call; the database uses a unique
-    // (group, member, meeting) key so reopening the meeting cannot duplicate charges.
+    setOpenMeeting(meeting);
+    setBackupReceipt((current) =>
+      current && current.meetingId === Number(meeting.id) ? current : null,
+    );
+
     try {
-      const interestResult = await applyMeetingDayLoanInterest(groupId, Number(meeting.id));
+      const interestResult = await applyMeetingDayLoanInterest(
+        groupId,
+        Number(meeting.id),
+      );
+
       if (interestResult.chargedMembers > 0) {
         Alert.alert('Meeting Interest Recorded', interestResult.message);
       } else if (interestResult.skippedByPeriod) {
         Alert.alert('Meeting Interest Paused', interestResult.message);
       }
     } catch (interestError) {
-      // A calculation problem must be visible but must not leave a newly opened meeting stranded.
       Alert.alert(
         'Meeting Interest Not Applied',
         interestError instanceof Error
@@ -166,17 +184,25 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
   const handleOpenExistingMeeting = async () => {
     try {
       setOpeningRollCall(true);
-      // Re-read SQLite on every tap. The screen can have stale state after
-      // returning from Roll Call or if the meeting was created previously.
+
       const current = await getOpenMeeting(groupId);
       if (!current) {
         await loadMeetingState();
-        Alert.alert('No Open Meeting', 'No open meeting was found. Use Start First Meeting to create it.');
+        Alert.alert(
+          'No Open Meeting',
+          'No open meeting was found. Use Start First Meeting to create it.',
+        );
         return;
       }
+
       await openRollCallForMeeting(current);
     } catch (error) {
-      Alert.alert('Unable to Open Meeting', error instanceof Error ? error.message : 'Roll Call could not be opened.');
+      Alert.alert(
+        'Unable to Open Meeting',
+        error instanceof Error
+          ? error.message
+          : 'Roll Call could not be opened.',
+      );
     } finally {
       setOpeningRollCall(false);
     }
@@ -188,8 +214,6 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
     try {
       setStarting(true);
 
-      // Avoid the apparent "stuck" state when a previous tap already created
-      // Meeting #1 but the screen state has not refreshed yet.
       const alreadyOpen = await getOpenMeeting(groupId);
       if (alreadyOpen) {
         await openRollCallForMeeting(alreadyOpen);
@@ -208,28 +232,35 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
       const meetingId = await startNewMeeting(groupId, executiveMemberId);
 
-      // Confirm using the database, not a local boolean. If the immediate
-      // read races with the insert, retry once after refreshing the state.
       let createdMeeting = await getOpenMeeting(groupId);
-      if (!createdMeeting || Number(createdMeeting.id) !== Number(meetingId)) {
+      if (
+        !createdMeeting ||
+        Number(createdMeeting.id) !== Number(meetingId)
+      ) {
         await loadMeetingState();
         createdMeeting = await getOpenMeeting(groupId);
       }
-      if (!createdMeeting || Number(createdMeeting.id) !== Number(meetingId)) {
-        throw new Error('Meeting creation could not be confirmed in the database. Refresh and try again; do not create another meeting until checking the current meeting list.');
+
+      if (
+        !createdMeeting ||
+        Number(createdMeeting.id) !== Number(meetingId)
+      ) {
+        throw new Error(
+          'Meeting creation could not be confirmed in the database. Refresh and try again; do not create another meeting until checking the current meeting list.',
+        );
       }
 
       setOpenMeeting(createdMeeting);
       setBackupReceipt(null);
       setCashInBox('');
       setCashCheck(null);
-
-      // Ask before sending the opening SMS. continueAfterSms() runs when that window closes.
       setSmsMeeting(createdMeeting);
     } catch (error) {
       Alert.alert(
         'Unable to Start Meeting',
-        error instanceof Error ? error.message : 'The meeting could not be started.',
+        error instanceof Error
+          ? error.message
+          : 'The meeting could not be started.',
       );
       await loadMeetingState();
     } finally {
@@ -241,22 +272,25 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
     const meeting = smsMeeting;
     setSmsMeeting(null);
     if (!meeting) return;
+
     try {
       setStarting(true);
-      // Opening summary (money kept in the box) - offered by Bluetooth. Never blocks the meeting.
       await offerOpeningSummary(groupId, Number(meeting.id));
       await openRollCallForMeeting(meeting);
     } catch (error) {
-      Alert.alert('Unable to Open Meeting', error instanceof Error ? error.message : 'Roll Call could not be opened.');
+      Alert.alert(
+        'Unable to Open Meeting',
+        error instanceof Error
+          ? error.message
+          : 'Roll Call could not be opened.',
+      );
     } finally {
       setStarting(false);
     }
   };
 
   const handleApprovePreviousMeeting = () => {
-    if (!previousMeeting) {
-      return;
-    }
+    if (!previousMeeting) return;
 
     if (previousMeeting.summary_approved === 1) {
       Alert.alert(
@@ -272,10 +306,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
         previousMeeting.meeting_number ?? previousMeeting.id
       } summary? After the new meeting starts, this meeting will be locked from editing.`,
       [
-        {
-          text: 'Cancel',
-          style: 'cancel',
-        },
+        { text: 'Cancel', style: 'cancel' },
         {
           text: 'Approve',
           onPress: async () => {
@@ -311,7 +342,10 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
   const handleCreateBackup = async () => {
     if (!openMeeting) {
-      Alert.alert('No Open Meeting', 'Open a meeting before creating its closing backup.');
+      Alert.alert(
+        'No Open Meeting',
+        'Open a meeting before creating its closing backup.',
+      );
       return;
     }
 
@@ -320,24 +354,36 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
       setBackupReceipt(null);
       setCashCheck(null);
 
-      // This exporter writes a file and reads it back to verify it. A success
-      // flag alone is not accepted as proof that a backup file exists.
       const result = await exportDatabaseBackup();
       if (!result.success || !result.filePath || !result.fileName) {
-        throw new Error(result.error || result.message || 'The backup could not be verified.');
+        throw new Error(
+          result.error ||
+            result.message ||
+            'The backup could not be verified.',
+        );
       }
 
-      // Already read back from the saved file and checked by the exporter.
       const parsed = result.backup;
-      if (!parsed) throw new Error('The backup could not be verified. The meeting cannot be closed.');
+      if (!parsed) {
+        throw new Error(
+          'The backup could not be verified. The meeting cannot be closed.',
+        );
+      }
+
       const meetings = parsed.tables?.group_meetings;
       if (
         parsed.version !== 1 ||
         typeof parsed.created_at !== 'string' ||
         !Array.isArray(meetings) ||
-        !meetings.some((item: any) => Number(item?.id) === Number(openMeeting.id) && item?.status === 'open')
+        !meetings.some(
+          (item: any) =>
+            Number(item?.id) === Number(openMeeting.id) &&
+            item?.status === 'open',
+        )
       ) {
-        throw new Error('The saved backup could not be verified for this open meeting. No closing receipt was recorded.');
+        throw new Error(
+          'The saved backup could not be verified for this open meeting. No closing receipt was recorded.',
+        );
       }
 
       const receipt = {
@@ -347,40 +393,82 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
         fileName: result.fileName,
         fileSize: Number(result.fileSize),
       };
+
       setBackupReceipt(receipt);
+
       Alert.alert(
         'Backup Verified',
-        `A verified backup file has been saved for Meeting #${openMeeting.meeting_number ?? openMeeting.id}. You can now enter the cash in the box.`,
+        `A verified backup file has been saved for Meeting #${
+          openMeeting.meeting_number ?? openMeeting.id
+        }. You can now enter the cash in the box.`,
       );
     } catch (error) {
       setBackupReceipt(null);
-      Alert.alert('Backup Failed', error instanceof Error ? error.message : 'The database backup could not be created and verified.');
+      Alert.alert(
+        'Backup Failed',
+        error instanceof Error
+          ? error.message
+          : 'The database backup could not be created and verified.',
+      );
     } finally {
       setClosing(false);
     }
   };
 
   const verifyBackupReceiptBeforeClose = async () => {
-    if (!openMeeting || !backupReceipt || backupReceipt.meetingId !== Number(openMeeting.id)) {
-      throw new Error('A verified backup receipt for this meeting is required before closing.');
+    if (
+      !openMeeting ||
+      !backupReceipt ||
+      backupReceipt.meetingId !== Number(openMeeting.id)
+    ) {
+      throw new Error(
+        'A verified backup receipt for this meeting is required before closing.',
+      );
     }
+
     const info = await FileSystem.getInfoAsync(backupReceipt.filePath);
-    if (!info.exists || !('size' in info) || Number(info.size) <= 0 || Number(info.size) !== backupReceipt.fileSize) {
-      throw new Error('The verified backup file is missing or has changed. Create a new backup before closing the meeting.');
+
+    if (
+      !info.exists ||
+      !('size' in info) ||
+      Number(info.size) <= 0 ||
+      Number(info.size) !== backupReceipt.fileSize
+    ) {
+      throw new Error(
+        'The verified backup file is missing or has changed. Create a new backup before closing the meeting.',
+      );
     }
-    const contents = await FileSystem.readAsStringAsync(backupReceipt.filePath, {
-      encoding: FileSystem.EncodingType.UTF8,
-    });
-    const parsed = JSON.parse(contents) as { version?: number; created_at?: string; tables?: Record<string, unknown> };
+
+    const contents = await FileSystem.readAsStringAsync(
+      backupReceipt.filePath,
+      {
+        encoding: FileSystem.EncodingType.UTF8,
+      },
+    );
+
+    const parsed = JSON.parse(contents) as {
+      version?: number;
+      created_at?: string;
+      tables?: Record<string, unknown>;
+    };
+
     const meetings = parsed.tables?.group_meetings;
+
     if (
       parsed.version !== 1 ||
       typeof parsed.created_at !== 'string' ||
       !Array.isArray(meetings) ||
-      !meetings.some((item: any) => Number(item?.id) === Number(openMeeting.id) && item?.status === 'open')
+      !meetings.some(
+        (item: any) =>
+          Number(item?.id) === Number(openMeeting.id) &&
+          item?.status === 'open',
+      )
     ) {
-      throw new Error('The backup file no longer verifies for this meeting. Create a new backup before closing.');
+      throw new Error(
+        'The backup file no longer verifies for this meeting. Create a new backup before closing.',
+      );
     }
+
     return JSON.stringify({
       ...backupReceipt,
       verified: true,
@@ -391,20 +479,43 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
   const handleCheckCash = async () => {
     const amount = Number(cashInBox);
+
     if (!cashInBox.trim() || !Number.isFinite(amount) || amount < 0) {
-      Alert.alert('Cash Required', 'Enter the actual amount of cash in the box.');
+      Alert.alert(
+        'Cash Required',
+        'Enter the actual amount of cash in the box.',
+      );
       return;
     }
+
     try {
       setCheckingCash(true);
-      const result = await getMeetingCashReconciliation(openMeeting!.id, amount);
-      setCashCheck({ expectedCash: result.expectedCash, difference: result.difference, balanced: result.balanced });
+
+      const result = await getMeetingCashReconciliation(
+        openMeeting!.id,
+        amount,
+      );
+
+      setCashCheck({
+        expectedCash: result.expectedCash,
+        difference: result.difference,
+        balanced: result.balanced,
+      });
+
       if (!result.balanced) {
-        Alert.alert('Cash Does Not Balance', `Expected ${cur()} ${result.expectedCash.toLocaleString()} but counted ${cur()} ${amount.toLocaleString()}.`);
+        Alert.alert(
+          'Cash Does Not Balance',
+          `Expected ${cur()} ${result.expectedCash.toLocaleString()} but counted ${cur()} ${amount.toLocaleString()}.`,
+        );
       }
     } catch (error) {
       setCashCheck(null);
-      Alert.alert('Unable to Check Cash', error instanceof Error ? error.message : 'Cash reconciliation could not be calculated.');
+      Alert.alert(
+        'Unable to Check Cash',
+        error instanceof Error
+          ? error.message
+          : 'Cash reconciliation could not be calculated.',
+      );
     } finally {
       setCheckingCash(false);
     }
@@ -412,48 +523,84 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
   const handleCloseMeeting = async () => {
     if (!openMeeting) return;
+
     if (!backupCompleted || !backupReceipt) {
-      Alert.alert('Backup Required', 'Create and verify a backup file for this meeting before ending it.');
+      Alert.alert(
+        'Backup Required',
+        'Create and verify a backup file for this meeting before ending it.',
+      );
       return;
     }
+
     const amount = Number(cashInBox);
+
     if (!cashInBox.trim() || !Number.isFinite(amount) || amount < 0) {
-      Alert.alert('Cash Required', 'Enter and check the actual cash in the box before ending the meeting.');
+      Alert.alert(
+        'Cash Required',
+        'Enter and check the actual cash in the box before ending the meeting.',
+      );
       return;
     }
+
     if (!cashCheck?.balanced) {
-      Alert.alert('Cash Must Balance', 'The expected cash and actual cash must match before the meeting can end.');
+      Alert.alert(
+        'Cash Must Balance',
+        'The expected cash and actual cash must match before the meeting can end.',
+      );
       return;
     }
 
-    Alert.alert('End Meeting', 'The backup is complete and cash balances. End this meeting now?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'End Meeting',
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            setClosing(true);
-            const verifiedReceipt = await verifyBackupReceiptBeforeClose();
-            await closeMeeting(openMeeting.id, executiveMemberId, amount, true, verifiedReceipt);
-            Alert.alert('Meeting Closed', 'The meeting has been concluded and recorded.');
-            setBackupReceipt(null);
-            setCashInBox('');
-            setCashCheck(null);
-            await loadMeetingState();
-          } catch (error) {
-            Alert.alert('Unable to Close Meeting', error instanceof Error ? error.message : 'The meeting could not be closed.');
-          } finally {
-            setClosing(false);
-          }
+    Alert.alert(
+      'End Meeting',
+      'The backup is complete and cash balances. End this meeting now?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'End Meeting',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              setClosing(true);
+
+              const verifiedReceipt =
+                await verifyBackupReceiptBeforeClose();
+
+              await closeMeeting(
+                openMeeting.id,
+                executiveMemberId,
+                amount,
+                true,
+                verifiedReceipt,
+              );
+
+              Alert.alert(
+                'Meeting Closed',
+                'The meeting has been concluded and recorded.',
+              );
+
+              setBackupReceipt(null);
+              setCashInBox('');
+              setCashCheck(null);
+
+              await loadMeetingState();
+            } catch (error) {
+              Alert.alert(
+                'Unable to Close Meeting',
+                error instanceof Error
+                  ? error.message
+                  : 'The meeting could not be closed.',
+              );
+            } finally {
+              setClosing(false);
+            }
+          },
         },
-      },
-    ]);
+      ],
+    );
   };
 
-  const formatAmount = (value: number | undefined) => {
-    return `${cur()} ${(value ?? 0).toLocaleString()}`;
-  };
+  const formatAmount = (value: number | undefined) =>
+    `${cur()} ${(value ?? 0).toLocaleString()}`;
 
   const previousApproved =
     !previousMeeting || previousMeeting.summary_approved === 1;
@@ -467,7 +614,8 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
             Loading meeting information...
           </Text>
         </View>
-      <BackButton /></SafeAreaView>
+        <BackButton />
+      </SafeAreaView>
     );
   }
 
@@ -505,17 +653,24 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
               {openingRollCall ? (
                 <ActivityIndicator color="#ffffff" />
               ) : (
-                <Text style={styles.startButtonText}>Open Meeting / Continue Roll Call</Text>
+                <Text style={styles.startButtonText}>
+                  Open Meeting / Continue Roll Call
+                </Text>
               )}
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.closeButton}
-              onPress={() => navigation.navigate('CloseMeeting', { groupId, executiveMemberId, meetingId: Number(openMeeting.id) })}
+              onPress={() =>
+                navigation.navigate('CloseMeeting', {
+                  groupId,
+                  executiveMemberId,
+                  meetingId: Number(openMeeting.id),
+                })
+              }
             >
               <Text style={styles.closeButtonText}>Close Meeting</Text>
             </TouchableOpacity>
-
           </View>
         ) : (
           <>
@@ -560,42 +715,56 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
                   </Text>
 
                   <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>Total Amount Collected</Text>
+                    <Text style={styles.summaryLabel}>
+                      Total Amount Collected
+                    </Text>
                     <Text style={styles.summaryValue}>
                       {formatAmount(previousMeeting.total_collected)}
                     </Text>
                   </View>
 
                   <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>Savings Collected</Text>
+                    <Text style={styles.summaryLabel}>
+                      Savings Collected
+                    </Text>
                     <Text style={styles.summaryValue}>
                       {formatAmount(previousMeeting.meeting_savings)}
                     </Text>
                   </View>
 
                   <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>Fines Collected</Text>
+                    <Text style={styles.summaryLabel}>
+                      Fines Collected
+                    </Text>
                     <Text style={styles.summaryValue}>
                       {formatAmount(previousMeeting.meeting_fines)}
                     </Text>
                   </View>
 
                   <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>Other Loan Fund Collections</Text>
+                    <Text style={styles.summaryLabel}>
+                      Other Loan Fund Collections
+                    </Text>
                     <Text style={styles.summaryValue}>
-                      {formatAmount(previousMeeting.other_loan_fund_collections)}
+                      {formatAmount(
+                        previousMeeting.other_loan_fund_collections,
+                      )}
                     </Text>
                   </View>
 
                   <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>Loan Disbursements</Text>
+                    <Text style={styles.summaryLabel}>
+                      Loan Disbursements
+                    </Text>
                     <Text style={styles.summaryValue}>
                       {formatAmount(previousMeeting.loan_disbursement)}
                     </Text>
                   </View>
 
                   <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>Closing Loan Fund</Text>
+                    <Text style={styles.summaryLabel}>
+                      Closing Loan Fund
+                    </Text>
                     <Text style={styles.summaryValue}>
                       {formatAmount(previousMeeting.loan_fund)}
                     </Text>
@@ -643,10 +812,11 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
                     <TouchableOpacity
                       style={styles.readOnlyButton}
                       onPress={() =>
-                        Alert.alert(
-                          'Read Only',
-                          'The previous meeting is available for viewing only.',
-                        )
+                        navigation.navigate('PreviousMeetingReview', {
+                          groupId,
+                          executiveMemberId,
+                          meetingId: Number(previousMeeting.id),
+                        })
                       }
                     >
                       <Text style={styles.readOnlyText}>Read Only</Text>
@@ -654,19 +824,16 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 
                     <TouchableOpacity
                       style={styles.editButton}
-                      onPress={() => navigation.navigate('PreviousMeetingReview', {
-                        groupId,
-                        executiveMemberId,
-                        meetingId: Number(previousMeeting.id),
-                      })}
-                      disabled={previousApproved}
+                      activeOpacity={0.7}
+                      onPress={() =>
+                        navigation.navigate('PreviousMeetingReview', {
+                          groupId,
+                          executiveMemberId,
+                          meetingId: Number(previousMeeting.id),
+                        })
+                      }
                     >
-                      <Text
-                        style={[
-                          styles.editButtonText,
-                          previousApproved && styles.disabledEditText,
-                        ]}
-                      >
+                      <Text style={styles.editButtonText}>
                         Read & Edit
                       </Text>
                     </TouchableOpacity>
@@ -732,11 +899,19 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
           <Text style={styles.backButtonText}>Back</Text>
         </TouchableOpacity>
       </ScrollView>
+
       {smsMeeting && (
         <MeetingSmsModal
           groupId={groupId}
           heading="Meeting opened"
-          sendSms={(limit, onProgress) => sendMeetingOpeningSms({ groupId, meetingId: Number(smsMeeting.id), limit, onProgress })}
+          sendSms={(limit, onProgress) =>
+            sendMeetingOpeningSms({
+              groupId,
+              meetingId: Number(smsMeeting.id),
+              limit,
+              onProgress,
+            })
+          }
           onFinish={() => void continueAfterSms()}
         />
       )}
@@ -996,16 +1171,74 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
   },
-  closeWorkflowCard: { marginTop: 16, padding: 14, borderRadius: 12, backgroundColor: '#f8fafc', borderWidth: 1, borderColor: '#d1d5db' },
-  workflowTitle: { fontSize: 17, fontWeight: '800', color: '#111827', marginBottom: 10 },
-  workflowStep: { fontSize: 14, fontWeight: '700', color: '#374151', marginTop: 10, marginBottom: 6 },
-  workflowStatus: { fontSize: 13, fontWeight: '800', color: '#166534', marginBottom: 8 },
-  cashInput: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, backgroundColor: '#ffffff', minHeight: 50, paddingHorizontal: 14, fontSize: 18, color: '#111827' },
-  checkCashButton: { backgroundColor: '#166534', borderRadius: 10, paddingVertical: 13, alignItems: 'center', marginTop: 8 },
-  disabledCloseButton: { opacity: 0.45 },
-  cashBalancedBox: { marginTop: 10, padding: 12, borderRadius: 10, backgroundColor: '#ecfdf5', borderWidth: 1, borderColor: '#16a34a' },
-  cashMismatchBox: { marginTop: 10, padding: 12, borderRadius: 10, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#dc2626' },
-  cashDetail: { marginTop: 3, color: '#374151', fontSize: 13 },
+  closeWorkflowCard: {
+    marginTop: 16,
+    padding: 14,
+    borderRadius: 12,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+  },
+  workflowTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#111827',
+    marginBottom: 10,
+  },
+  workflowStep: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#374151',
+    marginTop: 10,
+    marginBottom: 6,
+  },
+  workflowStatus: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#166534',
+    marginBottom: 8,
+  },
+  cashInput: {
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    borderRadius: 10,
+    backgroundColor: '#ffffff',
+    minHeight: 50,
+    paddingHorizontal: 14,
+    fontSize: 18,
+    color: '#111827',
+  },
+  checkCashButton: {
+    backgroundColor: '#166534',
+    borderRadius: 10,
+    paddingVertical: 13,
+    alignItems: 'center',
+    marginTop: 8,
+  },
+  disabledCloseButton: {
+    opacity: 0.45,
+  },
+  cashBalancedBox: {
+    marginTop: 10,
+    padding: 12,
+    borderRadius: 10,
+    backgroundColor: '#ecfdf5',
+    borderWidth: 1,
+    borderColor: '#16a34a',
+  },
+  cashMismatchBox: {
+    marginTop: 10,
+    padding: 12,
+    borderRadius: 10,
+    backgroundColor: '#fef2f2',
+    borderWidth: 1,
+    borderColor: '#dc2626',
+  },
+  cashDetail: {
+    marginTop: 3,
+    color: '#374151',
+    fontSize: 13,
+  },
   lockText: {
     marginTop: 12,
     textAlign: 'center',
