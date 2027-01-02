@@ -17356,7 +17356,7 @@ export async function correctPreviousMeetingFinancialTransaction(
   );
   if (!original) throw new Error('Transaction not found.');
   if (original.meeting_status !== 'closed') throw new Error('Only a concluded meeting can be edited.');
-  if (original.previous_meeting_editable !== 1 || original.summary_approved === 1) throw new Error('This previous meeting is locked.');
+  if (original.previous_meeting_editable !== 1) throw new Error('This previous meeting is locked.');
   if (original.reversed === 1 || original.transaction_type === 'reversal') throw new Error('This transaction has already been reversed.');
   const editor = await db.getFirstAsync<{id:number; group_id:number; status:string}>(`SELECT id, group_id, status FROM members WHERE id = ?`, editorMemberId);
   if (!editor || editor.group_id !== original.group_id || editor.status !== 'active') throw new Error('An active member of this group must be identified as editor.');
