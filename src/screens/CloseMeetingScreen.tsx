@@ -19,7 +19,6 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../../App';
 import {
   applyMeetingDayLoanInterest,
-  approveMeetingSummary,
   closeMeeting,
   getGroupById,
   getMeetingCashReconciliation,
@@ -260,8 +259,8 @@ export default function CloseMeetingScreen({ route, navigation }: Props) {
             const closingSummary = await prepareClosingSummary(groupId, meetingId, cashAmount);
 
             // 1. Close FIRST: only fast local database work happens before the screen is released.
+            // Approval is done later on the New Meeting screen, after the records are reviewed.
             await closeMeeting(meetingId, selectedExecutiveId, cashAmount, true, receipt);
-            await approveMeetingSummary(meetingId, selectedExecutiveId).catch(() => undefined);
             notifySyncChanged();
 
             // 2. Cloud backup runs in the background; it can never block or fail the closed meeting.

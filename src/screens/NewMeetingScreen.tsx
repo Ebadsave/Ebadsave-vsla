@@ -1,4 +1,3 @@
-
 import { cur } from '../utils/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -12,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useFocusEffect } from '@react-navigation/native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { RootStackParamList } from '../../App';
 import { offerOpeningSummary } from '../services/MeetingBroadcast';
@@ -138,9 +138,12 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
     }
   }, [groupId]);
 
-  useEffect(() => {
-    loadMeetingState();
-  }, [loadMeetingState]);
+  // Reload on every return, so corrections and approval show at once.
+  useFocusEffect(
+    useCallback(() => {
+      void loadMeetingState();
+    }, [loadMeetingState]),
+  );
 
   const openRollCallForMeeting = async (meeting: any) => {
     if (!meeting?.id) {
@@ -599,6 +602,16 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
     );
   };
 
+  const openPreviousMeeting = (readOnly: boolean) => {
+    if (!previousMeeting) return;
+    navigation.navigate('PreviousMeetingReview', {
+      groupId,
+      executiveMemberId,
+      meetingId: Number(previousMeeting.id),
+      readOnly,
+    } as any);
+  };
+
   const formatAmount = (value: number | undefined) =>
     `${cur()} ${(value ?? 0).toLocaleString()}`;
 
@@ -811,13 +824,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
                   <View style={styles.optionsRow}>
                     <TouchableOpacity
                       style={styles.readOnlyButton}
-                      onPress={() =>
-                        navigation.navigate('PreviousMeetingReview', {
-                          groupId,
-                          executiveMemberId,
-                          meetingId: Number(previousMeeting.id),
-                        })
-                      }
+                      onPress={() => openPreviousMeeting(true)}
                     >
                       <Text style={styles.readOnlyText}>Read Only</Text>
                     </TouchableOpacity>
@@ -825,13 +832,7 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
                     <TouchableOpacity
                       style={styles.editButton}
                       activeOpacity={0.7}
-                      onPress={() =>
-                        navigation.navigate('PreviousMeetingReview', {
-                          groupId,
-                          executiveMemberId,
-                          meetingId: Number(previousMeeting.id),
-                        })
-                      }
+                      onPress={() => openPreviousMeeting(false)}
                     >
                       <Text style={styles.editButtonText}>
                         Read & Edit
@@ -920,364 +921,55 @@ export default function NewMeetingScreen({ route, navigation }: Props) {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#ffffff',
-  },
-  content: {
-    padding: 20,
-    paddingBottom: 40,
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  loadingText: {
-    marginTop: 12,
-    color: '#374151',
-    fontSize: 15,
-  },
-  header: {
-    marginBottom: 22,
-  },
-  title: {
-    fontSize: 28,
-    fontWeight: '700',
-    color: '#16a34a',
-  },
-  groupName: {
-    marginTop: 5,
-    fontSize: 16,
-    color: '#374151',
-  },
-  previousSection: {
-    marginBottom: 20,
-  },
-  previousHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 10,
-  },
-  previousTitle: {
-    fontSize: 19,
-    fontWeight: '700',
-    color: '#111827',
-    flex: 1,
-  },
-  redBadge: {
-    backgroundColor: '#dc2626',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  greenBadge: {
-    backgroundColor: '#16a34a',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  badgeText: {
-    color: '#ffffff',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  previousCard: {
-    borderWidth: 1,
-    borderColor: '#dc2626',
-    borderRadius: 12,
-    padding: 16,
-    backgroundColor: '#fffafa',
-  },
-  approvedCard: {
-    borderColor: '#16a34a',
-    backgroundColor: '#f7fff9',
-  },
-  meetingNumber: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  dateText: {
-    marginTop: 4,
-    color: '#6b7280',
-    fontSize: 14,
-  },
-  summaryHeading: {
-    marginTop: 20,
-    marginBottom: 10,
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#e5e7eb',
-  },
-  summaryLabel: {
-    color: '#374151',
-    fontSize: 15,
-  },
-  summaryValue: {
-    color: '#111827',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  approveButton: {
-    marginTop: 18,
-    backgroundColor: '#16a34a',
-    borderRadius: 9,
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  approveButtonText: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  approvalHint: {
-    marginTop: 9,
-    textAlign: 'center',
-    color: '#b91c1c',
-    fontSize: 13,
-  },
-  approvedBox: {
-    marginTop: 18,
-    backgroundColor: '#dcfce7',
-    borderRadius: 8,
-    paddingVertical: 11,
-    paddingHorizontal: 12,
-  },
-  approvedText: {
-    color: '#15803d',
-    fontSize: 14,
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  optionsRow: {
-    flexDirection: 'row',
-    marginTop: 18,
-    gap: 10,
-  },
-  readOnlyButton: {
-    flex: 1,
-    borderWidth: 1,
-    borderColor: '#16a34a',
-    borderRadius: 8,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  readOnlyText: {
-    color: '#16a34a',
-    fontWeight: '700',
-  },
-  editButton: {
-    flex: 1,
-    backgroundColor: '#dc2626',
-    borderRadius: 8,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  editButtonText: {
-    color: '#ffffff',
-    fontWeight: '700',
-  },
-  disabledEditText: {
-    color: '#d1d5db',
-  },
-  auditText: {
-    marginTop: 14,
-    color: '#6b7280',
-    fontSize: 13,
-    lineHeight: 19,
-  },
-  firstMeetingCard: {
-    borderWidth: 1,
-    borderColor: '#16a34a',
-    borderRadius: 12,
-    padding: 18,
-    marginBottom: 20,
-    backgroundColor: '#f7fff9',
-  },
-  firstMeetingTitle: {
-    fontSize: 19,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  firstMeetingText: {
-    marginTop: 8,
-    color: '#4b5563',
-    fontSize: 15,
-    lineHeight: 21,
-  },
-  firstReadyBox: {
-    marginTop: 15,
-    backgroundColor: '#dcfce7',
-    borderRadius: 8,
-    paddingVertical: 10,
-  },
-  firstReadyText: {
-    textAlign: 'center',
-    color: '#15803d',
-    fontWeight: '700',
-  },
-  openMeetingCard: {
-    borderWidth: 2,
-    borderColor: '#16a34a',
-    borderRadius: 12,
-    padding: 18,
-  },
-  openLabel: {
-    color: '#16a34a',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  openTitle: {
-    marginTop: 8,
-    fontSize: 23,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  openDate: {
-    marginTop: 5,
-    color: '#6b7280',
-  },
-  statusBox: {
-    marginTop: 16,
-    alignSelf: 'flex-start',
-    backgroundColor: '#dcfce7',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 6,
-  },
-  statusText: {
-    color: '#15803d',
-    fontWeight: '800',
-    fontSize: 12,
-  },
-  closeButton: {
-    marginTop: 22,
-    backgroundColor: '#dc2626',
-    borderRadius: 9,
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  closeButtonText: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  closeWorkflowCard: {
-    marginTop: 16,
-    padding: 14,
-    borderRadius: 12,
-    backgroundColor: '#f8fafc',
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-  },
-  workflowTitle: {
-    fontSize: 17,
-    fontWeight: '800',
-    color: '#111827',
-    marginBottom: 10,
-  },
-  workflowStep: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#374151',
-    marginTop: 10,
-    marginBottom: 6,
-  },
-  workflowStatus: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#166534',
-    marginBottom: 8,
-  },
-  cashInput: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 10,
-    backgroundColor: '#ffffff',
-    minHeight: 50,
-    paddingHorizontal: 14,
-    fontSize: 18,
-    color: '#111827',
-  },
-  checkCashButton: {
-    backgroundColor: '#166534',
-    borderRadius: 10,
-    paddingVertical: 13,
-    alignItems: 'center',
-    marginTop: 8,
-  },
-  disabledCloseButton: {
-    opacity: 0.45,
-  },
-  cashBalancedBox: {
-    marginTop: 10,
-    padding: 12,
-    borderRadius: 10,
-    backgroundColor: '#ecfdf5',
-    borderWidth: 1,
-    borderColor: '#16a34a',
-  },
-  cashMismatchBox: {
-    marginTop: 10,
-    padding: 12,
-    borderRadius: 10,
-    backgroundColor: '#fef2f2',
-    borderWidth: 1,
-    borderColor: '#dc2626',
-  },
-  cashDetail: {
-    marginTop: 3,
-    color: '#374151',
-    fontSize: 13,
-  },
-  lockText: {
-    marginTop: 12,
-    textAlign: 'center',
-    color: '#6b7280',
-    fontSize: 13,
-  },
-  startButton: {
-    backgroundColor: '#16a34a',
-    borderRadius: 10,
-    paddingVertical: 15,
-    alignItems: 'center',
-    marginTop: 8,
-  },
-  disabledStartButton: {
-    backgroundColor: '#9ca3af',
-  },
-  startButtonText: {
-    color: '#ffffff',
-    fontSize: 17,
-    fontWeight: '700',
-  },
-  authorizationText: {
-    marginTop: 12,
-    textAlign: 'center',
-    color: '#6b7280',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  backButton: {
-    marginTop: 20,
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 9,
-    paddingVertical: 13,
-    alignItems: 'center',
-  },
-  backButtonText: {
-    color: '#374151',
-    fontSize: 15,
-    fontWeight: '600',
-  },
+  container: { flex: 1, backgroundColor: '#ffffff' },
+  content: { padding: 20, paddingBottom: 40 },
+  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  loadingText: { marginTop: 12, color: '#374151', fontSize: 15 },
+  header: { marginBottom: 22 },
+  title: { fontSize: 28, fontWeight: '700', color: '#16a34a' },
+  groupName: { marginTop: 5, fontSize: 16, color: '#374151' },
+  previousSection: { marginBottom: 20 },
+  previousHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
+  previousTitle: { fontSize: 19, fontWeight: '700', color: '#111827', flex: 1 },
+  redBadge: { backgroundColor: '#dc2626', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6 },
+  greenBadge: { backgroundColor: '#16a34a', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6 },
+  badgeText: { color: '#ffffff', fontSize: 11, fontWeight: '800' },
+  previousCard: { borderWidth: 1, borderColor: '#dc2626', borderRadius: 12, padding: 16, backgroundColor: '#fffafa' },
+  approvedCard: { borderColor: '#16a34a', backgroundColor: '#f7fff9' },
+  meetingNumber: { fontSize: 20, fontWeight: '700', color: '#111827' },
+  dateText: { marginTop: 4, color: '#6b7280', fontSize: 14 },
+  summaryHeading: { marginTop: 20, marginBottom: 10, fontSize: 16, fontWeight: '700', color: '#111827' },
+  summaryRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#e5e7eb' },
+  summaryLabel: { color: '#374151', fontSize: 15 },
+  summaryValue: { color: '#111827', fontSize: 15, fontWeight: '700' },
+  approveButton: { marginTop: 18, backgroundColor: '#16a34a', borderRadius: 9, paddingVertical: 14, alignItems: 'center' },
+  approveButtonText: { color: '#ffffff', fontSize: 16, fontWeight: '700' },
+  approvalHint: { marginTop: 9, textAlign: 'center', color: '#b91c1c', fontSize: 13 },
+  approvedBox: { marginTop: 18, backgroundColor: '#dcfce7', borderRadius: 8, paddingVertical: 11, paddingHorizontal: 12 },
+  approvedText: { color: '#15803d', fontSize: 14, fontWeight: '700', textAlign: 'center' },
+  optionsRow: { flexDirection: 'row', marginTop: 18, gap: 10 },
+  readOnlyButton: { flex: 1, borderWidth: 1, borderColor: '#16a34a', borderRadius: 8, paddingVertical: 12, alignItems: 'center' },
+  readOnlyText: { color: '#16a34a', fontWeight: '700' },
+  editButton: { flex: 1, backgroundColor: '#dc2626', borderRadius: 8, paddingVertical: 12, alignItems: 'center' },
+  editButtonText: { color: '#ffffff', fontWeight: '700' },
+  auditText: { marginTop: 14, color: '#6b7280', fontSize: 13, lineHeight: 19 },
+  firstMeetingCard: { borderWidth: 1, borderColor: '#16a34a', borderRadius: 12, padding: 18, marginBottom: 20, backgroundColor: '#f7fff9' },
+  firstMeetingTitle: { fontSize: 19, fontWeight: '700', color: '#111827' },
+  firstMeetingText: { marginTop: 8, color: '#4b5563', fontSize: 15, lineHeight: 21 },
+  firstReadyBox: { marginTop: 15, backgroundColor: '#dcfce7', borderRadius: 8, paddingVertical: 10 },
+  firstReadyText: { textAlign: 'center', color: '#15803d', fontWeight: '700' },
+  openMeetingCard: { borderWidth: 2, borderColor: '#16a34a', borderRadius: 12, padding: 18 },
+  openLabel: { color: '#16a34a', fontSize: 12, fontWeight: '800' },
+  openTitle: { marginTop: 8, fontSize: 23, fontWeight: '700', color: '#111827' },
+  openDate: { marginTop: 5, color: '#6b7280' },
+  statusBox: { marginTop: 16, alignSelf: 'flex-start', backgroundColor: '#dcfce7', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6 },
+  statusText: { color: '#15803d', fontWeight: '800', fontSize: 12 },
+  closeButton: { marginTop: 22, backgroundColor: '#dc2626', borderRadius: 9, paddingVertical: 14, alignItems: 'center' },
+  closeButtonText: { color: '#ffffff', fontSize: 16, fontWeight: '700' },
+  startButton: { backgroundColor: '#16a34a', borderRadius: 10, paddingVertical: 15, alignItems: 'center', marginTop: 8 },
+  disabledStartButton: { backgroundColor: '#9ca3af' },
+  startButtonText: { color: '#ffffff', fontSize: 17, fontWeight: '700' },
+  authorizationText: { marginTop: 12, textAlign: 'center', color: '#6b7280', fontSize: 13, lineHeight: 18 },
+  backButton: { marginTop: 20, borderWidth: 1, borderColor: '#d1d5db', borderRadius: 9, paddingVertical: 13, alignItems: 'center' },
+  backButtonText: { color: '#374151', fontSize: 15, fontWeight: '600' },
 });
